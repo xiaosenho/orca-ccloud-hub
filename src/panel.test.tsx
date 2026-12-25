@@ -731,3 +731,158 @@ test('auto-follows worker hub.workspaceChanged and resumes Auto mode on genuine 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('applies exact environment color scheme: dev=green(success), test/fat/uat=red(danger), pro=blue(accent)', async () => {
+  // Unit assertions on getEnvTone
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'dev', envName: 'dev', displayName: 'dev' }),
+    'success'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'dev', envName: 'dev1', displayName: 'dev1' }),
+    'success'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'fat', displayName: 'fat' }),
+    'danger'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'fatone', displayName: 'FATONE' }),
+    'danger'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'test1', displayName: 'test1' }),
+    'danger'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'test', envType: 'uat', envName: 'uat', displayName: 'uat' }),
+    'danger'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'prod', envType: 'pro', envName: 'pro', displayName: 'pro' }),
+    'accent'
+  )
+  assert.equal(
+    panelModule.getEnvTone({ envCategory: 'prod', envType: 'pro', envName: 'eur', displayName: 'eur' }),
+    'accent'
+  )
+
+  const snap: ProjectSnapshot = {
+    ...makeMultiEnvSnapshot(),
+    apps: [
+      {
+        appId: 'env-dev',
+        appName: 'demo-svc-test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 't1',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'demo',
+        envName: 'dev',
+        envType: 'dev',
+        displayName: 'dev',
+        envCategory: 'test',
+        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=env-dev',
+        databases: []
+      },
+      {
+        appId: 'env-fat',
+        appName: 'demo-svc-test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 't1',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'demo',
+        envName: 'fat',
+        envType: 'fat',
+        displayName: 'fat',
+        envCategory: 'test',
+        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=env-fat',
+        databases: []
+      },
+      {
+        appId: 'env-pro',
+        appName: 'demo-svc',
+        clusterId: 101,
+        clusterName: '阿里云新集群',
+        teamId: 't2',
+        teamName: 'EN-Web',
+        projectId: 'p2',
+        projectName: 'demo',
+        envName: 'pro',
+        envType: 'pro',
+        displayName: 'pro',
+        envCategory: 'prod',
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=env-pro',
+        databases: []
+      }
+    ],
+    details: {}
+  }
+
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: {},
+        cliStatus: readyEnv
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  const findAccentBarBg = (): string | null => {
+    const stack: unknown[] = [view!.tree()]
+    while (stack.length > 0) {
+      const node = stack.pop() as { type?: string; props?: Record<string, unknown>; children?: unknown[] } | null
+      if (!node || typeof node !== 'object') continue
+      if (node.type === 'Box' && node.props?.width === 3) {
+        return String(node.props.background ?? '')
+      }
+      if (Array.isArray(node.children)) stack.push(...node.children)
+    }
+    return null
+  }
+
+  // Env pills carry exact tones: dev=success, fat=danger, PRO=accent
+  assert.equal(view.find({ role: 'button', text: 'dev' })?.props.tone, 'success')
+  assert.equal(view.find({ role: 'button', text: 'fat' })?.props.tone, 'danger')
+  assert.equal(view.find({ role: 'button', text: 'PRO' })?.props.tone, 'accent')
+
+  // Default active env is `dev` -> green left bar & green console button
+  assert.equal(findAccentBarBg(), 'success')
+  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'success')
+
+  // Switch to `fat` -> red left bar & red console button
+  await view.press({ role: 'button', text: 'fat' })
+  assert.equal(findAccentBarBg(), 'danger')
+  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'danger')
+
+  // Switch to `PRO` -> blue left bar & blue console button
+  await view.press({ role: 'button', text: 'PRO' })
+  assert.equal(findAccentBarBg(), 'accent')
+  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'accent')
+
+  // Filter chips: active 正式 = accent (blue), active 测试 = danger (red)
+  await view.press({ role: 'button', text: '正式 (1)' })
+  assert.equal(view.find({ role: 'button', text: '正式 (1)' })?.props.tone, 'accent')
+  await view.press({ role: 'button', text: '测试 (2)' })
+  assert.equal(view.find({ role: 'button', text: '测试 (2)' })?.props.tone, 'danger')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

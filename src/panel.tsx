@@ -531,11 +531,37 @@ export function setup(ctx: PanelContext): () => void {
   }
 }
 
-function envBadgeTone(app: CCloudApp): Tone {
-  if (app.envCategory === 'prod') return 'danger'
-  const lower = app.envName.toLowerCase()
-  if (lower.includes('fat') || lower.includes('uat') || lower.includes('pre')) return 'warning'
-  return 'accent'
+/**
+ * Maps a CCloud deployment environment to its semantic Orca tone:
+ * - `pro` / `prod` (`envCategory === 'prod'`) -> `'accent'` (blue)
+ * - `test` / `test*` / `fat` / `fatone` / `uat` / `sit` / `pre` -> `'danger'` (red)
+ * - `dev` / `dev*` / `develop` -> `'success'` (green)
+ */
+export function getEnvTone(
+  app: Pick<CCloudApp, 'envCategory' | 'envType' | 'envName' | 'displayName'>
+): Tone {
+  if (app.envCategory === 'prod') return 'accent'
+  const tokens = [app.envName, app.displayName, app.envType]
+    .map((s) => s?.trim().toLowerCase() ?? '')
+    .filter(Boolean)
+
+  const isRedTest = tokens.some(
+    (t) =>
+      t === 'test' ||
+      t.startsWith('test') ||
+      t === 'fat' ||
+      t.startsWith('fat') ||
+      t === 'uat' ||
+      t.startsWith('uat') ||
+      t === 'sit' ||
+      t === 'pre'
+  )
+  if (isRedTest) return 'danger'
+
+  const isDev = tokens.some((t) => t === 'dev' || /^dev[-_0-9]/.test(t) || t === 'develop')
+  if (isDev) return 'success'
+
+  return 'danger'
 }
 
 function formatCompactBranch(branch: string | null | undefined): string | null {
@@ -979,7 +1005,7 @@ function renderEnvironmentDetail(params: {
   distinctApolloId: string | null
 }) {
   const { app, envLabel, detail, isFetchingDetails, cliReady, distinctApolloId } = params
-  const isProd = app.envCategory === 'prod'
+  const envTone = getEnvTone(app)
   const clusterSubtitle = formatCleanClusterSubtitle(app, detail)
 
   const databases = getEffectiveDatabases(app, detail)
@@ -1002,8 +1028,8 @@ function renderEnvironmentDetail(params: {
 
   return (
     <Box direction="row" gap="none" radius="sm" background="none" minWidth={0}>
-      {isProd ? <Box width={3} background="danger" radius="full" shrink={false} /> : null}
-      <Box grow minWidth={0} paddingX={isProd ? 'sm' : 'none'} paddingY="xs" gap="xs">
+      <Box width={3} background={envTone} radius="full" shrink={false} />
+      <Box grow minWidth={0} paddingX="sm" paddingY="xs" gap="xs">
         {/* Clean 1-line human-readable cluster/region subtitle (never raw hash namespaces) */}
         <Box minWidth={0}>
           <Text muted size="xs" truncate>
@@ -1024,13 +1050,9 @@ function renderEnvironmentDetail(params: {
             <Button
               size="xs"
               variant="outline"
-              tone={isProd ? 'danger' : 'accent'}
+              tone={envTone}
               icon="open-external"
-              tooltip={
-                isProd
-                  ? `打开正式环境 ${app.appName} (${envLabel}) 鲸云控制台`
-                  : `打开 ${app.appName} (${envLabel}) 鲸云控制台`
-              }
+              tooltip={`打开 ${app.appName} (${envLabel}) 鲸云控制台`}
               onPress={() => openUrl(app.appUrl, `${app.appName} (${envLabel}) 鲸云控制台`)}
             >
               控制台
@@ -1181,13 +1203,13 @@ function renderAppGroupBar(params: {
     const k = detailKey(app.clusterId, app.appId)
     const isActive = k === activeKey
     const label = group.envLabels.get(k) ?? formatBaseEnvLabel(app)
-    const isProd = app.envCategory === 'prod'
+    const envTone = getEnvTone(app)
     return (
       <Button
         key={k}
         size="xs"
         variant={isActive ? 'solid' : 'outline'}
-        tone={isProd ? 'danger' : isActive ? 'accent' : 'neutral'}
+        tone={envTone}
         onPress={() => selectEnv(app)}
       >
         {label}
@@ -1215,7 +1237,7 @@ function renderAppGroupBar(params: {
         </Box>
         {!hasMultipleEnvs ? (
           <Box shrink={false}>
-            <Badge tone={envBadgeTone(activeApp)}>{activeEnvLabel}</Badge>
+            <Badge tone={getEnvTone(activeApp)}>{activeEnvLabel}</Badge>
           </Box>
         ) : null}
       </Box>
@@ -1231,7 +1253,7 @@ function renderAppGroupBar(params: {
               {group.testApps.map(renderEnvPill)}
             </Row>
             <Row gap="xs" align="center" wrap>
-              <Text tone="danger" size="xs">
+              <Text tone="accent" size="xs">
                 正式
               </Text>
               {group.prodApps.map(renderEnvPill)}
@@ -1530,6 +1552,7 @@ export default function Panel() {
                 <Button
                   size="xs"
                   variant={filter === 'all' ? 'solid' : 'outline'}
+                  tone="neutral"
                   onPress={() => set(envFilter, 'all')}
                 >
                   {`全部 (${allApps.length})`}
@@ -1537,6 +1560,13 @@ export default function Panel() {
                 <Button
                   size="xs"
                   variant={filter === 'test' ? 'solid' : 'outline'}
+                  tone={
+                    filter === 'test'
+                      ? testApps.length > 0 && testApps.every((a) => getEnvTone(a) === 'success')
+                        ? 'success'
+                        : 'danger'
+                      : 'neutral'
+                  }
                   onPress={() => set(envFilter, 'test')}
                 >
                   {`测试 (${testApps.length})`}
@@ -1544,7 +1574,7 @@ export default function Panel() {
                 <Button
                   size="xs"
                   variant={filter === 'prod' ? 'solid' : 'outline'}
-                  tone={filter === 'prod' ? 'danger' : 'neutral'}
+                  tone={filter === 'prod' ? 'accent' : 'neutral'}
                   onPress={() => set(envFilter, 'prod')}
                 >
                   {`正式 (${prodApps.length})`}
