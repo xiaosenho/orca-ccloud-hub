@@ -1482,6 +1482,16 @@ export async function probeCCloudCliEnvironment(options?: {
     }
   }
 
+  if (versionRes.aborted || authRes.aborted || options?.signal?.aborted) {
+    return {
+      state: 'checking',
+      cliPath,
+      version,
+      message: null,
+      checkedAt: now()
+    }
+  }
+
   return {
     state: 'error',
     cliPath,
@@ -1619,7 +1629,7 @@ export async function fetchAppDependencies(params: {
   lookbackMs?: number
   execFileRunner?: ExecFileRunner
   now?: () => number
-}): Promise<{ aborted: boolean; databases: ApmObservedDatabase[] }> {
+}): Promise<{ aborted: boolean; ok: boolean; databases: ApmObservedDatabase[] }> {
   const runner = params.execFileRunner ?? defaultExecFileRunner
   const nowFn = params.now ?? Date.now
   const lookbackMs = params.lookbackMs ?? DEFAULT_DEPENDENCIES_LOOKBACK_MS
@@ -1629,7 +1639,7 @@ export async function fetchAppDependencies(params: {
     !Number.isInteger(params.clusterId) ||
     params.clusterId <= 0
   ) {
-    return { aborted: false, databases: [] }
+    return { aborted: false, ok: false, databases: [] }
   }
 
   const endMs = nowFn()
@@ -1660,14 +1670,15 @@ export async function fetchAppDependencies(params: {
   )
 
   if (res.aborted || params.signal?.aborted) {
-    return { aborted: true, databases: [] }
+    return { aborted: true, ok: false, databases: [] }
   }
   if (res.exitCode !== 0) {
-    return { aborted: false, databases: [] }
+    return { aborted: false, ok: false, databases: [] }
   }
 
   return {
     aborted: false,
+    ok: true,
     databases: parseObserveDependenciesOutput(res.stdout)
   }
 }

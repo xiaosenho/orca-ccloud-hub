@@ -245,8 +245,11 @@ let activeDetailToken: string | null = null
 let activeDetailAbort: AbortController | null = null
 let activeTemplateToken: string | null = null
 let activeTemplateAbort: AbortController | null = null
+let envCheckPromise: Promise<CliEnvironmentStatus | null> | null = null
+let lastVisibleState = false
+let visibilitySyncScheduled = false
 const buildPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const runtimeInFlightKeys = new Set<string>()
+const runtimeInFlightPromises = new Map<string, Promise<AppRuntimeHealth | null>>()
 const routesInFlightKeys = new Set<string>()
 
 function detailKey(clusterId: number, appId: string): string {
@@ -431,13 +434,13 @@ async function triggerDetailsFetch(
     if (res.cliStatus) {
       set(cliStatus, res.cliStatus)
     }
-    const current = read(snapshot)
-    if (current && current.project?.path === targetPath) {
-      set(snapshot, {
+    update(snapshot, (current) => {
+      if (!current || current.project?.path !== targetPath) return current
+      return {
         ...current,
         details: { ...current.details, ...res.details }
-      })
-    }
+      }
+    })
     if (forceRefresh) {
       showNotice('success', '已刷新应用与构建模板信息')
     }
@@ -503,13 +506,13 @@ async function triggerBuildTemplatesFetch(
     if (res.cliStatus) {
       set(cliStatus, res.cliStatus)
     }
-    const current = read(snapshot)
-    if (current && current.project?.path === targetPath) {
-      set(snapshot, {
+    update(snapshot, (current) => {
+      if (!current || current.project?.path !== targetPath) return current
+      return {
         ...current,
         templateDetails: { ...(current.templateDetails ?? {}), ...res.templateDetails }
-      })
-    }
+      }
+    })
   } catch {
     // Aborted or failed; ignore stale abort errors.
   } finally {
@@ -619,39 +622,56 @@ async function loadSelectedProject(options?: {
   }
 }
 
-async function runEnvCheck(force: boolean): Promise<void> {
+async function runEnvCheck(force: boolean): Promise<CliEnvironmentStatus | null> {
+  if (!force && envCheckPromise) {
+    return envCheckPromise
+  }
   set(checkingEnv, true)
-  try {
-    const status = await plugin.request('hub.checkEnvironment', { force })
-    if (panelSignal?.aborted) return
-    set(cliStatus, status)
-    if (force) {
+  const task = (async (): Promise<CliEnvironmentStatus | null> => {
+    try {
+      const status = await plugin.request('hub.checkEnvironment', { force })
+      if (panelSignal?.aborted) return null
+      set(cliStatus, status)
+      if (force) {
+        if (status.state === 'ready') {
+          showNotice('success', `ccloud-cli 就绪${status.version ? ` (v${status.version})` : ''}`)
+        } else if (status.state === 'missing') {
+          showNotice('warning', '仍未检测到 ccloud-cli，请确认安装目录已在 PATH 中')
+        } else if (status.state === 'unauthenticated') {
+          showNotice('warning', 'ccloud-cli 尚未登录，请先执行 ccloud-cli auth login')
+        }
+      }
       if (status.state === 'ready') {
-        showNotice('success', `ccloud-cli 就绪${status.version ? ` (v${status.version})` : ''}`)
-      } else if (status.state === 'missing') {
-        showNotice('warning', '仍未检测到 ccloud-cli，请确认安装目录已在 PATH 中')
-      } else if (status.state === 'unauthenticated') {
-        showNotice('warning', 'ccloud-cli 尚未登录，请先执行 ccloud-cli auth login')
+        const snap = read(snapshot)
+        void triggerDetailsFetch(snap, false)
+        void triggerBuildTemplatesFetch(snap, { forceRefresh: false })
+        void ensureActiveEnvsRuntime(snap, read(selectedEnvByGroup), false)
+      }
+      return status
+    } catch {
+      if (panelSignal?.aborted) return null
+      const fallback: CliEnvironmentStatus = {
+        state: 'error',
+        cliPath: null,
+        version: null,
+        message: '检测 ccloud-cli 环境时发生异常',
+        checkedAt: Date.now()
+      }
+      set(cliStatus, fallback)
+      return fallback
+    } finally {
+      if (!panelSignal?.aborted) {
+        set(checkingEnv, false)
       }
     }
-    if (status.state === 'ready') {
-      const snap = read(snapshot)
-      void triggerDetailsFetch(snap, false)
-      void triggerBuildTemplatesFetch(snap, { forceRefresh: false })
-      void ensureActiveEnvsRuntime(snap, read(selectedEnvByGroup), false)
-    }
-  } catch {
-    if (panelSignal?.aborted) return
-    set(cliStatus, {
-      state: 'error',
-      cliPath: null,
-      version: null,
-      message: '检测 ccloud-cli 环境时发生异常',
-      checkedAt: Date.now()
-    })
+  })()
+
+  envCheckPromise = task
+  try {
+    return await task
   } finally {
-    if (!panelSignal?.aborted) {
-      set(checkingEnv, false)
+    if (envCheckPromise === task) {
+      envCheckPromise = null
     }
   }
 }
@@ -932,19 +952,18 @@ async function pollBuildStatusOnce(tplKey: string): Promise<void> {
 
     if (nextTask.terminal) {
       clearBuildPollTimer(tplKey)
-      const snap = read(snapshot)
-      if (snap && snap.project?.path === latest.projectPath) {
+      update(snapshot, (snap) => {
+        if (!snap || snap.project?.path !== latest.projectPath) return snap
         const prevDetail = snap.templateDetails?.[tplKey]
-        if (prevDetail) {
-          set(snapshot, {
-            ...snap,
-            templateDetails: {
-              ...snap.templateDetails,
-              [tplKey]: { ...prevDetail, latestBuild: nextTask }
-            }
-          })
+        if (!prevDetail) return snap
+        return {
+          ...snap,
+          templateDetails: {
+            ...snap.templateDetails,
+            [tplKey]: { ...prevDetail, latestBuild: nextTask }
+          }
         }
-      }
+      })
       if (nextTask.phase === 'succeeded') {
         if (nextTask.image?.imageTag) {
           recordSessionBuiltTag({
@@ -1164,46 +1183,100 @@ function pickSessionBuiltTagForApp(
   return built[0] ?? null
 }
 
+function makeRuntimeErrorRecord(
+  app: Pick<CCloudApp, 'appId' | 'clusterId'>,
+  errorMessage: string
+): AppRuntimeHealth {
+  return {
+    appId: app.appId,
+    clusterId: app.clusterId,
+    versions: [],
+    primaryVersion: null,
+    pods: [],
+    totalRestarts: 0,
+    unreadyPods: 0,
+    images: [],
+    fetchedAt: Date.now(),
+    fromCache: false,
+    error: errorMessage
+  }
+}
+
 async function fetchRuntimeForApp(
   projectPath: string,
   app: Pick<CCloudApp, 'appId' | 'clusterId'>,
   forceRefresh = false
 ): Promise<AppRuntimeHealth | null> {
-  const env = read(cliStatus)
-  if (!env || env.state !== 'ready') return null
-  const key = detailKey(app.clusterId, app.appId)
-  if (!forceRefresh && read(runtimeByApp)[key] && !read(runtimeByApp)[key].error) {
-    return read(runtimeByApp)[key]
+  let env = read(cliStatus)
+  if (!env || env.state === 'checking') {
+    env = await (envCheckPromise ?? runEnvCheck(false))
   }
-  if (runtimeInFlightKeys.has(key)) return null
-  runtimeInFlightKeys.add(key)
+  if (!env || env.state !== 'ready') return null
+
+  const key = detailKey(app.clusterId, app.appId)
+  const existing = read(runtimeByApp)[key]
+  if (!forceRefresh && existing && !existing.error) {
+    return existing
+  }
+
+  const inFlight = runtimeInFlightPromises.get(key)
+  if (inFlight && !forceRefresh) {
+    return await inFlight
+  }
+
   update(loadingRuntimeByApp, (prev) => ({ ...prev, [key]: true }))
 
-  try {
-    const res = await plugin.request(
-      'hub.getAppRuntime',
-      {
-        projectPath,
-        appId: app.appId,
-        clusterId: app.clusterId,
-        forceRefresh
-      },
-      { timeoutMs: 25_000 }
-    )
-    if (panelSignal?.aborted) return null
-    if (res.runtime) {
-      update(runtimeByApp, (prev) => ({ ...prev, [key]: res.runtime! }))
-      return res.runtime
+  let promise!: Promise<AppRuntimeHealth | null>
+  promise = (async (): Promise<AppRuntimeHealth | null> => {
+    try {
+      const res = await plugin.request(
+        'hub.getAppRuntime',
+        {
+          projectPath,
+          appId: app.appId,
+          clusterId: app.clusterId,
+          forceRefresh
+        },
+        { timeoutMs: 25_000 }
+      )
+      if (panelSignal?.aborted) return null
+      if (res.authRequired) {
+        set(cliStatus, {
+          state: 'unauthenticated',
+          cliPath: read(cliStatus)?.cliPath ?? null,
+          version: read(cliStatus)?.version ?? null,
+          message: res.error ?? 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login',
+          checkedAt: Date.now()
+        })
+      }
+      if (res.runtime) {
+        update(runtimeByApp, (prev) => ({ ...prev, [key]: res.runtime! }))
+        return res.runtime
+      }
+      if (!res.ok || res.error) {
+        const errRecord = makeRuntimeErrorRecord(app, res.error ?? '拉取节点运行状态失败')
+        update(runtimeByApp, (prev) => ({ ...prev, [key]: errRecord }))
+        return errRecord
+      }
+      return null
+    } catch (err) {
+      if (panelSignal?.aborted) return null
+      const msg = err instanceof Error ? err.message : String(err)
+      const errRecord = makeRuntimeErrorRecord(app, msg || '拉取节点运行状态异常')
+      update(runtimeByApp, (prev) => ({ ...prev, [key]: errRecord }))
+      return errRecord
+    } finally {
+      if (runtimeInFlightPromises.get(key) === promise) {
+        runtimeInFlightPromises.delete(key)
+      }
+      if (!panelSignal?.aborted && !runtimeInFlightPromises.has(key)) {
+        update(loadingRuntimeByApp, (prev) => ({ ...prev, [key]: false }))
+      }
     }
-    return null
-  } catch {
-    return null
-  } finally {
-    runtimeInFlightKeys.delete(key)
-    if (!panelSignal?.aborted) {
-      update(loadingRuntimeByApp, (prev) => ({ ...prev, [key]: false }))
-    }
-  }
+  })()
+
+  runtimeInFlightPromises.set(key, promise)
+  return await promise
 }
 
 async function fetchRoutesForApp(
@@ -1258,7 +1331,17 @@ async function ensureActiveEnvsRuntime(
   if (!env || env.state !== 'ready') return
   if (!forceRefresh && panelVisibleAtom && !read(panelVisibleAtom)) return
 
-  const groups = groupAppsByLogicalService(snap.apps, snap.details)
+  const filter = read(envFilter)
+  const filteredApps =
+    filter === 'test'
+      ? snap.apps.filter((a) => a.envCategory === 'test')
+      : filter === 'prod'
+        ? snap.apps.filter((a) => a.envCategory === 'prod')
+        : snap.apps
+  const groups = groupAppsByLogicalService(
+    filteredApps.length > 0 ? filteredApps : snap.apps,
+    snap.details
+  )
   const activeApps = groups
     .map((g) => {
       const selKey = selections[g.key]
@@ -1273,6 +1356,11 @@ async function ensureActiveEnvsRuntime(
       chunk.map((app) => fetchRuntimeForApp(snap.project!.path, app, forceRefresh))
     )
   }
+}
+
+function handleEnvFilterChange(nextFilter: EnvFilter): void {
+  set(envFilter, nextFilter)
+  void ensureActiveEnvsRuntime(read(snapshot), read(selectedEnvByGroup), false)
 }
 
 function handleToggleDeployDrawer(app: CCloudApp): void {
@@ -2120,9 +2208,12 @@ export function setup(ctx: PanelContext): () => void {
   set(dbChangeDrawer, null)
   set(openingDbStudioKey, null)
   set(dbStudioErrorByRow, {})
-  runtimeInFlightKeys.clear()
+  runtimeInFlightPromises.clear()
   routesInFlightKeys.clear()
   clearDeployPollTimer()
+  envCheckPromise = null
+  lastVisibleState = read(ctx.visible)
+  visibilitySyncScheduled = false
   lastWorkspaceKey = null
   lastKnownWorkspaceId = null
   lastLoadedAutoKey = null
@@ -2196,11 +2287,12 @@ export function setup(ctx: PanelContext): () => void {
     plugin.on('hub.detailsUpdated', (evt) => {
       if (ctx.signal.aborted) return
       if (evt.requestToken !== activeDetailToken) return
-      const current = read(snapshot)
-      if (!current || current.project?.path !== evt.projectPath) return
-      set(snapshot, {
-        ...current,
-        details: { ...current.details, ...evt.details }
+      update(snapshot, (current) => {
+        if (!current || current.project?.path !== evt.projectPath) return current
+        return {
+          ...current,
+          details: { ...current.details, ...evt.details }
+        }
       })
     })
   )
@@ -2209,11 +2301,12 @@ export function setup(ctx: PanelContext): () => void {
     plugin.on('hub.buildTemplatesUpdated', (evt) => {
       if (ctx.signal.aborted) return
       if (evt.requestToken !== activeTemplateToken) return
-      const current = read(snapshot)
-      if (!current || current.project?.path !== evt.projectPath) return
-      set(snapshot, {
-        ...current,
-        templateDetails: { ...(current.templateDetails ?? {}), ...evt.templateDetails }
+      update(snapshot, (current) => {
+        if (!current || current.project?.path !== evt.projectPath) return current
+        return {
+          ...current,
+          templateDetails: { ...(current.templateDetails ?? {}), ...evt.templateDetails }
+        }
       })
     })
   )
@@ -3579,6 +3672,11 @@ function renderEnvironmentDetail(params: {
                 {`${primaryVer.availableReplicas}/${primaryVer.replicaNum} Ready`}
               </Badge>
             </Box>
+            {runtime && runtime.unreadyPods > 0 ? (
+              <Box shrink={false}>
+                <Badge tone="danger">{`异常 ${runtime.unreadyPods}`}</Badge>
+              </Box>
+            ) : null}
             {runtime && runtime.totalRestarts > 0 ? (
               <Box shrink={false}>
                 <Badge tone="warning">{`重启 ${runtime.totalRestarts}`}</Badge>
@@ -3605,10 +3703,64 @@ function renderEnvironmentDetail(params: {
               </Box>
             ) : null}
           </Box>
-        ) : isLoadingRuntime && cliReady ? (
-          <Text muted size="xs">
-            正在拉取副本与镜像状态…
-          </Text>
+        ) : isLoadingRuntime ? (
+          <Row gap="xs" align="center">
+            <Spinner label="加载节点状态" />
+            <Text muted size="xs">
+              正在加载节点状态…
+            </Text>
+          </Row>
+        ) : runtime?.error ? (
+          <Box direction="row" align="center" gap="xs" minWidth={0}>
+            <Box grow minWidth={0}>
+              <Text tone="warning" size="xs" truncate>
+                {`节点状态失败: ${runtime.error}`}
+              </Text>
+            </Box>
+            {projectPath && cliReady ? (
+              <Box shrink={false}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="refresh"
+                  onPress={() => fetchRuntimeForApp(projectPath, app, true)}
+                >
+                  重试
+                </Button>
+              </Box>
+            ) : null}
+          </Box>
+        ) : runtime ? (
+          <Box direction="row" align="center" gap="xs" minWidth={0}>
+            <Box shrink={false}>
+              <Badge tone="neutral">0 实例 / 未部署</Badge>
+            </Box>
+            {projectPath && cliReady ? (
+              <Box shrink={false}>
+                <IconButton
+                  icon="refresh"
+                  label="刷新运行状态"
+                  tooltip="刷新副本状态、Pod 与镜像列表"
+                  variant="ghost"
+                  size="xs"
+                  disabled={isLoadingRuntime}
+                  onPress={() => fetchRuntimeForApp(projectPath, app, true)}
+                />
+              </Box>
+            ) : null}
+          </Box>
+        ) : projectPath && cliReady ? (
+          <Row gap="xs" align="center">
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="activity"
+              tooltip="加载副本与 Pod 运行状态"
+              onPress={() => fetchRuntimeForApp(projectPath, app, false)}
+            >
+              加载节点状态
+            </Button>
+          </Row>
         ) : null}
 
         {distinctApolloId ? (
@@ -3973,13 +4125,16 @@ function renderAppGroupBar(params: {
   const selectEnv = (app: CCloudApp) => {
     const nextKey = detailKey(app.clusterId, app.appId)
     update(selectedEnvByGroup, (prev) => ({ ...prev, [group.key]: nextKey }))
-    if (projectPath && cliReady) {
-      void fetchRuntimeForApp(projectPath, app, false)
-      const existingDetail = detailsMap[nextKey]
-      if ((!existingDetail || existingDetail.error) && !read(loadingDetails)) {
-        const currentSnap = read(snapshot)
-        if (currentSnap && currentSnap.project?.path === projectPath) {
-          void triggerDetailsFetch(currentSnap, false)
+    if (projectPath) {
+      const prevRt = read(runtimeByApp)[nextKey]
+      void fetchRuntimeForApp(projectPath, app, Boolean(prevRt?.error))
+      if (cliReady) {
+        const existingDetail = read(snapshot)?.details[nextKey] ?? detailsMap[nextKey]
+        if ((!existingDetail || existingDetail.error) && !read(loadingDetails)) {
+          const currentSnap = read(snapshot)
+          if (currentSnap && currentSnap.project?.path === projectPath) {
+            void triggerDetailsFetch(currentSnap, false)
+          }
         }
       }
     }
@@ -4739,6 +4894,32 @@ function renderPipelinesSection(params: {
 }
 
 export default function Panel() {
+  const isVisible = panelVisibleAtom ? read(panelVisibleAtom) : true
+  if (isVisible && !lastVisibleState) {
+    lastVisibleState = true
+    if (!visibilitySyncScheduled) {
+      visibilitySyncScheduled = true
+      queueMicrotask(() => {
+        visibilitySyncScheduled = false
+        if (panelSignal?.aborted) return
+        if (panelVisibleAtom && !read(panelVisibleAtom)) return
+        const currentSnap = read(snapshot)
+        if (!currentSnap?.project) return
+        void triggerDetailsFetch(currentSnap, false)
+        const searchedIds = (read(searchedTemplatesByProject)[currentSnap.project.path] ?? []).map(
+          (t) => t.templateId
+        )
+        void triggerBuildTemplatesFetch(currentSnap, {
+          forceRefresh: false,
+          extraTemplateIds: searchedIds
+        })
+        void ensureActiveEnvsRuntime(currentSnap, read(selectedEnvByGroup), false)
+      })
+    }
+  } else if (!isVisible) {
+    lastVisibleState = false
+  }
+
   const projectList = read(projects)
   const selected = read(selectedProjectValue)
   const snap = read(snapshot)
@@ -5062,7 +5243,7 @@ export default function Panel() {
                       size="xs"
                       variant={filter === 'all' ? 'solid' : 'outline'}
                       tone="neutral"
-                      onPress={() => set(envFilter, 'all')}
+                      onPress={() => handleEnvFilterChange('all')}
                     >
                       {`全部 (${allApps.length})`}
                     </Button>
@@ -5077,7 +5258,7 @@ export default function Panel() {
                             : 'danger'
                           : 'neutral'
                       }
-                      onPress={() => set(envFilter, 'test')}
+                      onPress={() => handleEnvFilterChange('test')}
                     >
                       {`测试 (${testApps.length})`}
                     </Button>
@@ -5085,7 +5266,7 @@ export default function Panel() {
                       size="xs"
                       variant={filter === 'prod' ? 'solid' : 'outline'}
                       tone={filter === 'prod' ? 'accent' : 'neutral'}
-                      onPress={() => set(envFilter, 'prod')}
+                      onPress={() => handleEnvFilterChange('prod')}
                     >
                       {`正式 (${prodApps.length})`}
                     </Button>

@@ -16,8 +16,8 @@ import type {
 import { buildFullImageRef, sanitizeApolloAppId, sanitizeExternalUrl } from './url.ts'
 
 export const DEFAULT_DETAILS_TTL_MS = 20 * 60 * 1000 // 20 minutes
-export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v5'
-const CACHE_SCHEMA_VERSION = 5
+export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v6'
+const CACHE_SCHEMA_VERSION = 6
 const MAX_CACHED_ENTRIES = 120
 
 export const DEFAULT_BUILD_TEMPLATES_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -34,7 +34,7 @@ export function buildTemplateKey(templateId: number): string {
 }
 
 type StoredEnvelope = {
-  v: 5
+  v: 6
   entries: Record<string, AppComprehensiveSummary>
 }
 

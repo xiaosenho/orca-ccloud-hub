@@ -92,6 +92,7 @@ import type {
   CCloudApp,
   CCloudBuildTemplate,
   CliEnvironmentStatus,
+  GetAppRuntimeResult,
   PipelineOverviewItem,
   ProjectOption,
   ProjectSnapshot
@@ -167,11 +168,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   const localApolloCache = new Map<string, { scannedAt: number; result: LocalApolloScanResult }>()
   const LOCAL_APOLLO_CACHE_TTL_MS = 60_000
   const runtimeCache = new Map<string, AppRuntimeHealth>()
+  const runtimeInFlight = new Map<string, Promise<GetAppRuntimeResult>>()
   const routesCache = new Map<string, AppRoutesSummary>()
   const pipelinesCache = new Map<
     string,
     { pipelines: PipelineOverviewItem[]; pendingCount: number | null; fetchedAt: number }
   >()
+  const ENV_ERROR_RETRY_COOLDOWN_MS = 3_000
+  const workerAbort = new AbortController()
 
   let cliStatus: CliEnvironmentStatus | null = null
   let envProbeInFlight: Promise<CliEnvironmentStatus> | null = null
@@ -235,22 +239,30 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
   async function ensureEnvStatus(
     force = false,
-    signal?: AbortSignal
+    _signal?: AbortSignal
   ): Promise<CliEnvironmentStatus> {
     if (!force && cliStatus && cliStatus.state !== 'checking') {
-      return cliStatus
+      const staleTransientError =
+        cliStatus.state === 'error' && now() - cliStatus.checkedAt >= ENV_ERROR_RETRY_COOLDOWN_MS
+      if (!staleTransientError) {
+        return cliStatus
+      }
     }
     if (!force && envProbeInFlight) {
       return envProbeInFlight
     }
+    // Never tie the shared singleton env probe to an individual request's abort signal;
+    // a cancelled details batch must never poison `cliStatus` into a cached `'error'` state.
     const probePromise = probeCCloudCliEnvironment({
       findBinary,
       execFileRunner,
-      signal,
+      signal: workerAbort.signal,
       now
     }).then((status) => {
-      cliStatus = status
-      orca.panels.post('hub.envChanged', status)
+      if (status.state !== 'checking' && !workerAbort.signal.aborted) {
+        cliStatus = status
+        orca.panels.post('hub.envChanged', status)
+      }
       return status
     })
     envProbeInFlight = probePromise
@@ -269,7 +281,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     error?: string
   }> {
     let env = cliStatus
-    if (!env) {
+    if (
+      !env ||
+      env.state === 'checking' ||
+      (env.state === 'error' && now() - env.checkedAt >= ENV_ERROR_RETRY_COOLDOWN_MS)
+    ) {
       env = await ensureEnvStatus(false, signal)
     }
     if (env.state === 'missing') {
@@ -456,6 +472,17 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       if (hit) {
         cachedDetails[appDetailKey(app.clusterId, app.appId)] = hit
       }
+    }
+
+    // Pure in-memory reconciliation on cached snapshot (0 CLI spawns, 0 disk writes):
+    // guarantees idle test/dev/FATONE envs immediately reflect sibling/YAML-bridged DBs on load.
+    const reconciledCached = reconcileProjectDatabases({
+      apps: enrichedApps,
+      detailsByKey: cachedDetails,
+      yamlResources: ccloudResult.resources
+    })
+    for (const [k, updatedSummary] of Object.entries(reconciledCached)) {
+      cachedDetails[k] = { ...updatedSummary, fromCache: true }
     }
 
     const cachedTemplateDetails: Record<string, BuildTemplateDetailSummary> = {}
@@ -659,6 +686,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
         const resultDetails: Record<string, AppComprehensiveSummary> = {}
         const toFetch: CCloudApp[] = []
+        const okFetchedKeys = new Set<string>()
+        const apmFailedKeys = new Set<string>()
 
         for (const app of enrichedApps) {
           const key = appDetailKey(app.clusterId, app.appId)
@@ -672,23 +701,28 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           toFetch.push(app)
         }
 
-        const applyReconciliation = async (broadcast: boolean) => {
+        const applyReconciliation = async (options: {
+          broadcast: boolean
+          persist: boolean
+        }) => {
           const reconciled = reconcileProjectDatabases({
             apps: enrichedApps,
             detailsByKey: resultDetails,
             yamlResources: parsed.resources
           })
           const reconciledEntries = Object.entries(reconciled)
-          if (reconciledEntries.length === 0) return
+          if (reconciledEntries.length === 0) return false
           for (const [k, updatedSummary] of reconciledEntries) {
             resultDetails[k] = updatedSummary
             if (!updatedSummary.error) {
               detailsCache.set(updatedSummary)
             }
           }
-          await detailsCache.persist()
+          if (options.persist) {
+            await detailsCache.persist()
+          }
           if (
-            broadcast &&
+            options.broadcast &&
             activeDetailsToken === input.requestToken &&
             !batchAbort.signal.aborted
           ) {
@@ -702,10 +736,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
               { panel: ctx.panel.id }
             )
           }
+          return true
         }
 
         if (toFetch.length === 0) {
-          await applyReconciliation(false)
+          await applyReconciliation({ broadcast: true, persist: true })
           return {
             projectPath: canonical,
             requestToken: input.requestToken,
@@ -717,6 +752,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
         const cliRes = await resolveReadyCliPath(batchAbort.signal)
         if (!cliRes.cliPath) {
+          await applyReconciliation({ broadcast: false, persist: false })
           return {
             projectPath: canonical,
             requestToken: input.requestToken,
@@ -796,9 +832,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
             const key = appDetailKey(app.clusterId, app.appId)
             resultDetails[key] = finalSummary
+            if (!depsOutcome.aborted && !depsOutcome.ok) {
+              apmFailedKeys.add(key)
+            }
             if (outcome.kind === 'ok') {
-              detailsCache.set(finalSummary)
-              dirtyCache = true
+              okFetchedKeys.add(key)
             }
 
             if (activeDetailsToken === input.requestToken && !batchAbort.signal.aborted) {
@@ -812,16 +850,34 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
                 { panel: ctx.panel.id }
               )
             }
+
+            // Incremental reconciliation: as soon as any sibling discovers a DB,
+            // immediately populate idle test/dev/FATONE siblings already fetched!
+            if (mergedDatabases.length > 0 && !batchAbort.signal.aborted && !authInvalidated) {
+              await applyReconciliation({ broadcast: true, persist: false })
+            }
           },
           batchAbort.signal
         )
 
-        if (dirtyCache) {
-          await detailsCache.persist()
+        // Final reconciliation before persisting cache so partial or completed batches
+        // never persist unreconciled empty-DB entries when a sibling already resolved DBs.
+        const finalReconciled = await applyReconciliation({
+          broadcast: !batchAbort.signal.aborted && !authInvalidated,
+          persist: false
+        })
+
+        for (const key of okFetchedKeys) {
+          const summary = resultDetails[key]
+          if (!summary || summary.error) continue
+          // Avoid poisoning the 20-minute TTL cache with empty DBs caused by a failed/timed-out APM call.
+          if (apmFailedKeys.has(key) && summary.databases.length === 0) continue
+          detailsCache.set(summary)
+          dirtyCache = true
         }
 
-        if (!batchAbort.signal.aborted && !authInvalidated) {
-          await applyReconciliation(true)
+        if (dirtyCache || finalReconciled) {
+          await detailsCache.persist()
         }
 
         const cancelled = batchAbort.signal.aborted && !authInvalidated
@@ -1370,6 +1426,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
             runtime: { ...cached, fromCache: true }
           }
         }
+        const existingInFlight = runtimeInFlight.get(key)
+        if (existingInFlight) {
+          return await existingInFlight
+        }
       }
 
       const cliRes = await resolveReadyCliPath(ctx.signal)
@@ -1377,37 +1437,51 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           runtime: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
+      const activeCliPath = cliRes.cliPath
 
-      const { controller, release } = trackBuildAbort(ctx.signal)
+      const runPromise: Promise<GetAppRuntimeResult> = (async () => {
+        // Bind to worker lifecycle rather than a single caller's signal so coalesced
+        // runtime callers never abort each other on transient panel switches.
+        const { controller, release } = trackBuildAbort(workerAbort.signal)
+        try {
+          const res = await fetchAppRuntimeHealth({
+            cliPath: activeCliPath,
+            appId: input.appId,
+            clusterId: input.clusterId,
+            signal: controller.signal,
+            timeoutMs: runtimeTimeoutMs,
+            execFileRunner,
+            now
+          })
+
+          if (res.authRequired) {
+            markUnauthenticated(activeCliPath, res.error ?? 'ccloud-cli 未登录')
+          }
+          if (res.ok && res.runtime) {
+            runtimeCache.set(key, res.runtime)
+          }
+          return {
+            ok: res.ok,
+            runtime: res.runtime,
+            ...(res.authRequired ? { authRequired: true } : {}),
+            error: res.error ?? null
+          }
+        } finally {
+          release()
+        }
+      })()
+
+      runtimeInFlight.set(key, runPromise)
       try {
-        const res = await fetchAppRuntimeHealth({
-          cliPath: cliRes.cliPath,
-          appId: input.appId,
-          clusterId: input.clusterId,
-          signal: controller.signal,
-          timeoutMs: runtimeTimeoutMs,
-          execFileRunner,
-          now
-        })
-
-        if (res.authRequired) {
-          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
-        }
-        if (res.ok && res.runtime) {
-          runtimeCache.set(key, res.runtime)
-        }
-        return {
-          ok: res.ok,
-          runtime: res.runtime,
-          authRequired: res.authRequired,
-          error: res.error ?? null
-        }
+        return await runPromise
       } finally {
-        release()
+        if (runtimeInFlight.get(key) === runPromise) {
+          runtimeInFlight.delete(key)
+        }
       }
     }),
 
@@ -2254,6 +2328,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   ]
 
   return () => {
+    workerAbort.abort()
+    runtimeInFlight.clear()
     if (workspaceBroadcastTimer) {
       clearTimeout(workspaceBroadcastTimer)
       workspaceBroadcastTimer = null
