@@ -1,0 +1,51 @@
+.gitattributes
+  e0cd4a0072d976a7 1
+src/worker.ts
+  e0cd4a0072d976a7 1-23
+README.md
+  e0cd4a0072d976a7 1-14
+.gitignore
+  e0cd4a0072d976a7 1-2
+tsconfig.json
+  e0cd4a0072d976a7 1-6
+src/panel.test.tsx
+  e0cd4a0072d976a7 1-30
+src/panel.tsx
+  e0cd4a0072d976a7 1-54
+src/protocol.ts
+  e0cd4a0072d976a7 1-15
+src/worker.test.ts
+  e0cd4a0072d976a7 1-14
+src/panel.check.ts
+  e0cd4a0072d976a7 1-8
+orca-plugin.json
+  e0cd4a0072d976a7 1-29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "158b4b1d2000f47b4ef2fb1e8308c524cfda4a12",
+  "prompts": {
+    "e0cd4a0072d976a7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "06ef1fa6-2b1c-4cb4-8066-b58e8cbeb89b",
+        "model": "gemini-flash-worker-agy"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 196,
+      "total_deletions": 0,
+      "accepted_lines": 196,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/20e30e32a1e37b0e32ccf26faba4aaacdcabe140d920604b3f6d1e3f8755f2f0",
+      "token_usage": {
+        "input_tokens": 3130292,
+        "output_tokens": 164692,
+        "cache_read_tokens": 37087834,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
