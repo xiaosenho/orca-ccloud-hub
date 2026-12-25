@@ -497,7 +497,9 @@ export function matchYamlResourcesForApp(
       clusterId: resource.clusterId,
       instanceId: resource.instanceId,
       resourceId: resource.resourceId,
-      fastQueryUrl: fq.url,
+      fastQueryUrl: fq.fastQueryUrl,
+      consoleUrl: fq.consoleUrl,
+      linkKind: fq.linkKind,
       exactDeepLink: fq.exactDeepLink,
       source: 'config'
     })

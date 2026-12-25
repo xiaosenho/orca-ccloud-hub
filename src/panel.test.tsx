@@ -82,6 +82,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             resourceId: 4156,
             fastQueryUrl:
               'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            consoleUrl:
+              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            linkKind: 'fast-query',
             exactDeepLink: true,
             source: 'config'
           }
@@ -112,6 +115,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             resourceId: 7330,
             fastQueryUrl:
               'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            consoleUrl:
+              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            linkKind: 'fast-query',
             exactDeepLink: true,
             source: 'config'
           },
@@ -123,7 +129,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             clusterId: 977,
             instanceId: 54595,
             resourceId: 7333,
-            fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+            fastQueryUrl: null,
+            consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
+            linkKind: 'resource-manage',
             exactDeepLink: false,
             source: 'config'
           }
@@ -188,6 +196,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             resourceId: 4156,
             fastQueryUrl:
               'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            consoleUrl:
+              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            linkKind: 'fast-query',
             exactDeepLink: true,
             source: 'both'
           }
@@ -221,6 +232,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             resourceId: 7330,
             fastQueryUrl:
               'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            consoleUrl:
+              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            linkKind: 'fast-query',
             exactDeepLink: true,
             source: 'config'
           },
@@ -232,7 +246,9 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             clusterId: 977,
             instanceId: 54595,
             resourceId: 7333,
-            fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+            fastQueryUrl: null,
+            consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
+            linkKind: 'resource-manage',
             exactDeepLink: false,
             source: 'config'
           }
@@ -313,21 +329,27 @@ test('groups deployments into one app bar with distinct PRO env pills, DB FastQu
 
   view = await mount(panelModule, { host })
 
-  // Header shows branch chip cleanly without a duplicate standalone project-name line
+  // Header shows branch chip cleanly without a duplicate project-name line or healthy green CLI badge
   assert.ok(view.find({ text: 'feature/v2.8.5' }))
   assert.equal(view.find({ text: 'bytello-mars-server' }), null)
+  assert.equal(view.find({ text: /CLI v2\.2\.1/ }), null)
 
-  // All 4 deployments (`demo-service-test` + `demo-service` x 3) live in ONE logical app bar `demo-service`
+  // Shared Apollo ID is hoisted ONCE to the top repo card (not repeated on every app card)
+  assert.ok(view.find({ text: 'Apollo · class-pro-server' }))
+  assert.equal(view.find({ text: 'Apollo: class-pro-server' }), null)
+
+  // All 4 deployments (`demo-service-test` + `demo-service` x 3) live in ONE logical app card `demo-service`
   assert.ok(view.find({ text: 'demo-service' }))
-  assert.ok(view.find({ text: 'Apollo: class-pro-server' }))
   assert.ok(view.find({ role: 'button', text: 'test' }))
   assert.ok(view.find({ role: 'button', text: 'PRO · eur' }))
   assert.ok(view.find({ role: 'button', text: 'PRO · eurInner' }))
   assert.ok(view.find({ role: 'button', text: 'PRO · usa' }))
 
-  // Switch active environment pill to PRO · eur -> displays Germany cluster, eur namespace, and MySQL DB
+  // Switch active environment pill to PRO · eur -> displays clean cluster/team subtitle (NO raw hash ns!) and MySQL DB
   await view.press({ role: 'button', text: 'PRO · eur' })
-  assert.ok(view.find({ text: /Azure德国新集群 \(977\) · ns: en-web65ce938b-pro-eur/ }))
+  assert.ok(view.find({ text: /Azure德国新集群 \(977\) · EN-Web/ }))
+  assert.equal(view.find({ text: /ns:/ }), null)
+  assert.equal(view.find({ text: /65ce938b/ }), null)
   assert.ok(view.find({ text: 'class_pro_server_eur' }))
 
   // Open FastQuery URL and copy FastQuery URL
@@ -343,14 +365,22 @@ test('groups deployments into one app bar with distinct PRO env pills, DB FastQu
     'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
   )
 
-  // Switch to PRO · eurInner -> distinct namespace & no broken DB links when none exist
+  // Expand secondary caches -> Redis shows honest 资源管理 button (NOT 快捷查询) pointing to /product/resource-manage?tid=...
+  await view.toggle({ text: /更多数据库 \/ 缓存 \(1\)/ })
+  await view.press({ role: 'button', text: '资源管理' })
+  assert.deepEqual(host.callsOf('shell.openExternal')[1], {
+    url: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro'
+  })
+
+  // Switch to PRO · eurInner -> clean subtitle without raw hash ns & no broken DB links
   await view.press({ role: 'button', text: 'PRO · eurInner' })
-  assert.ok(view.find({ text: /ns: en-web65ce938b-pro-inner/ }))
+  assert.ok(view.find({ text: /Azure德国新集群 \(977\) · EN-Web · inner/ }))
+  assert.equal(view.find({ text: /ns:/ }), null)
   assert.equal(view.find({ role: 'button', text: '快捷查询' }), null)
 
   // Open GitLab MR button
   await view.press({ role: 'button', text: 'MR' })
-  assert.deepEqual(host.callsOf('shell.openExternal')[1], {
+  assert.deepEqual(host.callsOf('shell.openExternal')[2], {
     url: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server/-/merge_requests'
   })
 
@@ -395,7 +425,7 @@ test('blocks non-http(s) URLs in panel before calling shell.openExternal', async
   })
 
   view = await mount(panelModule, { host })
-  await view.press({ role: 'button', text: '仓库主页' })
+  await view.press({ role: 'button', text: '主页' })
   assert.equal(host.callsOf('shell.openExternal').length, 0)
   assert.ok(view.find({ text: /链接协议无效，已拦截/ }))
   assert.deepEqual(view.refusals, [])
@@ -614,5 +644,90 @@ test('shows missing .ccloud.yml & missing SCP SSH remote guide and triggers manu
   assert.ok(view.find({ text: 'courseware-api' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('auto-follows worker hub.workspaceChanged and resumes Auto mode on genuine Orca workspace switch', async () => {
+  const projCbank: ProjectOption = {
+    id: 'p-cbank',
+    name: 'encloud-cbank',
+    path: '/repos/encloud-cbank',
+    projectId: 'p-cbank',
+    workspaceIds: ['ws-cbank'],
+    branch: 'release'
+  }
+  const loadInputs: Array<{ mode: string; path?: string; workspaceId?: string | null }> = []
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars, projCbank],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': (input) => {
+        loadInputs.push({ mode: input.mode, path: input.path, workspaceId: input.workspaceId })
+        if (input.mode === 'manual' && input.path === projCbank.path) {
+          return {
+            ...makeMultiEnvSnapshot(),
+            project: projCbank,
+            mode: 'manual',
+            focusedWorkspaceId: 'ws-mars',
+            focusedBranch: 'release'
+          }
+        }
+        if (input.workspaceId === 'ws-cbank') {
+          return {
+            ...makeMultiEnvSnapshot(),
+            project: projCbank,
+            mode: 'auto',
+            focusedWorkspaceId: 'ws-cbank',
+            focusedBranch: 'release'
+          }
+        }
+        return makeMultiEnvSnapshot()
+      },
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: makeMultiEnvSnapshot().details,
+        cliStatus: readyEnv
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  // User manually peeks at encloud-cbank via project dropdown
+  await view.select({ label: '选择项目' }, projCbank.path)
+  assert.equal(loadInputs[loadInputs.length - 1]?.mode, 'manual')
+
+  // Terminal open/close in the SAME workspace (ws-mars) must NOT override manual peek
+  await view.emit('workspace.changed', {
+    context: {
+      workspaceId: 'ws-mars',
+      branch: 'feature/v2.8.5',
+      displayName: 'mars',
+      terminals: [{ id: 't2', title: 'zsh' }]
+    }
+  })
+  await new Promise((r) => setTimeout(r, 130))
+  await view.settled()
+  assert.equal(loadInputs[loadInputs.length - 1]?.mode, 'manual')
+
+  // Switching to a DIFFERENT workspace via worker broadcast (`hub.workspaceChanged`) snaps back to Auto
+  await view.post('hub.workspaceChanged', {
+    workspaceId: 'ws-cbank',
+    branch: 'release',
+    displayName: 'encloud-cbank'
+  })
+  await new Promise((r) => setTimeout(r, 130))
+  await view.settled()
+  const last = loadInputs[loadInputs.length - 1]
+  assert.equal(last?.mode, 'auto')
+  assert.equal(last?.workspaceId, 'ws-cbank')
+  assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })

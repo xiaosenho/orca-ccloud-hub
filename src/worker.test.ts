@@ -422,3 +422,108 @@ test('blocks out-of-allowlist paths and runs hub.initCcloudConfig only on explic
     await rm(tmp, { recursive: true, force: true })
   }
 })
+
+test('worker broadcasts deduplicated hub.workspaceChanged and resolves project:<id> auto targets', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-ws-'))
+  try {
+    const repoA = await createTempRepo(tmp, 'repo-alpha', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/repo-alpha.git\n`
+    })
+    const repoB = await createTempRepo(tmp, 'repo-beta', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/repo-beta.git\n`
+    })
+
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [
+            { id: 'proj-a', name: 'repo-alpha', kind: 'git', hostId: 'local', path: repoA },
+            { id: 'proj-b', name: 'repo-beta', kind: 'git', hostId: 'local', path: repoB }
+          ],
+          truncated: false
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-a',
+              kind: 'worktree',
+              name: 'main',
+              project: 'repo-alpha',
+              projectId: 'proj-a',
+              path: repoA,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'main',
+          terminals: []
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => null
+          })
+        }
+      },
+      { host, events: ['workspace.changed', 'workspace.created', 'workspace.removed'] }
+    )
+
+    // Resolve `project:<projectId>` style workspaceId emitted by Orca for project-root contexts
+    const projSnap = await worker.request('hub.loadProject', {
+      mode: 'auto',
+      workspaceId: 'project:proj-b'
+    })
+    assert.equal(projSnap.project?.name, 'repo-beta')
+
+    // Emit duplicate terminal updates on ws-a, then switch to project:proj-b
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'ws-a', branch: 'main', displayName: 'main', terminals: [] }
+    })
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-a',
+        branch: 'main',
+        displayName: 'main',
+        terminals: [{ id: 't1', title: 'zsh' }]
+      }
+    })
+    await new Promise((r) => setTimeout(r, 120))
+    const firstPosts = worker.posts.filter((p) => p.event === 'hub.workspaceChanged')
+    assert.equal(firstPosts.length, 1)
+    assert.deepEqual(firstPosts[0]?.payload, {
+      workspaceId: 'ws-a',
+      branch: 'main',
+      displayName: 'main'
+    })
+
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'project:proj-b',
+        branch: 'release',
+        displayName: 'repo-beta',
+        terminals: []
+      }
+    })
+    await new Promise((r) => setTimeout(r, 120))
+    const allPosts = worker.posts.filter((p) => p.event === 'hub.workspaceChanged')
+    assert.equal(allPosts.length, 2)
+    assert.deepEqual(allPosts[1]?.payload, {
+      workspaceId: 'project:proj-b',
+      branch: 'release',
+      displayName: 'repo-beta'
+    })
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})

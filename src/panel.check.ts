@@ -155,6 +155,9 @@ const readySnapshot: ProjectSnapshot = {
           resourceId: 3680,
           fastQueryUrl:
             'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=t2&resourceType=MySQL&instanceId=54684&identity=resource_library',
+          consoleUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=t2&resourceType=MySQL&instanceId=54684&identity=resource_library',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'apm'
         }
@@ -216,6 +219,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           resourceId: 4156,
           fastQueryUrl:
             'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+          consoleUrl:
+            'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'both'
         }
@@ -246,6 +252,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           resourceId: 7330,
           fastQueryUrl:
             'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          consoleUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'config'
         },
@@ -257,7 +266,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           clusterId: 977,
           instanceId: 54595,
           resourceId: 7333,
-          fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+          fastQueryUrl: null,
+          consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
+          linkKind: 'resource-manage',
           exactDeepLink: false,
           source: 'config'
         }
@@ -288,6 +299,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           resourceId: 7330,
           fastQueryUrl:
             'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          consoleUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'config'
         }
@@ -352,6 +366,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           resourceId: 7330,
           fastQueryUrl:
             'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          consoleUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'config'
         },
@@ -363,7 +380,9 @@ const multiProdSnapshot: ProjectSnapshot = {
           clusterId: 977,
           instanceId: 54595,
           resourceId: 7333,
-          fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+          fastQueryUrl: null,
+          consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
+          linkKind: 'resource-manage',
           exactDeepLink: false,
           source: 'config'
         }

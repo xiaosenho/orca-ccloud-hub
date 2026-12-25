@@ -27,6 +27,7 @@ export type RawWorkspaceRow = {
 
 export type ResolvedWorkspaceEntry = {
   id: string
+  name: string
   projectId: string | null
   projectName: string | null
   realPath: string
@@ -125,6 +126,7 @@ export async function buildLocalProjectCatalog(
 
     const wsEntry: ResolvedWorkspaceEntry = {
       id: ws.id,
+      name: ws.name?.trim() || '',
       projectId: ws.projectId ?? null,
       projectName: ws.project?.trim() || null,
       realPath: rp,
@@ -177,6 +179,7 @@ export async function fetchLocalProjectCatalog(
   catalog: LocalProjectCatalog
   focusedWorkspaceId: string | null
   focusedBranch: string | null
+  focusedDisplayName: string | null
 }> {
   const [projectsRes, workspacesRes, contextRes] = await Promise.all([
     orca.host.has('project.list')
@@ -199,7 +202,8 @@ export async function fetchLocalProjectCatalog(
   return {
     catalog,
     focusedWorkspaceId: contextRes?.workspaceId ?? null,
-    focusedBranch: contextRes?.branch?.trim() || null
+    focusedBranch: contextRes?.branch?.trim() || null,
+    focusedDisplayName: contextRes?.displayName?.trim() || null
   }
 }
 

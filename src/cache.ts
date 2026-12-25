@@ -2,12 +2,17 @@
 // Strictly allowlists non-secret fields; never persists envConfigList, tokens, or DB credentials.
 import type { JsonValue, StorageApi } from 'orca/host'
 import { normalizeDatabaseEngine } from './ccloud-yml.ts'
-import type { ApolloIdSource, AppComprehensiveSummary, AppDatabaseInfo } from './protocol.ts'
+import type {
+  ApolloIdSource,
+  AppComprehensiveSummary,
+  AppDatabaseInfo,
+  DatabaseLinkKind
+} from './protocol.ts'
 import { sanitizeApolloAppId, sanitizeExternalUrl } from './url.ts'
 
 export const DEFAULT_DETAILS_TTL_MS = 20 * 60 * 1000 // 20 minutes
-export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v2'
-const CACHE_SCHEMA_VERSION = 2
+export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v3'
+const CACHE_SCHEMA_VERSION = 3
 const MAX_CACHED_ENTRIES = 120
 
 export function appDetailKey(clusterId: number, appId: string): string {
@@ -15,7 +20,7 @@ export function appDetailKey(clusterId: number, appId: string): string {
 }
 
 type StoredEnvelope = {
-  v: 2
+  v: 3
   entries: Record<string, AppComprehensiveSummary>
 }
 
@@ -42,6 +47,21 @@ function sanitizeStoredDatabase(raw: unknown): AppDatabaseInfo | null {
   const source =
     r.source === 'config' || r.source === 'apm' || r.source === 'both' ? r.source : 'config'
   const fastQueryUrl = sanitizeExternalUrl(r.fastQueryUrl)
+  const consoleUrl = sanitizeExternalUrl(r.consoleUrl) ?? fastQueryUrl
+  const exactDeepLink = Boolean(fastQueryUrl && r.exactDeepLink === true)
+  const linkKind: DatabaseLinkKind =
+    r.linkKind === 'fast-query' ||
+    r.linkKind === 'resource-manage' ||
+    r.linkKind === 'fast-query-home' ||
+    r.linkKind === 'none'
+      ? r.linkKind
+      : exactDeepLink
+        ? 'fast-query'
+        : consoleUrl
+          ? engine === 'Redis'
+            ? 'resource-manage'
+            : 'fast-query-home'
+          : 'none'
 
   return {
     engine,
@@ -51,8 +71,10 @@ function sanitizeStoredDatabase(raw: unknown): AppDatabaseInfo | null {
     clusterId: r.clusterId,
     instanceId,
     resourceId,
-    fastQueryUrl,
-    exactDeepLink: Boolean(fastQueryUrl && r.exactDeepLink === true),
+    fastQueryUrl: exactDeepLink ? fastQueryUrl : null,
+    consoleUrl,
+    linkKind,
+    exactDeepLink,
     source
   }
 }

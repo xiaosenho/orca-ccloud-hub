@@ -579,7 +579,9 @@ export function mergeAppDatabases(params: {
         clusterId: matchedYaml.clusterId,
         instanceId: matchedYaml.instanceId,
         resourceId: matchedYaml.resourceId,
-        fastQueryUrl: fq.url,
+        fastQueryUrl: fq.fastQueryUrl,
+        consoleUrl: fq.consoleUrl,
+        linkKind: fq.linkKind,
         exactDeepLink: fq.exactDeepLink,
         source: 'apm'
       }
@@ -611,7 +613,9 @@ export function mergeAppDatabases(params: {
       clusterId: app.clusterId,
       instanceId: null,
       resourceId: null,
-      fastQueryUrl: fq.url,
+      fastQueryUrl: fq.fastQueryUrl,
+      consoleUrl: fq.consoleUrl,
+      linkKind: fq.linkKind,
       exactDeepLink: fq.exactDeepLink,
       source: 'apm'
     }

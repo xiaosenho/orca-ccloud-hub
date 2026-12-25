@@ -60,6 +60,8 @@ export type DatabaseEngine =
   | 'PostgreSQL'
   | 'Redis'
 
+export type DatabaseLinkKind = 'fast-query' | 'resource-manage' | 'fast-query-home' | 'none'
+
 export type AppDatabaseInfo = {
   engine: DatabaseEngine
   /** Human-readable name from .ccloud.yml or DB schema name. */
@@ -71,9 +73,13 @@ export type AppDatabaseInfo = {
   clusterId: number
   instanceId: number | null
   resourceId: number | null
-  /** Verified CCloud FastQuery console URL (strictly http: or https:). */
+  /** Verified exact CCloud FastQuery deep-link URL (SQL engines with full params only). */
   fastQueryUrl: string | null
-  /** True when fastQueryUrl pre-selects this exact DB resource in CCloud FastQuery. */
+  /** Verified CCloud console URL (exact FastQuery for SQL, Resource Manage for Redis, FastQuery home for APM-only SQL). */
+  consoleUrl: string | null
+  /** Honest classification of the console link so the UI never mislabels generic links. */
+  linkKind: DatabaseLinkKind
+  /** True only when fastQueryUrl pre-selects this exact DB resource in CCloud FastQuery. */
   exactDeepLink: boolean
   /** Discovery source: pure-fs .ccloud.yml, APM observe dependencies, or both. */
   source: 'config' | 'apm' | 'both'
@@ -150,6 +156,7 @@ export type LoadProjectInput = {
   /** Optional focused workspace hints from workspace.changed / workspace.readContext. */
   workspaceId?: string | null
   branch?: string | null
+  displayName?: string | null
 }
 
 export type LoadAppDetailsInput = {
@@ -197,6 +204,14 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'hub.envChanged': CliEnvironmentStatus
+    'hub.workspaceChanged': {
+      workspaceId: string | null
+      branch: string | null
+      displayName: string | null
+    }
+    'hub.projectsChanged': {
+      reason: 'created' | 'removed'
+    }
     'hub.detailsUpdated': {
       projectPath: string
       requestToken: string

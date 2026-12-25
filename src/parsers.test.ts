@@ -98,7 +98,7 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified FastQu
     )
   })
 
-  test('builds verified CCloud /coop/fast-query deep-links for SQL DBs and safe base links for Redis/unknown', () => {
+  test('builds verified CCloud /coop/fast-query deep-links for SQL DBs and honest Resource Manage links for Redis', () => {
     const exact = buildCCloudFastQueryUrl({
       appUrl: 'http://ccloud.cvte.com/project/apps?appid=abc',
       clusterId: 977,
@@ -108,12 +108,15 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified FastQu
       identity: 'class_pro_server_eur'
     })
     assert.equal(exact.exactDeepLink, true)
+    assert.equal(exact.linkKind, 'fast-query')
     assert.equal(
-      exact.url,
+      exact.fastQueryUrl,
       'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=tid-1&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
     )
+    assert.equal(exact.url, exact.fastQueryUrl)
 
-    // Redis must NOT receive SQL auto-select query params (avoids false CCloud permission error)
+    // Redis must NOT receive generic /coop/fast-query disguised as quick-query;
+    // it receives its real team Resource Manage console URL instead.
     const redis = buildCCloudFastQueryUrl({
       appUrl: 'http://ccloud.cvte.com/project/apps?appid=abc',
       clusterId: 977,
@@ -123,7 +126,23 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified FastQu
       identity: 'classPro:'
     })
     assert.equal(redis.exactDeepLink, false)
-    assert.equal(redis.url, 'http://ccloud.cvte.com/coop/fast-query')
+    assert.equal(redis.linkKind, 'resource-manage')
+    assert.equal(redis.fastQueryUrl, null)
+    assert.equal(redis.consoleUrl, 'http://ccloud.cvte.com/product/resource-manage?tid=tid-1')
+
+    // SQL missing instanceId (APM-only discovery) gets honest fast-query-home fallback
+    const apmSql = buildCCloudFastQueryUrl({
+      appUrl: 'http://ccloud.cvte.com/project/apps?appid=abc',
+      clusterId: 101,
+      teamId: 'tid-1',
+      engine: 'PolarDB',
+      instanceId: null,
+      identity: 'resource_library'
+    })
+    assert.equal(apmSql.exactDeepLink, false)
+    assert.equal(apmSql.linkKind, 'fast-query-home')
+    assert.equal(apmSql.fastQueryUrl, null)
+    assert.equal(apmSql.consoleUrl, 'http://ccloud.cvte.com/coop/fast-query')
 
     // Missing/unsafe appUrl returns null
     const unsafe = buildCCloudFastQueryUrl({
@@ -135,7 +154,10 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified FastQu
       identity: 'test_db'
     })
     assert.equal(unsafe.url, null)
+    assert.equal(unsafe.fastQueryUrl, null)
+    assert.equal(unsafe.consoleUrl, null)
     assert.equal(unsafe.exactDeepLink, false)
+    assert.equal(unsafe.linkKind, 'none')
   })
 
   test('normalizes SCP SSH, ssh:// with port, and https/http Git remotes', () => {
@@ -419,7 +441,12 @@ resources:
     assert.equal(appEur.databases[1].engine, 'Redis')
     assert.equal(appEur.databases[1].identity, 'classPro:')
     assert.equal(appEur.databases[1].exactDeepLink, false)
-    assert.equal(appEur.databases[1].fastQueryUrl, 'http://ccloud.cvte.com/coop/fast-query')
+    assert.equal(appEur.databases[1].linkKind, 'resource-manage')
+    assert.equal(appEur.databases[1].fastQueryUrl, null)
+    assert.equal(
+      appEur.databases[1].consoleUrl,
+      'http://ccloud.cvte.com/product/resource-manage?tid=tid-pro'
+    )
 
     const appEurInner = doc.apps.find((a) => a.appId === 'app-eur-inner')!
     assert.equal(appEurInner.displayName, 'eurInner')
@@ -650,10 +677,15 @@ describe('ccloud-cli.ts — allowlist parser, Apollo priority, APM DB merging & 
       merged[0].fastQueryUrl,
       'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=tid-pro&resourceType=MySQL&instanceId=54684&identity=resource_library'
     )
-    // Redis gets safe base FastQuery URL
+    // Redis gets honest Resource Manage URL (never generic /coop/fast-query)
     assert.equal(merged[1].engine, 'Redis')
     assert.equal(merged[1].exactDeepLink, false)
-    assert.equal(merged[1].fastQueryUrl, 'http://ccloud.cvte.com/coop/fast-query')
+    assert.equal(merged[1].linkKind, 'resource-manage')
+    assert.equal(merged[1].fastQueryUrl, null)
+    assert.equal(
+      merged[1].consoleUrl,
+      'http://ccloud.cvte.com/product/resource-manage?tid=tid-pro'
+    )
   })
 
   test('detects missing CLI and [AUTH_REQUIRED] cleanly', async () => {
@@ -753,6 +785,9 @@ describe('cache.ts & projects.ts — TTL cache v2, repo-name deduplication & pat
           resourceId: 7330,
           fastQueryUrl:
             'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t1&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          consoleUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t1&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          linkKind: 'fast-query',
           exactDeepLink: true,
           source: 'config'
         }

@@ -82,6 +82,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   let envProbeInFlight: Promise<CliEnvironmentStatus> | null = null
   let activeDetailsAbort: AbortController | null = null
   let activeDetailsToken: string | null = null
+  let workspaceBroadcastTimer: ReturnType<typeof setTimeout> | null = null
+  let lastBroadcastWorkspaceKey: string | null = null
 
   async function getLocalApolloScan(repoPath: string): Promise<LocalApolloScanResult> {
     const cached = localApolloCache.get(repoPath)
@@ -222,7 +224,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
   function resolveAutoTarget(
     catalog: LocalProjectCatalog,
-    focusedWorkspaceId: string | null
+    focusedWorkspaceId: string | null,
+    focusedDisplayName?: string | null
   ): { project: ProjectOption | null; worktreePath: string | null } {
     if (focusedWorkspaceId) {
       const ws = catalog.workspacesById.get(focusedWorkspaceId)
@@ -233,12 +236,77 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           null
         return { project, worktreePath: ws.realPath }
       }
+
+      // Orca emits `project:<projectId>` for project-root / folder contexts.
+      if (focusedWorkspaceId.startsWith('project:')) {
+        const pid = focusedWorkspaceId.slice('project:'.length)
+        const proj = catalog.projectById.get(pid)
+        if (proj) {
+          return { project: proj, worktreePath: proj.path }
+        }
+      }
+
+      const directProj = catalog.projectById.get(focusedWorkspaceId)
+      if (directProj) {
+        return { project: directProj, worktreePath: directProj.path }
+      }
     }
+
+    const cleanDisplay = focusedDisplayName?.trim()
+    if (cleanDisplay) {
+      for (const ws of catalog.workspacesById.values()) {
+        if (ws.name === cleanDisplay || ws.projectName === cleanDisplay) {
+          const project =
+            (ws.projectId ? catalog.projectById.get(ws.projectId) : undefined) ??
+            catalog.projectByRealPath.get(ws.realPath) ??
+            null
+          if (project) return { project, worktreePath: ws.realPath }
+        }
+      }
+      const projByName = catalog.projects.find((p) => p.name === cleanDisplay)
+      if (projByName) {
+        return { project: projByName, worktreePath: projByName.path }
+      }
+    }
+
     const fallback = catalog.projects[0] ?? null
     return { project: fallback, worktreePath: fallback?.path ?? null }
   }
 
+  const eventDisposables = [
+    orca.events.on('workspace.changed', (payload) => {
+      const wsId = payload?.context?.workspaceId?.trim() || null
+      const branch = payload?.context?.branch?.trim() || null
+      const displayName = payload?.context?.displayName?.trim() || null
+      const key = `${wsId ?? ''}|${branch ?? ''}|${displayName ?? ''}`
+      if (key === lastBroadcastWorkspaceKey) return
+      lastBroadcastWorkspaceKey = key
+
+      if (workspaceBroadcastTimer) {
+        clearTimeout(workspaceBroadcastTimer)
+      }
+      workspaceBroadcastTimer = setTimeout(() => {
+        workspaceBroadcastTimer = null
+        orca.panels.post('hub.workspaceChanged', {
+          workspaceId: wsId,
+          branch,
+          displayName
+        })
+      }, 80)
+      if (typeof workspaceBroadcastTimer.unref === 'function') {
+        workspaceBroadcastTimer.unref()
+      }
+    }),
+    orca.events.on('workspace.created', () => {
+      orca.panels.post('hub.projectsChanged', { reason: 'created' })
+    }),
+    orca.events.on('workspace.removed', () => {
+      orca.panels.post('hub.projectsChanged', { reason: 'removed' })
+    })
+  ]
+
   const disposables = [
+    ...eventDisposables,
     orca.panels.handle('hub.listProjects', async () => {
       const { catalog, focusedWorkspaceId, focusedBranch } = await fetchLocalProjectCatalog(
         orca,
@@ -257,10 +325,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     }),
 
     orca.panels.handle('hub.loadProject', async (input) => {
-      const { catalog, focusedWorkspaceId, focusedBranch } = await fetchLocalProjectCatalog(
-        orca,
-        realpathFn
-      )
+      const { catalog, focusedWorkspaceId, focusedBranch, focusedDisplayName } =
+        await fetchLocalProjectCatalog(orca, realpathFn)
 
       if (input.mode === 'manual') {
         const canonical = await validateAllowedProjectPath(input.path ?? '', catalog, realpathFn)
@@ -282,7 +348,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
       const effectiveWorkspaceId = input.workspaceId ?? focusedWorkspaceId
       const effectiveBranch = input.branch ?? focusedBranch
-      const auto = resolveAutoTarget(catalog, effectiveWorkspaceId)
+      const effectiveDisplayName = input.displayName ?? focusedDisplayName
+      const auto = resolveAutoTarget(catalog, effectiveWorkspaceId, effectiveDisplayName)
 
       return await buildProjectSnapshot({
         catalog,
@@ -590,6 +657,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   ]
 
   return () => {
+    if (workspaceBroadcastTimer) {
+      clearTimeout(workspaceBroadcastTimer)
+      workspaceBroadcastTimer = null
+    }
     if (activeDetailsAbort) {
       activeDetailsAbort.abort()
       activeDetailsAbort = null

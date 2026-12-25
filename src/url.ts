@@ -1,6 +1,6 @@
 // URL safety validation, relative URL resolution, Git remote normalization,
 // Apollo portal URL synthesis, and verified CCloud FastQuery URL builder.
-import type { DatabaseEngine } from './protocol.ts'
+import type { DatabaseEngine, DatabaseLinkKind } from './protocol.ts'
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
 const SCP_SSH_REMOTE_RE = /^git@([a-zA-Z0-9.-]+):([^/\s][^:\s]*)$/
@@ -132,16 +132,34 @@ export function buildApolloUrlWithAppId(
   return safeBase
 }
 
+export type BuiltDatabaseLink = {
+  /** Convenience primary URL (same as `fastQueryUrl` when exact, else `consoleUrl`). */
+  url: string | null
+  /** Strictly the verified exact SQL `/coop/fast-query?...` deep-link, or null when unavailable. */
+  fastQueryUrl: string | null
+  /** Real CCloud console URL (exact FastQuery, team Resource Manage for Redis, or FastQuery home). */
+  consoleUrl: string | null
+  exactDeepLink: boolean
+  linkKind: DatabaseLinkKind
+}
+
 /**
- * Builds a verified CCloud FastQuery console URL (`/coop/fast-query`) on the same origin as `appUrl`.
+ * Builds verified CCloud database/cache console links on the same origin as `appUrl`.
  *
- * Verified contract from CCloud FastQuery SPA (`componentDidMount`):
- *   `/coop/fast-query?clusterId=<clusterId>&teamId=<teamId>&resourceType=<SQLType>&instanceId=<instanceId>&identity=<dbName>`
- *   where `resourceType` ∈ {MySQL, PolarDB, Oceanbase, EdgeMySQL, PostgreSQL}.
- *
- * For non-SQL resources (e.g. Redis) or APM-only discoveries lacking `instanceId`/`teamId`,
- * omits deep-link query params and returns the clean `${origin}/coop/fast-query` entry URL
- * (`exactDeepLink: false`) so CCloud never displays a false permission error toast.
+ * Verified directly against CCloud prod (`ccloud.cvte.com`) and UAT (`ccloud.gz.cvte.cn`)
+ * `FastQuery/index.tsx` (`componentDidMount`) and `ResourceManage/index.tsx`:
+ * - SQL engines (`MySQL`, `PolarDB`, `Oceanbase`, `EdgeMySQL`, `PostgreSQL`) with valid
+ *   `clusterId`, `teamId`, `instanceId`, and `identity`:
+ *   `${origin}/coop/fast-query?clusterId=<clusterId>&teamId=<teamId>&resourceType=<SQLType>&instanceId=<instanceId>&identity=<dbName>`
+ *   (`exactDeepLink: true`, `linkKind: 'fast-query'`).
+ * - `Redis`: CCloud `/coop/fast-query` `componentDidMount` explicitly excludes Redis from URL
+ *   query-param auto-selection (passing query params triggers a false permission error toast).
+ *   Therefore Redis NEVER receives a generic `/coop/fast-query` link disguised as quick-query;
+ *   instead it links honestly to `${origin}/product/resource-manage?tid=<teamId>`
+ *   (`exactDeepLink: false`, `linkKind: 'resource-manage'`) when `teamId` is known.
+ * - SQL resources lacking `instanceId`/`teamId` (e.g. APM-only discoveries not in `.ccloud.yml`):
+ *   omits deep-link query params and returns `${origin}/coop/fast-query` as `consoleUrl`
+ *   (`fastQueryUrl: null`, `exactDeepLink: false`, `linkKind: 'fast-query-home'`).
  */
 export function buildCCloudFastQueryUrl(params: {
   appUrl: string | null | undefined
@@ -150,20 +168,31 @@ export function buildCCloudFastQueryUrl(params: {
   engine: DatabaseEngine
   instanceId: number | null | undefined
   identity: string | null | undefined
-}): { url: string | null; exactDeepLink: boolean } {
+}): BuiltDatabaseLink {
   const safeAppUrl = sanitizeExternalUrl(params.appUrl)
   if (!safeAppUrl) {
-    return { url: null, exactDeepLink: false }
+    return {
+      url: null,
+      fastQueryUrl: null,
+      consoleUrl: null,
+      exactDeepLink: false,
+      linkKind: 'none'
+    }
   }
 
   let origin: string
   try {
     origin = new URL(safeAppUrl).origin
   } catch {
-    return { url: null, exactDeepLink: false }
+    return {
+      url: null,
+      fastQueryUrl: null,
+      consoleUrl: null,
+      exactDeepLink: false,
+      linkKind: 'none'
+    }
   }
 
-  const baseUrl = new URL('/coop/fast-query', origin)
   const cleanTeamId = params.teamId?.trim() || ''
   const cleanIdentity = params.identity?.trim() || ''
   const hasValidInstance =
@@ -172,6 +201,29 @@ export function buildCCloudFastQueryUrl(params: {
     params.instanceId > 0
   const hasValidCluster = Number.isInteger(params.clusterId) && params.clusterId > 0
 
+  if (params.engine === 'Redis') {
+    if (!cleanTeamId) {
+      return {
+        url: null,
+        fastQueryUrl: null,
+        consoleUrl: null,
+        exactDeepLink: false,
+        linkKind: 'none'
+      }
+    }
+    const rmUrl = new URL('/product/resource-manage', origin)
+    rmUrl.searchParams.set('tid', cleanTeamId)
+    const safeRmUrl = sanitizeExternalUrl(rmUrl.toString())
+    return {
+      url: safeRmUrl,
+      fastQueryUrl: null,
+      consoleUrl: safeRmUrl,
+      exactDeepLink: false,
+      linkKind: safeRmUrl ? 'resource-manage' : 'none'
+    }
+  }
+
+  const baseUrl = new URL('/coop/fast-query', origin)
   if (
     FAST_QUERY_SQL_ENGINES.has(params.engine) &&
     hasValidCluster &&
@@ -185,12 +237,22 @@ export function buildCCloudFastQueryUrl(params: {
     baseUrl.searchParams.set('instanceId', String(params.instanceId))
     baseUrl.searchParams.set('identity', cleanIdentity)
     const exactUrl = sanitizeExternalUrl(baseUrl.toString())
-    return { url: exactUrl, exactDeepLink: Boolean(exactUrl) }
+    return {
+      url: exactUrl,
+      fastQueryUrl: exactUrl,
+      consoleUrl: exactUrl,
+      exactDeepLink: Boolean(exactUrl),
+      linkKind: exactUrl ? 'fast-query' : 'none'
+    }
   }
 
+  const fallbackHome = sanitizeExternalUrl(baseUrl.toString())
   return {
-    url: sanitizeExternalUrl(baseUrl.toString()),
-    exactDeepLink: false
+    url: fallbackHome,
+    fastQueryUrl: null,
+    consoleUrl: fallbackHome,
+    exactDeepLink: false,
+    linkKind: fallbackHome ? 'fast-query-home' : 'none'
   }
 }
 
