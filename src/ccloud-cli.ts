@@ -1,6 +1,7 @@
 // Safe `ccloud-cli` discovery, environment probe, `app comprehensive` allowlist parser,
-// `observe dependencies` DB discovery, `config init`, and bounded-concurrency runner.
-// Never uses shell interpolation and NEVER persists, logs, or forwards envConfigList secrets.
+// `observe dependencies` DB host/port discovery, build-template detail/search/history,
+// build trigger/status/log/cancel, `config init`, and bounded-concurrency runner.
+// Never uses shell interpolation and NEVER persists, logs, or forwards secrets or shell commands.
 import { execFile } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
 import { access } from 'node:fs/promises'
@@ -8,35 +9,55 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   databaseEngineOrder,
+  inferPortFromHost,
+  matchAppForBuildTemplate,
   normalizeDatabaseEngine,
   normalizeSlug,
+  parseValidPort,
   type CCloudYamlResource
 } from './ccloud-yml.ts'
 import type {
   ApolloIdSource,
   AppComprehensiveSummary,
   AppDatabaseInfo,
+  BuildImageArtifact,
+  BuildTaskPhase,
+  BuildTaskSummary,
+  BuildTemplateDetailSummary,
   CCloudApp,
+  CCloudBuildTemplate,
   CliEnvironmentStatus,
-  DatabaseEngine
+  DatabaseEngine,
+  GetBuildLogResult
 } from './protocol.ts'
 import {
   buildApolloUrlWithAppId,
-  buildCCloudFastQueryUrl,
+  buildCCloudBuildTaskUrl,
+  buildCCloudTemplateUrls,
+  buildFullImageRef,
+  DEFAULT_CCLOUD_BUILD_ORIGIN,
+  extractUrlOrigin,
   resolveExternalUrl,
   sanitizeApolloAppId
 } from './url.ts'
 
 export const DEFAULT_COMPREHENSIVE_TIMEOUT_MS = 15_000
 export const DEFAULT_DEPENDENCIES_TIMEOUT_MS = 12_000
+export const DEFAULT_BUILD_DETAIL_TIMEOUT_MS = 14_000
+export const DEFAULT_BUILD_ACTION_TIMEOUT_MS = 30_000
 export const DEFAULT_PROBE_TIMEOUT_MS = 8_000
 export const DEFAULT_CONFIG_INIT_TIMEOUT_MS = 60_000
 export const DEFAULT_CONCURRENCY = 2
 export const DEFAULT_DEPENDENCIES_LOOKBACK_MS = 6 * 60 * 60 * 1000 // 6 hours
 
-const SAFE_APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+export const SAFE_APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
+const INVALID_BRANCH_CHARS_RE = /[\s~^:?*[\]\\]/
 const AUTH_REQUIRED_RE =
   /\[AUTH_REQUIRED\]|\bAUTH_REQUIRED\b|请先执行\s+ccloud-cli\s+auth\s+login|当前未登录/i
+const IMAGE_REGISTRY_155003_RE = /\b155003\b/
+const IMAGE_REGISTRY_155004_RE = /\b155004\b/
+
 const DIRECT_APOLLO_ENV_KEYS = new Set(['APOLLO_APP_ID', 'APP_ID', 'app.id'])
 const JVM_OPTS_ENV_KEYS = new Set([
   'JAVA_OPTS',
@@ -77,6 +98,84 @@ export type ExecFileRunner = (
 ) => Promise<ExecFileResult>
 
 export type BinaryResolver = () => Promise<string | null>
+
+export function isValidBranchName(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 200) return false
+  if (CONTROL_CHARS_RE.test(trimmed) || INVALID_BRANCH_CHARS_RE.test(trimmed)) return false
+  if (trimmed.startsWith('-') || trimmed.startsWith('/') || trimmed.endsWith('/')) return false
+  if (trimmed.includes('..') || trimmed.includes('@{') || trimmed.endsWith('.lock')) return false
+  return true
+}
+
+export function isPositiveIntId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+export function detectImageRegistryErrorCode(text: string): '155003' | '155004' | null {
+  if (IMAGE_REGISTRY_155003_RE.test(text)) return '155003'
+  if (IMAGE_REGISTRY_155004_RE.test(text)) return '155004'
+  return null
+}
+
+export function formatImageRegistryErrorMessage(
+  code: '155003' | '155004',
+  templateId?: number | null
+): string {
+  const tplHint = templateId ? `模板 #${templateId}` : '该构建模板'
+  if (code === '155003') {
+    return `[155003] 构建镜像未通过平台登记校验，构建任务未创建。请先核对 ${tplHint} 的 buildImage 与 taskCode 登记配置，切勿直接重试。`
+  }
+  return `[155004] 基础镜像未通过平台登记校验，构建任务未创建。请先核对 ${tplHint} 的 baseImage 与 validBaseImage 登记配置，切勿直接重试。`
+}
+
+export function classifyBuildState(
+  state: number | null,
+  stateDesc: string | null | undefined
+): { phase: BuildTaskPhase; terminal: boolean } {
+  const desc = stateDesc?.trim() || ''
+  if (desc.includes('取消') || desc.toLowerCase().includes('cancel')) {
+    return { phase: 'cancelled', terminal: true }
+  }
+  if (state !== null && Number.isFinite(state)) {
+    if (state < 50) {
+      return { phase: 'running', terminal: false }
+    }
+    if (state === 50) {
+      return { phase: 'succeeded', terminal: true }
+    }
+    if (state === 100 || state === 10000) {
+      return { phase: 'cancelled', terminal: true }
+    }
+    return { phase: 'failed', terminal: true }
+  }
+
+  if (desc.includes('成功') || desc.toLowerCase().includes('success')) {
+    return { phase: 'succeeded', terminal: true }
+  }
+  if (
+    desc.includes('失败') ||
+    desc.includes('超时') ||
+    desc.includes('异常') ||
+    desc.includes('错误') ||
+    desc.toLowerCase().includes('fail')
+  ) {
+    return { phase: 'failed', terminal: true }
+  }
+  if (
+    desc.includes('调度') ||
+    desc.includes('执行') ||
+    desc.includes('排队') ||
+    desc.includes('等待') ||
+    desc.includes('构建中') ||
+    desc.includes('运行') ||
+    desc.toLowerCase().includes('running') ||
+    desc.toLowerCase().includes('pending')
+  ) {
+    return { phase: 'running', terminal: false }
+  }
+  return { phase: 'unknown', terminal: false }
+}
 
 export function buildCommonBinDirs(homeDir = os.homedir()): string[] {
   const dirs: string[] = [
@@ -221,7 +320,6 @@ export function extractJsonObject(rawStdout: string): Record<string, unknown> | 
       ? (parsed as Record<string, unknown>)
       : null
   } catch {
-    // Fallback if CLI prepended/appended non-JSON banner lines.
     const start = trimmed.indexOf('{')
     const end = trimmed.lastIndexOf('}')
     if (start < 0 || end <= start) return null
@@ -236,9 +334,23 @@ export function extractJsonObject(rawStdout: string): Record<string, unknown> | 
   }
 }
 
+function asNonEmptyString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed : null
+}
+
+function asFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw.trim())
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
 /**
- * Inspects container envConfigList IN-MEMORY strictly to extract non-secret Apollo AppId overrides
- * (`APOLLO_APP_ID`, `APP_ID`, `app.id`, or `-Dapp.id=...` / `-Dapollo.app.id=...` in `JAVA_OPTS`).
+ * Inspects container envConfigList IN-MEMORY strictly to extract non-secret Apollo AppId overrides.
  * NEVER returns, logs, persists, or copies any other env var value.
  */
 function extractSafeApolloIdFromEnvList(rawEnvList: unknown): string | null {
@@ -275,22 +387,6 @@ function extractSafeApolloIdFromEnvList(rawEnvList: unknown): string | null {
   return jvmFallback
 }
 
-function asNonEmptyString(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  return trimmed ? trimmed : null
-}
-
-/**
- * Strictly allowlist-extracts safe navigation links, non-secret runtime metadata
- * (`namespace`, `clusterName`, `appType`), and resolves Apollo AppId using generic priority:
- *   1. Container env / JVM `-Dapp.id` override (only non-secret Apollo ID tokens)
- *   2. Local repository `app.id` (`META-INF/app.properties` > `application.properties`/`.yml`),
- *      skipped for clearly non-Java frontend apps that have no Apollo configured in CCloud
- *   3. CCloud `appOtherConfig.apolloAppId`
- *
- * NEVER stores, logs, or forwards `envConfigList` or any credential fields.
- */
 export function parseAppComprehensiveOutput(
   rawStdout: string,
   appId: string,
@@ -350,17 +446,11 @@ export function parseAppComprehensiveOutput(
     null
   const appType = asNonEmptyString(data.appType) ?? asNonEmptyString(appConfig?.appType)
 
-  // Generic Apollo AppId resolution priority (zero hardcoding):
-  // 1. Runtime container env/JVM override (`APOLLO_APP_ID`, `APP_ID`, `-Dapp.id=...`)
   const envApolloAppId =
     extractSafeApolloIdFromEnvList(appConfig?.envConfigList) ??
     extractSafeApolloIdFromEnvList(lastVersionConfig?.envConfigList)
-
-  // 2. CCloud `appOtherConfig.apolloAppId` (validated & placeholder-filtered)
   const ccloudApolloAppId = sanitizeApolloAppId(appOtherConfig?.apolloAppId)
 
-  // 3. Local repository `app.id` (`META-INF/app.properties` / `application.properties` / `.yml`),
-  //    guarded so non-Java frontend apps without CCloud Apollo config don't inherit a sibling Java module's ID.
   const isNonJavaFrontend =
     Boolean(appType) && NON_JAVA_FRONTEND_APP_TYPES.has(appType!.toLowerCase())
   const localApolloAppId =
@@ -411,18 +501,21 @@ export type ApmObservedDatabase = {
   engine: DatabaseEngine
   dbName: string | null
   host: string | null
+  port: number | null
 }
 
 function sanitizeObservedHost(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   if (!trimmed || /[\s/\\:?&#]/.test(trimmed) || trimmed.length > 253) return null
-  return trimmed
+  const atIdx = trimmed.lastIndexOf('@')
+  const host = atIdx >= 0 ? trimmed.slice(atIdx + 1).trim() : trimmed
+  return host || null
 }
 
 /**
- * Extracts ONLY non-secret database & Redis dependency records from
- * `ccloud-cli observe dependencies` JSON output.
+ * Extracts ONLY non-secret database & Redis dependency records (engine, dbName, host, port)
+ * from `ccloud-cli observe dependencies` JSON output.
  */
 export function parseObserveDependenciesOutput(rawStdout: string): ApmObservedDatabase[] {
   const root = extractJsonObject(rawStdout)
@@ -454,14 +547,18 @@ export function parseObserveDependenciesOutput(rawStdout: string): ApmObservedDa
       (typeof meta?.db === 'string' && meta.db.trim()) ||
       ''
     const host = sanitizeObservedHost(rec.calleeHost) ?? sanitizeObservedHost(meta?.host)
+    const port = parseValidPort(meta?.port ?? rec.port)
 
-    // Infer engine from host/db if callTypeName is generic (e.g. JDBC / DB)
     if (!engine && rawDb && host) {
       const lowerHost = host.toLowerCase()
       if (lowerHost.includes('polardb')) engine = 'PolarDB'
       else if (lowerHost.includes('oceanbase') || lowerHost.includes('ob-proxy')) engine = 'Oceanbase'
       else if (lowerHost.includes('postgres') || lowerHost.includes('pgsql')) engine = 'PostgreSQL'
-      else if (lowerHost.includes('mysql') || lowerHost.includes('tidb') || lowerHost.includes('rds')) {
+      else if (
+        lowerHost.includes('mysql') ||
+        lowerHost.includes('tidb') ||
+        lowerHost.includes('rds')
+      ) {
         engine = 'MySQL'
       }
     }
@@ -470,11 +567,11 @@ export function parseObserveDependenciesOutput(rawStdout: string): ApmObservedDa
     if (!rawDb && !host) continue
 
     const dbName = rawDb || null
-    const key = `${engine}|${(dbName ?? '').toLowerCase()}|${(host ?? '').toLowerCase()}`
+    const key = `${engine}|${(dbName ?? '').toLowerCase()}|${(host ?? '').toLowerCase()}|${port ?? ''}`
     if (seen.has(key)) continue
     seen.add(key)
 
-    result.push({ engine, dbName, host })
+    result.push({ engine, dbName, host, port })
   }
 
   return result
@@ -486,7 +583,6 @@ function hostSimilarityScore(hostA: string | null, hostB: string | null): number
   const b = hostB.toLowerCase()
   if (a === b) return 100
 
-  // Compare leading subdomain tokens (e.g. `encloud-resource-library-rwsplit` vs `encloud-resource-library-mysql-master-3561`)
   const headA = a.split('.')[0] ?? ''
   const headB = b.split('.')[0] ?? ''
   const tokensA = new Set(headA.split(/[-_]+/).filter((t) => t.length >= 2))
@@ -500,11 +596,11 @@ function hostSimilarityScore(hostA: string | null, hostB: string | null): number
 
 /**
  * Merges pure-fs `.ccloud.yml` matched DBs with APM-observed runtime DB dependencies,
- * enriching APM discoveries with `.ccloud.yml` `instanceId`/`resourceId`/`teamId` to synthesize
- * verified CCloud `/coop/fast-query` deep-links whenever possible.
+ * always keeping `host` and `port` paired from the SAME endpoint (preferring live APM
+ * `calleeMetadata.host` + `calleeMetadata.port` when observed).
  */
 export function mergeAppDatabases(params: {
-  app: Pick<CCloudApp, 'clusterId' | 'teamId' | 'appUrl' | 'databases'>
+  app: Pick<CCloudApp, 'clusterId' | 'teamId' | 'databases'>
   yamlResources: readonly CCloudYamlResource[]
   apmDatabases: readonly ApmObservedDatabase[]
 }): AppDatabaseInfo[] {
@@ -514,7 +610,6 @@ export function mergeAppDatabases(params: {
   const makeKey = (db: Pick<AppDatabaseInfo, 'engine' | 'identity' | 'instanceId' | 'host'>) =>
     `${db.engine}|${db.identity.toLowerCase()}|${db.instanceId ?? (db.host ?? '').toLowerCase()}`
 
-  // 1. Seed with pure-fs `.ccloud.yml` matched databases
   for (const cfgDb of app.databases) {
     merged.set(makeKey(cfgDb), { ...cfgDb })
   }
@@ -525,7 +620,6 @@ export function mergeAppDatabases(params: {
     return true
   })
 
-  // 2. Merge APM-discovered databases and enrich with `.ccloud.yml` instance metadata
   for (const obs of apmDatabases) {
     let matchedYaml: CCloudYamlResource | null = null
 
@@ -552,37 +646,37 @@ export function mergeAppDatabases(params: {
         matchedYaml = candidates[0]
       }
     } else if (obs.engine === 'Redis' && obs.host) {
-      // If an already-matched config Redis shares this exact host, upgrade it to `source: 'both'`
       const existingRedis = [...merged.values()].find(
         (d) => d.engine === 'Redis' && d.host?.toLowerCase() === obs.host?.toLowerCase()
       )
       if (existingRedis) {
         existingRedis.source = 'both'
+        if (obs.port !== null) {
+          existingRedis.port = obs.port
+        }
         continue
       }
     }
 
     if (matchedYaml) {
-      const fq = buildCCloudFastQueryUrl({
-        appUrl: app.appUrl,
-        clusterId: matchedYaml.clusterId,
-        teamId: matchedYaml.teamId ?? app.teamId,
-        engine: matchedYaml.engine,
-        instanceId: matchedYaml.instanceId,
-        identity: matchedYaml.identity
-      })
+      // Keep host and port paired from the same source endpoint so we never pair a PaaS host with an RDS port.
+      const useObservedEndpoint = Boolean(obs.host)
+      const host = useObservedEndpoint
+        ? obs.host
+        : (matchedYaml.masterHost ?? matchedYaml.slaveHost)
+      const port = useObservedEndpoint
+        ? (obs.port ?? inferPortFromHost(obs.host, matchedYaml.engine))
+        : (matchedYaml.port ?? inferPortFromHost(host, matchedYaml.engine))
+
       const entry: AppDatabaseInfo = {
         engine: matchedYaml.engine,
         name: matchedYaml.name,
         identity: matchedYaml.identity,
-        host: matchedYaml.masterHost ?? obs.host ?? matchedYaml.slaveHost,
+        host,
+        port,
         clusterId: matchedYaml.clusterId,
         instanceId: matchedYaml.instanceId,
         resourceId: matchedYaml.resourceId,
-        fastQueryUrl: fq.fastQueryUrl,
-        consoleUrl: fq.consoleUrl,
-        linkKind: fq.linkKind,
-        exactDeepLink: fq.exactDeepLink,
         source: 'apm'
       }
       const key = makeKey(entry)
@@ -595,28 +689,16 @@ export function mergeAppDatabases(params: {
       continue
     }
 
-    // APM-only discovery without matching `.ccloud.yml` resource entry
     const identity = obs.dbName ?? obs.host ?? obs.engine
-    const fq = buildCCloudFastQueryUrl({
-      appUrl: app.appUrl,
-      clusterId: app.clusterId,
-      teamId: app.teamId,
-      engine: obs.engine,
-      instanceId: null,
-      identity
-    })
     const apmOnly: AppDatabaseInfo = {
       engine: obs.engine,
       name: identity,
       identity,
       host: obs.host,
+      port: obs.port ?? inferPortFromHost(obs.host, obs.engine),
       clusterId: app.clusterId,
       instanceId: null,
       resourceId: null,
-      fastQueryUrl: fq.fastQueryUrl,
-      consoleUrl: fq.consoleUrl,
-      linkKind: fq.linkKind,
-      exactDeepLink: fq.exactDeepLink,
       source: 'apm'
     }
     const key = makeKey(apmOnly)
@@ -629,13 +711,420 @@ export function mergeAppDatabases(params: {
     .sort((a, b) => {
       const engDiff = databaseEngineOrder(a.engine) - databaseEngineOrder(b.engine)
       if (engDiff !== 0) return engDiff
-      // Confirmed/APM-observed entries slightly ahead of config-only within same engine
       const srcScore = (s: AppDatabaseInfo['source']) => (s === 'both' ? 0 : s === 'apm' ? 1 : 2)
       const srcDiff = srcScore(a.source) - srcScore(b.source)
       if (srcDiff !== 0) return srcDiff
       return a.identity.localeCompare(b.identity)
     })
     .slice(0, 8)
+}
+
+/**
+ * Strictly allowlist-extracts non-secret metadata from `ccloud-cli build-template detail`.
+ * NEVER extracts, caches, or logs `buildCommand` / `runCommand` / shell hook scripts.
+ */
+export function parseBuildTemplateDetailOutput(
+  rawStdout: string,
+  options?: {
+    fallbackTemplateId?: number
+    ccloudOrigin?: string | null
+    editUrl?: string | null
+    buildHistoryUrl?: string | null
+    apps?: readonly CCloudApp[]
+    now?: number
+  }
+): BuildTemplateDetailSummary | null {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const rawId = asFiniteNumber(data.templateId ?? data.tplId ?? data.id) ?? options?.fallbackTemplateId
+  if (!isPositiveIntId(rawId)) return null
+
+  const name = asNonEmptyString(data.name) ?? `Template #${rawId}`
+  const teamId = asNonEmptyString(data.teamId)
+  const gitlabUrl = asNonEmptyString(data.gitlabUrl)
+  const buildName = asNonEmptyString(data.buildName) ?? asNonEmptyString(data.buildType)
+  const taskCode = asNonEmptyString(data.taskCode)
+  const branch = asNonEmptyString(data.branch)
+  const imageRepo = asNonEmptyString(data.imageRepo)
+  const imageName = asNonEmptyString(data.imageName)
+  const enableIncrementalBuild = Boolean(data.enableIncrementalBuild)
+
+  const urls = buildCCloudTemplateUrls({
+    templateId: rawId,
+    ccloudOrigin: options?.ccloudOrigin,
+    editUrl: options?.editUrl,
+    buildHistoryUrl: options?.buildHistoryUrl,
+    taskCode,
+    imageRepo,
+    imageName
+  })
+
+  const matchedApp = options?.apps
+    ? matchAppForBuildTemplate({ name, imageName, teamId }, options.apps)
+    : null
+
+  return {
+    templateId: rawId,
+    teamId,
+    name,
+    gitlabUrl,
+    buildName,
+    taskCode,
+    branch,
+    imageRepo,
+    imageName,
+    enableIncrementalBuild,
+    templateUrl: urls.templateUrl,
+    buildHistoryUrl: urls.buildHistoryUrl,
+    artifactUrl: urls.artifactUrl,
+    artifactKind: urls.artifactKind,
+    artifactLabel: urls.artifactLabel,
+    matchedAppId: matchedApp?.appId ?? null,
+    matchedAppName: matchedApp?.appName ?? null,
+    latestBuild: null,
+    fetchedAt: options?.now ?? Date.now(),
+    fromCache: false,
+    error: null
+  }
+}
+
+export function parseBuildHistoryLatestTask(
+  rawStdout: string,
+  options?: {
+    templateId?: number | null
+    ccloudOrigin?: string | null
+    taskCode?: string | null
+    imageRepo?: string | null
+    imageName?: string | null
+  }
+): BuildTaskSummary | null {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const tasks = Array.isArray(data.tasks) ? data.tasks : []
+  const first = tasks[0]
+  if (!first || typeof first !== 'object' || Array.isArray(first)) return null
+  const rec = first as Record<string, unknown>
+
+  const taskId = asFiniteNumber(rec.taskId)
+  if (!isPositiveIntId(taskId)) return null
+
+  const state = asFiniteNumber(rec.state)
+  const stateDesc = asNonEmptyString(rec.stateDesc) ?? '未知状态'
+  const { phase, terminal } = classifyBuildState(state, stateDesc)
+  const tplId = asFiniteNumber(data.tplId) ?? options?.templateId ?? null
+  const origin = extractUrlOrigin(options?.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+  const urls = tplId
+    ? buildCCloudTemplateUrls({
+        templateId: tplId,
+        ccloudOrigin: origin,
+        taskCode: options?.taskCode,
+        imageRepo: options?.imageRepo,
+        imageName: options?.imageName,
+        latestTaskId: taskId
+      })
+    : null
+
+  return {
+    taskId,
+    templateId: tplId,
+    appId: asNonEmptyString(rec.appId) ?? asNonEmptyString(data.appId),
+    branch: asNonEmptyString(rec.branch),
+    state,
+    stateDesc,
+    phase,
+    terminal,
+    triggerTime: asFiniteNumber(rec.triggerTime),
+    caller: asNonEmptyString(rec.caller),
+    image: null,
+    error: null,
+    taskUrl: buildCCloudBuildTaskUrl({ templateId: tplId, taskId, ccloudOrigin: origin }),
+    artifactUrl: urls?.artifactUrl ?? null
+  }
+}
+
+export function parseSearchBuildTemplatesOutput(
+  rawStdout: string,
+  options?: {
+    gitRepoPath?: string | null
+    ccloudOrigin?: string | null
+    apps?: readonly CCloudApp[]
+  }
+): CCloudBuildTemplate[] {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return []
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const items = Array.isArray(data.result) ? data.result : []
+  const normalizedTargetRepo = options?.gitRepoPath?.trim().toLowerCase().replace(/\.git$/, '') || ''
+  const origin = extractUrlOrigin(options?.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+
+  const scored: Array<{ tpl: CCloudBuildTemplate; matchScore: number }> = []
+  const seen = new Set<number>()
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const templateId = asFiniteNumber(rec.templateId ?? rec.tplId ?? rec.id)
+    if (!isPositiveIntId(templateId) || seen.has(templateId)) continue
+    seen.add(templateId)
+
+    const name = asNonEmptyString(rec.name) ?? `Template #${templateId}`
+    const teamId = asNonEmptyString(rec.teamId)
+    const teamName = asNonEmptyString(rec.teamName)
+    const buildName = asNonEmptyString(rec.buildName) ?? asNonEmptyString(rec.buildType)
+    const taskCode = asNonEmptyString(rec.taskCode)
+    const branch = asNonEmptyString(rec.branch)
+    const repoPath = asNonEmptyString(rec.repositoryPath)
+    const imageRepo = asNonEmptyString(rec.imageRepo)
+    const imageName = asNonEmptyString(rec.imageName)
+
+    const urls = buildCCloudTemplateUrls({
+      templateId,
+      ccloudOrigin: origin,
+      taskCode,
+      imageRepo,
+      imageName
+    })
+
+    const matchedApp = options?.apps
+      ? matchAppForBuildTemplate({ name, imageName, teamId }, options.apps)
+      : null
+
+    let matchScore = 0
+    if (normalizedTargetRepo && repoPath) {
+      const candidateRepo = repoPath.toLowerCase().replace(/\.git$/, '')
+      if (candidateRepo === normalizedTargetRepo) matchScore = 100
+      else if (candidateRepo.endsWith(`/${normalizedTargetRepo.split('/').pop() ?? ''}`)) {
+        matchScore = 50
+      }
+    }
+
+    scored.push({
+      matchScore,
+      tpl: {
+        templateId,
+        name,
+        teamId,
+        teamName,
+        buildName,
+        taskCode,
+        branch,
+        imageRepo,
+        imageName,
+        gitlabUrl: repoPath,
+        templateUrl: urls.templateUrl,
+        buildHistoryUrl: urls.buildHistoryUrl,
+        artifactUrl: urls.artifactUrl,
+        artifactKind: urls.artifactKind,
+        artifactLabel: urls.artifactLabel,
+        matchedAppId: matchedApp?.appId ?? null,
+        matchedAppName: matchedApp?.appName ?? null,
+        matchedAppUrl: matchedApp?.appUrl ?? null,
+        source: 'search'
+      }
+    })
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.matchScore - a.matchScore ||
+      a.tpl.name.localeCompare(b.tpl.name) ||
+      a.tpl.templateId - b.tpl.templateId
+  )
+  return scored.map((s) => s.tpl)
+}
+
+function parseBuildImageObject(
+  rawImage: unknown,
+  fallbackRepo?: string | null,
+  fallbackName?: string | null
+): BuildImageArtifact | null {
+  if (!rawImage || typeof rawImage !== 'object' || Array.isArray(rawImage)) return null
+  const rec = rawImage as Record<string, unknown>
+  const imageRepo = asNonEmptyString(rec.imageRepo) ?? fallbackRepo ?? null
+  const imageName = asNonEmptyString(rec.imageName) ?? fallbackName ?? null
+  const imageTag = asNonEmptyString(rec.imageTag)
+  const imageDigest = asNonEmptyString(rec.imageDigest)
+  if (!imageTag && !imageRepo && !imageName) return null
+
+  return {
+    imageRepo,
+    imageName,
+    imageTag,
+    imageDigest,
+    fullImageRef: buildFullImageRef({ imageRepo, imageName, imageTag })
+  }
+}
+
+export function parseBuildTriggerOutput(
+  rawStdout: string,
+  options: {
+    templateId: number
+    appId?: string | null
+    branch: string
+    ccloudOrigin?: string | null
+    taskCode?: string | null
+    imageRepo?: string | null
+    imageName?: string | null
+  }
+): BuildTaskSummary | null {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const taskId = asFiniteNumber(data.taskId ?? data.id)
+  if (!isPositiveIntId(taskId)) return null
+
+  const state = asFiniteNumber(data.state)
+  const stateDesc = asNonEmptyString(data.stateDesc) ?? '调度中'
+  const { phase, terminal } = classifyBuildState(state ?? 0, stateDesc)
+  const origin = extractUrlOrigin(options.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+  const urls = buildCCloudTemplateUrls({
+    templateId: options.templateId,
+    ccloudOrigin: origin,
+    taskCode: options.taskCode,
+    imageRepo: options.imageRepo,
+    imageName: options.imageName,
+    latestTaskId: taskId
+  })
+
+  return {
+    taskId,
+    templateId: asFiniteNumber(data.tplId) ?? options.templateId,
+    appId: asNonEmptyString(data.appId) ?? options.appId ?? null,
+    branch: asNonEmptyString(data.branch) ?? options.branch,
+    state: state ?? 0,
+    stateDesc,
+    phase,
+    terminal,
+    triggerTime: asFiniteNumber(data.triggerTime) ?? Date.now(),
+    caller: asNonEmptyString(data.caller),
+    image: parseBuildImageObject(data.image, options.imageRepo, options.imageName),
+    error: null,
+    taskUrl: buildCCloudBuildTaskUrl({
+      templateId: options.templateId,
+      taskId,
+      ccloudOrigin: origin
+    }),
+    artifactUrl: urls.artifactUrl
+  }
+}
+
+export function parseBuildStatusOutput(
+  rawStdout: string,
+  options: {
+    taskId: number
+    templateId?: number | null
+    appId?: string | null
+    branch?: string | null
+    ccloudOrigin?: string | null
+    taskCode?: string | null
+    imageRepo?: string | null
+    imageName?: string | null
+  }
+): BuildTaskSummary | null {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const taskId = asFiniteNumber(data.taskId) ?? options.taskId
+  if (!isPositiveIntId(taskId)) return null
+
+  const state = asFiniteNumber(data.state)
+  const stateDesc = asNonEmptyString(data.stateDesc) ?? '未知状态'
+  const { phase, terminal } = classifyBuildState(state, stateDesc)
+  const image = parseBuildImageObject(data.image, options.imageRepo, options.imageName)
+
+  let errorMsg: string | null = null
+  if (typeof data.error === 'string' && data.error.trim()) {
+    errorMsg = data.error.trim()
+  } else if (data.error && typeof data.error === 'object' && !Array.isArray(data.error)) {
+    const errRec = data.error as Record<string, unknown>
+    errorMsg =
+      asNonEmptyString(errRec.summary) ??
+      asNonEmptyString(errRec.message) ??
+      asNonEmptyString(errRec.detail)
+  }
+
+  const origin = extractUrlOrigin(options.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+  const tplId = options.templateId ?? asFiniteNumber(data.tplId) ?? null
+  const urls = tplId
+    ? buildCCloudTemplateUrls({
+        templateId: tplId,
+        ccloudOrigin: origin,
+        taskCode: options.taskCode,
+        imageRepo: image?.imageRepo ?? options.imageRepo,
+        imageName: image?.imageName ?? options.imageName,
+        latestTaskId: taskId
+      })
+    : null
+
+  return {
+    taskId,
+    templateId: tplId,
+    appId: asNonEmptyString(data.appId) ?? options.appId ?? null,
+    branch: asNonEmptyString(data.branch) ?? options.branch ?? null,
+    state,
+    stateDesc,
+    phase,
+    terminal,
+    triggerTime: asFiniteNumber(data.triggerTime),
+    caller: asNonEmptyString(data.caller),
+    image,
+    error: errorMsg,
+    taskUrl: buildCCloudBuildTaskUrl({ templateId: tplId, taskId, ccloudOrigin: origin }),
+    artifactUrl: urls?.artifactUrl ?? null
+  }
+}
+
+export function parseBuildLogOutput(
+  rawStdout: string,
+  taskId: number,
+  fallbackPosition: number
+): GetBuildLogResult | null {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+
+  const state = asFiniteNumber(data.state)
+  const stateDesc = asNonEmptyString(data.stateDesc) ?? '执行中'
+  const { phase, terminal } = classifyBuildState(state, stateDesc)
+  const posRaw = asFiniteNumber(data.position)
+  const position = posRaw !== null && posRaw >= 0 ? Math.floor(posRaw) : fallbackPosition
+  const content = typeof data.content === 'string' ? data.content : ''
+
+  return {
+    ok: true,
+    taskId,
+    state,
+    stateDesc,
+    phase,
+    terminal,
+    position,
+    content
+  }
 }
 
 export async function probeCCloudCliEnvironment(options?: {
@@ -673,7 +1162,6 @@ export async function probeCCloudCliEnvironment(options?: {
           .find(Boolean) ?? null
       : null
 
-  // Lightweight read-only auth check.
   const authRes = await runner(cliPath, ['team', 'list', '--request-timeout', '6'], {
     timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
     signal: options?.signal,
@@ -829,10 +1317,6 @@ export async function fetchAppComprehensive(params: {
   return { kind: 'ok', summary }
 }
 
-/**
- * Non-fatal read-only APM dependency fetch (`ccloud-cli observe dependencies`)
- * for runtime DB/Redis discovery. Respects AbortSignal and timeout cleanly.
- */
 export async function fetchAppDependencies(params: {
   cliPath: string
   appId: string
@@ -895,6 +1379,611 @@ export async function fetchAppDependencies(params: {
   }
 }
 
+export type BuildTemplateDetailOutcome =
+  | { kind: 'ok'; detail: BuildTemplateDetailSummary }
+  | { kind: 'auth_required'; message: string }
+  | { kind: 'aborted' }
+  | { kind: 'error'; detail: BuildTemplateDetailSummary }
+
+export async function fetchBuildTemplateDetail(params: {
+  cliPath: string
+  templateId: number
+  fallbackName?: string
+  ccloudOrigin?: string | null
+  editUrl?: string | null
+  buildHistoryUrl?: string | null
+  apps?: readonly CCloudApp[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+  now?: () => number
+}): Promise<BuildTemplateDetailOutcome> {
+  const now = params.now ?? Date.now
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+
+  if (!isPositiveIntId(params.templateId)) {
+    return {
+      kind: 'error',
+      detail: emptyErrorTemplateDetail(
+        params.templateId,
+        params.fallbackName ?? '未知模板',
+        '无效的 templateId',
+        now(),
+        params.ccloudOrigin
+      )
+    }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    ['build-template', 'detail', '--tpl-id', String(params.templateId), '--request-timeout', '12'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { kind: 'aborted' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      kind: 'auth_required',
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const msg = res.timedOut
+      ? '拉取模板详情超时'
+      : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '拉取构建模板详情失败')
+    return {
+      kind: 'error',
+      detail: emptyErrorTemplateDetail(
+        params.templateId,
+        params.fallbackName ?? `Template #${params.templateId}`,
+        msg,
+        now(),
+        params.ccloudOrigin
+      )
+    }
+  }
+
+  const parsed = parseBuildTemplateDetailOutput(res.stdout, {
+    fallbackTemplateId: params.templateId,
+    ccloudOrigin: params.ccloudOrigin,
+    editUrl: params.editUrl,
+    buildHistoryUrl: params.buildHistoryUrl,
+    apps: params.apps,
+    now: now()
+  })
+  if (!parsed) {
+    return {
+      kind: 'error',
+      detail: emptyErrorTemplateDetail(
+        params.templateId,
+        params.fallbackName ?? `Template #${params.templateId}`,
+        '无法解析构建模板详情返回数据',
+        now(),
+        params.ccloudOrigin
+      )
+    }
+  }
+
+  return { kind: 'ok', detail: parsed }
+}
+
+export async function fetchBuildHistoryLatest(params: {
+  cliPath: string
+  appId: string
+  templateId: number
+  ccloudOrigin?: string | null
+  taskCode?: string | null
+  imageRepo?: string | null
+  imageName?: string | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ aborted: boolean; authRequired?: boolean; task: BuildTaskSummary | null }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.templateId)) {
+    return { aborted: false, task: null }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'build',
+      'history',
+      '--app-id',
+      params.appId,
+      '--tpl-id',
+      String(params.templateId),
+      '--from',
+      '0',
+      '--size',
+      '1',
+      '--request-timeout',
+      '10'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { aborted: true, task: null }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return { aborted: false, authRequired: true, task: null }
+  }
+  if (res.exitCode !== 0) {
+    return { aborted: false, task: null }
+  }
+
+  return {
+    aborted: false,
+    task: parseBuildHistoryLatestTask(res.stdout, {
+      templateId: params.templateId,
+      ccloudOrigin: params.ccloudOrigin,
+      taskCode: params.taskCode,
+      imageRepo: params.imageRepo,
+      imageName: params.imageName
+    })
+  }
+}
+
+export async function searchBuildTemplatesCli(params: {
+  cliPath: string
+  keyword: string
+  gitRepoPath?: string | null
+  ccloudOrigin?: string | null
+  apps?: readonly CCloudApp[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  authRequired?: boolean
+  templates: CCloudBuildTemplate[]
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanKeyword = params.keyword.trim()
+  if (!cleanKeyword || cleanKeyword.length > 128 || CONTROL_CHARS_RE.test(cleanKeyword)) {
+    return { ok: false, templates: [], error: '搜索关键词无效' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'search',
+      'build-template',
+      '--keyword',
+      cleanKeyword,
+      '--from',
+      '0',
+      '--size',
+      '10',
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, templates: [], error: '搜索已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      templates: [],
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      templates: [],
+      error: res.timedOut
+        ? '搜索构建模板超时'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '搜索构建模板失败')
+    }
+  }
+
+  return {
+    ok: true,
+    templates: parseSearchBuildTemplatesOutput(res.stdout, {
+      gitRepoPath: params.gitRepoPath,
+      ccloudOrigin: params.ccloudOrigin,
+      apps: params.apps
+    })
+  }
+}
+
+export async function runTriggerBuild(params: {
+  cliPath: string
+  templateId: number
+  branch: string
+  appId?: string | null
+  incremental?: boolean
+  ccloudOrigin?: string | null
+  taskCode?: string | null
+  imageRepo?: string | null
+  imageName?: string | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  task: BuildTaskSummary | null
+  message: string
+  errorCode?: '155003' | '155004' | null
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const branch = params.branch.trim()
+
+  if (!isPositiveIntId(params.templateId)) {
+    return { ok: false, task: null, message: '无效的构建模板 ID' }
+  }
+  if (!isValidBranchName(branch)) {
+    return { ok: false, task: null, message: '分支名称不合法，请检查后重试' }
+  }
+  const cleanAppId = params.appId?.trim() || null
+  if (cleanAppId && !SAFE_APP_ID_RE.test(cleanAppId)) {
+    return { ok: false, task: null, message: '无效的应用 ID' }
+  }
+
+  const args: string[] = [
+    'build',
+    'trigger-build',
+    '--branch',
+    branch,
+    '--tpl-id',
+    String(params.templateId)
+  ]
+  if (cleanAppId) {
+    args.push('--app-id', cleanAppId)
+  }
+  if (params.incremental) {
+    args.push('--incremental')
+  }
+  args.push('--request-timeout', '25')
+
+  const res = await runner(params.cliPath, args, {
+    timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_ACTION_TIMEOUT_MS,
+    signal: params.signal,
+    env: buildAugmentedEnv(params.cliPath)
+  })
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, task: null, message: '触发构建已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      task: null,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  const registryErrCode = detectImageRegistryErrorCode(combined)
+  if (res.exitCode !== 0 && registryErrCode) {
+    return {
+      ok: false,
+      task: null,
+      errorCode: registryErrCode,
+      message: formatImageRegistryErrorMessage(registryErrCode, params.templateId)
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const msg = res.timedOut
+      ? '触发构建请求超时，请到鲸云构建记录确认任务是否已创建（勿盲目重试）'
+      : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '触发构建失败')
+    return { ok: false, task: null, message: msg }
+  }
+
+  const task = parseBuildTriggerOutput(res.stdout, {
+    templateId: params.templateId,
+    appId: cleanAppId,
+    branch,
+    ccloudOrigin: params.ccloudOrigin,
+    taskCode: params.taskCode,
+    imageRepo: params.imageRepo,
+    imageName: params.imageName
+  })
+  if (!task) {
+    return { ok: false, task: null, message: '构建已触发但未解析到 taskId，请查看鲸云构建记录' }
+  }
+
+  return {
+    ok: true,
+    task,
+    message: `已触发构建 #${task.taskId}（${branch}）`
+  }
+}
+
+export async function fetchBuildStatus(params: {
+  cliPath: string
+  taskId: number
+  templateId?: number | null
+  appId?: string | null
+  branch?: string | null
+  ccloudOrigin?: string | null
+  taskCode?: string | null
+  imageRepo?: string | null
+  imageName?: string | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  transient?: boolean
+  task: BuildTaskSummary | null
+  errorCode?: '155003' | '155004' | null
+  authRequired?: boolean
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!isPositiveIntId(params.taskId)) {
+    return { ok: false, task: null, error: '无效的构建任务 ID' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    ['build', 'status', '--task-id', String(params.taskId), '--request-timeout', '12'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, transient: true, task: null, error: '查询已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      task: null,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  const registryErrCode = detectImageRegistryErrorCode(combined)
+  if (res.exitCode !== 0 && registryErrCode) {
+    return {
+      ok: false,
+      transient: false,
+      task: null,
+      errorCode: registryErrCode,
+      error: formatImageRegistryErrorMessage(registryErrCode, params.templateId)
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      transient: true,
+      task: null,
+      error: res.timedOut
+        ? '查询构建状态超时，将保留任务 ID 继续重试'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询构建状态失败')
+    }
+  }
+
+  const task = parseBuildStatusOutput(res.stdout, {
+    taskId: params.taskId,
+    templateId: params.templateId,
+    appId: params.appId,
+    branch: params.branch,
+    ccloudOrigin: params.ccloudOrigin,
+    taskCode: params.taskCode,
+    imageRepo: params.imageRepo,
+    imageName: params.imageName
+  })
+  if (!task) {
+    return {
+      ok: false,
+      transient: true,
+      task: null,
+      error: '无法解析构建状态返回数据'
+    }
+  }
+
+  const embeddedRegistryErr = task.error ? detectImageRegistryErrorCode(task.error) : null
+  return {
+    ok: true,
+    task,
+    errorCode: embeddedRegistryErr
+  }
+}
+
+export async function fetchBuildLog(params: {
+  cliPath: string
+  taskId: number
+  position?: number
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<GetBuildLogResult> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const safePos =
+    typeof params.position === 'number' && Number.isFinite(params.position) && params.position >= 0
+      ? Math.floor(params.position)
+      : 0
+
+  if (!isPositiveIntId(params.taskId)) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      state: null,
+      stateDesc: '错误',
+      phase: 'unknown',
+      terminal: false,
+      position: safePos,
+      content: '',
+      error: '无效的构建任务 ID'
+    }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'build',
+      'log',
+      '--task-id',
+      String(params.taskId),
+      '--position',
+      String(safePos),
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      state: null,
+      stateDesc: '已中止',
+      phase: 'unknown',
+      terminal: false,
+      position: safePos,
+      content: '',
+      error: '读取日志已中止'
+    }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      state: null,
+      stateDesc: '未登录',
+      phase: 'unknown',
+      terminal: false,
+      position: safePos,
+      content: '',
+      authRequired: true,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      state: null,
+      stateDesc: '读取失败',
+      phase: 'unknown',
+      terminal: false,
+      position: safePos,
+      content: '',
+      error: res.timedOut
+        ? '拉取构建日志超时'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '拉取构建日志失败')
+    }
+  }
+
+  const parsed = parseBuildLogOutput(res.stdout, params.taskId, safePos)
+  if (!parsed) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      state: null,
+      stateDesc: '解析失败',
+      phase: 'unknown',
+      terminal: false,
+      position: safePos,
+      content: '',
+      error: '无法解析构建日志返回数据'
+    }
+  }
+  return parsed
+}
+
+export async function runCancelBuild(params: {
+  cliPath: string
+  taskId: number
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ ok: boolean; taskId: number; message: string; authRequired?: boolean }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!isPositiveIntId(params.taskId)) {
+    return { ok: false, taskId: params.taskId, message: '无效的构建任务 ID' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    ['build', 'cancel', '--task-id', String(params.taskId), '--request-timeout', '12'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, taskId: params.taskId, message: '取消操作已中止' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      taskId: params.taskId,
+      message: res.timedOut
+        ? '取消构建超时'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '取消构建失败')
+    }
+  }
+
+  return {
+    ok: true,
+    taskId: params.taskId,
+    message: `已请求取消构建 #${params.taskId}`
+  }
+}
+
 function emptyErrorSummary(
   appId: string,
   clusterId: number,
@@ -918,6 +2007,39 @@ function emptyErrorSummary(
     grafanaContainerMonitorUrl: null,
     nginxAccessLogUrl: null,
     databases: [...databases],
+    fetchedAt,
+    fromCache: false,
+    error
+  }
+}
+
+function emptyErrorTemplateDetail(
+  templateId: number,
+  name: string,
+  error: string,
+  fetchedAt: number,
+  ccloudOrigin?: string | null
+): BuildTemplateDetailSummary {
+  const urls = buildCCloudTemplateUrls({ templateId, ccloudOrigin })
+  return {
+    templateId,
+    teamId: null,
+    name,
+    gitlabUrl: null,
+    buildName: null,
+    taskCode: null,
+    branch: null,
+    imageRepo: null,
+    imageName: null,
+    enableIncrementalBuild: false,
+    templateUrl: urls.templateUrl,
+    buildHistoryUrl: urls.buildHistoryUrl,
+    artifactUrl: urls.artifactUrl,
+    artifactKind: urls.artifactKind,
+    artifactLabel: urls.artifactLabel,
+    matchedAppId: null,
+    matchedAppName: null,
+    latestBuild: null,
     fetchedAt,
     fromCache: false,
     error

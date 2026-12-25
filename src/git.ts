@@ -1,7 +1,9 @@
-// Zero-spawn local Git metadata reader (.git/config + .git/HEAD, including worktrees).
+// Zero-spawn local Git metadata reader (.git/config + .git/HEAD, including worktrees)
+// plus explicit on-demand non-blocking dirty/unpushed build hint check.
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import type { GitRemoteEntry, GitRepoInfo } from './protocol.ts'
+import { defaultExecFileRunner, type ExecFileRunner } from './ccloud-cli.ts'
+import type { GitBuildHint, GitRemoteEntry, GitRepoInfo } from './protocol.ts'
 import {
   buildSuggestedCcloudRemoteCommand,
   isStandardScpSshRemote,
@@ -64,6 +66,81 @@ export function parseGitHead(content: string): string | null {
     return trimmed.slice(0, 7)
   }
   return null
+}
+
+/**
+ * Parses `git status --porcelain --branch` output into a non-blocking remote build warning.
+ */
+export function parseGitStatusPorcelain(stdout: string): GitBuildHint {
+  const lines = stdout.split(/\r?\n/).filter((l) => l.length > 0)
+  let branch: string | null = null
+  let aheadCount = 0
+  let dirtyCount = 0
+
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      const header = line.slice(3).trim()
+      const aheadMatch = /ahead\s+(\d+)/i.exec(header)
+      if (aheadMatch) {
+        aheadCount = Number(aheadMatch[1]) || 0
+      }
+      const branchPart = header.split('...')[0]?.trim() || ''
+      const noCommitsMatch = /^No commits yet on\s+(.+)$/i.exec(branchPart)
+      if (noCommitsMatch) {
+        branch = noCommitsMatch[1].trim() || null
+      } else if (branchPart && !branchPart.startsWith('HEAD')) {
+        branch = branchPart
+      }
+      continue
+    }
+    dirtyCount++
+  }
+
+  const parts: string[] = []
+  if (dirtyCount > 0) {
+    parts.push(`${dirtyCount} 处未提交改动`)
+  }
+  if (aheadCount > 0) {
+    parts.push(`${aheadCount} 个未推送提交`)
+  }
+
+  return {
+    branch,
+    dirtyCount,
+    aheadCount,
+    warning:
+      parts.length > 0
+        ? `本地存在 ${parts.join('、')}，远端构建仅拉取 GitLab 远端分支代码`
+        : null
+  }
+}
+
+/**
+ * Explicit on-demand local git status hint check (only called when user opens the build confirm UI).
+ * Never hard-blocks; returns an empty warning if git is unavailable or times out.
+ */
+export async function checkLocalGitBuildHint(
+  repoPath: string,
+  options?: {
+    execFileRunner?: ExecFileRunner
+    signal?: AbortSignal
+    timeoutMs?: number
+  }
+): Promise<GitBuildHint> {
+  const runner = options?.execFileRunner ?? defaultExecFileRunner
+  try {
+    const res = await runner('git', ['status', '--porcelain', '--branch'], {
+      cwd: repoPath,
+      timeoutMs: options?.timeoutMs ?? 3_000,
+      signal: options?.signal
+    })
+    if (res.exitCode !== 0 || res.aborted || res.timedOut) {
+      return { branch: null, dirtyCount: 0, aheadCount: 0, warning: null }
+    }
+    return parseGitStatusPorcelain(res.stdout)
+  } catch {
+    return { branch: null, dirtyCount: 0, aheadCount: 0, warning: null }
+  }
 }
 
 async function resolveGitDirs(
@@ -137,7 +214,6 @@ export async function readLocalGitInfo(
     }
   }
 
-  // Pick primary remote: prefer `origin`, then `ccloud`, then first parseable remote.
   const ordered = [
     ...remotes.filter((r) => r.name === 'origin'),
     ...remotes.filter((r) => r.name === 'ccloud'),

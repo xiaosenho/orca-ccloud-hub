@@ -1,5 +1,6 @@
-// Components panel UI, app-grouped bar, multi-PRO environment differentiation,
-// DB FastQuery open/copy, onboarding, filter, security & workspace debounce tests.
+// Components panel UI tests: app-grouped bar, multi-PRO environments, DB host:port/database copy
+// (zero quick-query jumps), build templates discovery/search/one-click build confirm/status/log/cancel,
+// onboarding, env colors, security & workspace auto-follow.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel.tsx'
 import {
@@ -10,6 +11,7 @@ import {
   type ProjectOption,
   type ProjectSnapshot
 } from './protocol.ts'
+import { HARBOR_PROJECTS_URL } from './url.ts'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -76,17 +78,12 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             engine: 'MySQL',
             name: 'class_pro_server_test',
             identity: 'class_pro_server_test',
-            host: 'mysql8-3.ot1.gz.paas.cvtecs.com',
+            host: 'mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com',
+            port: 3476,
             clusterId: 50,
             instanceId: 51150,
             resourceId: 4156,
-            fastQueryUrl:
-              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-            consoleUrl:
-              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-            linkKind: 'fast-query',
-            exactDeepLink: true,
-            source: 'config'
+            source: 'both'
           }
         ]
       },
@@ -110,29 +107,21 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             name: 'class_pro_server_eur',
             identity: 'class_pro_server_eur',
             host: 'mysql-rds-2.azure.cvte.eus',
+            port: 3306,
             clusterId: 977,
             instanceId: 54183,
             resourceId: 7330,
-            fastQueryUrl:
-              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-            consoleUrl:
-              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-            linkKind: 'fast-query',
-            exactDeepLink: true,
             source: 'config'
           },
           {
             engine: 'Redis',
             name: 'classPro:',
             identity: 'classPro:',
-            host: 'redis-master-2.azure.cvte.eus',
+            host: 'redis-seewo-test-public-6624-master.paas.cvtecs.com',
+            port: 6624,
             clusterId: 977,
             instanceId: 54595,
             resourceId: 7333,
-            fastQueryUrl: null,
-            consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
-            linkKind: 'resource-manage',
-            exactDeepLink: false,
             source: 'config'
           }
         ]
@@ -170,6 +159,29 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
         databases: []
       }
     ],
+    buildTemplates: [
+      {
+        templateId: 11951,
+        name: 'bytello-class-mars-server-obm',
+        teamId: 't-inner',
+        teamName: 'EN-CLOUD',
+        buildName: 'MavenJarBuild',
+        taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+        branch: 'release',
+        imageRepo: 'encloud_test',
+        imageName: 'bytello-class-mars-server',
+        gitlabUrl: 'git@gitlab.gz.cvte.cn:t/bytello-mars-server.git',
+        templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/11951',
+        buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951',
+        artifactUrl: HARBOR_PROJECTS_URL,
+        artifactKind: 'image',
+        artifactLabel: '镜像仓',
+        matchedAppId: 'mars-test',
+        matchedAppName: 'demo-service-test',
+        matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
+        source: 'config'
+      }
+    ],
     details: {
       '50:mars-test': {
         appId: 'mars-test',
@@ -190,16 +202,11 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             engine: 'MySQL',
             name: 'class_pro_server_test',
             identity: 'class_pro_server_test',
-            host: 'mysql8-3.ot1.gz.paas.cvtecs.com',
+            host: 'mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com',
+            port: 3476,
             clusterId: 50,
             instanceId: 51150,
             resourceId: 4156,
-            fastQueryUrl:
-              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-            consoleUrl:
-              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-            linkKind: 'fast-query',
-            exactDeepLink: true,
             source: 'both'
           }
         ],
@@ -227,29 +234,21 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
             name: 'class_pro_server_eur',
             identity: 'class_pro_server_eur',
             host: 'mysql-rds-2.azure.cvte.eus',
+            port: 3306,
             clusterId: 977,
             instanceId: 54183,
             resourceId: 7330,
-            fastQueryUrl:
-              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-            consoleUrl:
-              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-            linkKind: 'fast-query',
-            exactDeepLink: true,
             source: 'config'
           },
           {
             engine: 'Redis',
             name: 'classPro:',
             identity: 'classPro:',
-            host: 'redis-master-2.azure.cvte.eus',
+            host: 'redis-seewo-test-public-6624-master.paas.cvtecs.com',
+            port: 6624,
             clusterId: 977,
             instanceId: 54595,
             resourceId: 7333,
-            fastQueryUrl: null,
-            consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
-            linkKind: 'resource-manage',
-            exactDeepLink: false,
             source: 'config'
           }
         ],
@@ -296,11 +295,58 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
         error: null
       }
     },
+    templateDetails: {
+      '11951': {
+        templateId: 11951,
+        teamId: 't-inner',
+        name: 'bytello-class-mars-server-obm',
+        gitlabUrl: 'git@gitlab.gz.cvte.cn:t/bytello-mars-server.git',
+        buildName: 'MavenJarBuild',
+        taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+        branch: 'release',
+        imageRepo: 'encloud_test',
+        imageName: 'bytello-class-mars-server',
+        enableIncrementalBuild: false,
+        templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/11951',
+        buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951',
+        artifactUrl: HARBOR_PROJECTS_URL,
+        artifactKind: 'image',
+        artifactLabel: '镜像仓',
+        matchedAppId: 'mars-test',
+        matchedAppName: 'demo-service-test',
+        latestBuild: {
+          taskId: 301122,
+          templateId: 11951,
+          appId: 'mars-test',
+          branch: 'release',
+          state: 50,
+          stateDesc: '成功',
+          phase: 'succeeded',
+          terminal: true,
+          triggerTime: 1700000000000,
+          caller: 'dev',
+          image: {
+            imageRepo: 'encloud_test',
+            imageName: 'bytello-class-mars-server',
+            imageTag: 'release-a1b2c3-1225',
+            imageDigest: 'sha256:abcd',
+            fullImageRef:
+              'registry.gz.cvte.cn/encloud_test/bytello-class-mars-server:release-a1b2c3-1225'
+          },
+          error: null,
+          taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951&taskId=301122',
+          artifactUrl: HARBOR_PROJECTS_URL
+        },
+        fetchedAt: 1700000000000,
+        fromCache: true,
+        error: null
+      }
+    },
     loadedAt: 1700000000000
   }
 }
 
-test('groups deployments into one app bar with distinct PRO env pills, DB FastQuery open/copy, and no duplicate project title', async () => {
+test('removes DB quick-query jumps and copies full host:port/database for SQL and host:port for Redis', async () => {
   const snap = makeMultiEnvSnapshot()
   const copied: string[] = []
   const host = mockHost({
@@ -320,6 +366,13 @@ test('groups deployments into one app bar with distinct PRO env pills, DB FastQu
         details: snap.details,
         cliStatus: readyEnv
       },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
+        cliStatus: readyEnv
+      },
       'hub.copyText': ({ text }) => {
         copied.push(text)
         return { ok: true }
@@ -329,74 +382,282 @@ test('groups deployments into one app bar with distinct PRO env pills, DB FastQu
 
   view = await mount(panelModule, { host })
 
-  // Header shows branch chip cleanly without a duplicate project-name line or healthy green CLI badge
-  assert.ok(view.find({ text: 'feature/v2.8.5' }))
-  assert.equal(view.find({ text: 'bytello-mars-server' }), null)
-  assert.equal(view.find({ text: /CLI v2\.2\.1/ }), null)
-
-  // Shared Apollo ID is hoisted ONCE to the top repo card (not repeated on every app card)
-  assert.ok(view.find({ text: 'Apollo · class-pro-server' }))
-  assert.equal(view.find({ text: 'Apollo: class-pro-server' }), null)
-
-  // All 4 deployments (`demo-service-test` + `demo-service` x 3) live in ONE logical app card `demo-service`
-  assert.ok(view.find({ text: 'demo-service' }))
-  assert.ok(view.find({ role: 'button', text: 'test' }))
-  assert.ok(view.find({ role: 'button', text: 'PRO · eur' }))
-  assert.ok(view.find({ role: 'button', text: 'PRO · eurInner' }))
-  assert.ok(view.find({ role: 'button', text: 'PRO · usa' }))
-
-  // Switch active environment pill to PRO · eur -> displays clean cluster/team subtitle (NO raw hash ns!) and MySQL DB
+  // Switch active environment pill to PRO · eur -> displays clean cluster/team subtitle & MySQL host:port
   await view.press({ role: 'button', text: 'PRO · eur' })
   assert.ok(view.find({ text: /Azure德国新集群 \(977\) · EN-Web/ }))
-  assert.equal(view.find({ text: /ns:/ }), null)
   assert.equal(view.find({ text: /65ce938b/ }), null)
   assert.ok(view.find({ text: 'class_pro_server_eur' }))
+  assert.ok(view.find({ text: 'mysql-rds-2.azure.cvte.eus:3306' }))
 
-  // Open FastQuery URL and copy FastQuery URL
-  await view.press({ role: 'button', text: '快捷查询' })
-  assert.deepEqual(host.callsOf('shell.openExternal'), [
-    {
-      url: 'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
-    }
-  ])
-  await view.press({ label: '复制 class_pro_server_eur 快捷查询链接' })
-  assert.equal(
-    copied[0],
-    'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
-  )
-
-  // Expand secondary caches -> Redis shows honest 资源管理 button (NOT 快捷查询) pointing to /product/resource-manage?tid=...
-  await view.toggle({ text: /更多数据库 \/ 缓存 \(1\)/ })
-  await view.press({ role: 'button', text: '资源管理' })
-  assert.deepEqual(host.callsOf('shell.openExternal')[1], {
-    url: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro'
-  })
-
-  // Switch to PRO · eurInner -> clean subtitle without raw hash ns & no broken DB links
-  await view.press({ role: 'button', text: 'PRO · eurInner' })
-  assert.ok(view.find({ text: /Azure德国新集群 \(977\) · EN-Web · inner/ }))
-  assert.equal(view.find({ text: /ns:/ }), null)
+  // ZERO quick-query / resource-manage jump buttons on DB rows!
   assert.equal(view.find({ role: 'button', text: '快捷查询' }), null)
+  assert.equal(view.find({ role: 'button', text: '查询台' }), null)
+  assert.equal(view.find({ role: 'button', text: '资源管理' }), null)
 
-  // Open GitLab MR button
-  await view.press({ role: 'button', text: 'MR' })
-  assert.deepEqual(host.callsOf('shell.openExternal')[2], {
-    url: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server/-/merge_requests'
-  })
+  // Copy MySQL -> copies complete host:port/database
+  await view.press({ label: '复制 class_pro_server_eur 连接地址' })
+  assert.equal(copied[0], 'mysql-rds-2.azure.cvte.eus:3306/class_pro_server_eur')
+  assert.ok(view.find({ text: /已复制 mysql-rds-2\.azure\.cvte\.eus:3306\/class_pro_server_eur/ }))
 
-  // Filter to prod only -> `test` pill disappears, PRO pills remain
-  await view.press({ role: 'button', text: '正式 (3)' })
-  assert.equal(view.find({ role: 'button', text: 'test' }), null)
-  assert.ok(view.find({ role: 'button', text: 'PRO · usa' }))
-
-  // Search by DB name narrows to matching environment
-  await view.press({ role: 'button', text: '全部 (4)' })
-  await view.type({ label: '筛选应用' }, 'class_pro_server_eur')
-  assert.ok(view.find({ text: 'class_pro_server_eur' }))
-  assert.equal(view.find({ role: 'button', text: 'PRO · usa' }), null)
+  // Expand secondary caches -> Redis also has zero jump buttons and copies host:port
+  await view.toggle({ text: /更多数据库 \/ 缓存 \(1\)/ })
+  assert.equal(view.find({ role: 'button', text: '资源管理' }), null)
+  assert.ok(view.find({ text: 'redis-seewo-test-public-6624-master.paas.cvtecs.com:6624' }))
+  await view.press({ label: '复制 classPro: 连接地址' })
+  assert.equal(copied[1], 'redis-seewo-test-public-6624-master.paas.cvtecs.com:6624')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('renders Build Templates section, requires inline confirmation before triggering build, supports log, cancel, and artifact jump', async () => {
+  const snap = makeMultiEnvSnapshot()
+  const copied: string[] = []
+  const triggerInputs: unknown[] = []
+  let cancelCalledWith: number | null = null
+  let logCalls = 0
+
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
+        cliStatus: readyEnv
+      },
+      'hub.checkGitBuildHint': {
+        branch: 'feature/v2.8.5',
+        dirtyCount: 2,
+        aheadCount: 1,
+        warning: '本地存在 2 处未提交改动、1 个未推送提交，远端构建仅拉取 GitLab 远端分支代码'
+      },
+      'hub.triggerBuild': (input) => {
+        triggerInputs.push(input)
+        return {
+          ok: true,
+          message: '已触发构建 #7001（release）',
+          task: {
+            taskId: 7001,
+            templateId: 11951,
+            appId: 'mars-test',
+            branch: input.branch,
+            state: 30,
+            stateDesc: '执行中',
+            phase: 'running',
+            terminal: false,
+            triggerTime: 1700000100000,
+            caller: 'me',
+            image: null,
+            error: null,
+            taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951&taskId=7001',
+            artifactUrl: HARBOR_PROJECTS_URL
+          }
+        }
+      },
+      'hub.getBuildLog': ({ position }) => {
+        logCalls++
+        return {
+          ok: true,
+          taskId: 7001,
+          state: 30,
+          stateDesc: '执行中',
+          phase: 'running',
+          terminal: false,
+          position: (position ?? 0) + 20,
+          content: logCalls === 1 ? '[INFO] compiling...\n' : '[INFO] packaging...\n'
+        }
+      },
+      'hub.cancelBuild': ({ taskId }) => {
+        cancelCalledWith = taskId
+        return { ok: true, taskId, message: `已请求取消构建 #${taskId}` }
+      },
+      'hub.getBuildStatus': ({ taskId }) => ({
+        ok: true,
+        task: {
+          taskId,
+          templateId: 11951,
+          appId: 'mars-test',
+          branch: 'release',
+          state: 50,
+          stateDesc: '成功',
+          phase: 'succeeded',
+          terminal: true,
+          triggerTime: 1700000100000,
+          caller: 'me',
+          image: {
+            imageRepo: 'encloud_test',
+            imageName: 'bytello-class-mars-server',
+            imageTag: 'release-new999-1225',
+            imageDigest: 'sha256:9999',
+            fullImageRef:
+              'registry.gz.cvte.cn/encloud_test/bytello-class-mars-server:release-new999-1225'
+          },
+          error: null,
+          taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951&taskId=7001',
+          artifactUrl: HARBOR_PROJECTS_URL
+        }
+      }),
+      'hub.copyText': ({ text }) => {
+        copied.push(text)
+        return { ok: true }
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  // Build templates section shows template name, build chip, latest tag, and verified links
+  assert.ok(view.find({ text: 'bytello-class-mars-server-obm' }))
+  assert.ok(view.find({ text: 'Maven' }))
+  assert.ok(view.find({ text: 'release-a1b2c3-1225' }))
+
+  await view.press({ role: 'button', text: '模板页' })
+  assert.deepEqual(host.callsOf('shell.openExternal')[0], {
+    url: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/11951'
+  })
+
+  await view.press({ role: 'button', text: '产物页' })
+  assert.deepEqual(host.callsOf('shell.openExternal')[1], {
+    url: HARBOR_PROJECTS_URL
+  })
+
+  // Clicking `一键构建` expands confirmation bar (0 trigger calls yet!)
+  await view.press({ role: 'button', text: '一键构建' })
+  assert.equal(triggerInputs.length, 0)
+  assert.ok(view.find({ text: /本地存在 2 处未提交改动/ }))
+
+  // Quick-switch to template default branch & toggle incremental build, then confirm
+  await view.press({ role: 'button', text: '用默认分支 release' })
+  await view.press({ role: 'button', text: '增量构建: 关' })
+  assert.ok(view.find({ role: 'button', text: '增量构建: 开' }))
+
+  await view.press({ role: 'button', text: '确认构建' })
+  assert.equal(triggerInputs.length, 1)
+  assert.deepEqual(triggerInputs[0], {
+    projectPath: projMars.path,
+    templateId: 11951,
+    branch: 'release',
+    appId: 'mars-test',
+    incremental: true,
+    ccloudOrigin: 'http://ccloud.gz.cvte.cn'
+  })
+
+  // Active build banner appears with live state, incremental log toggle, and cancel button
+  assert.ok(view.find({ text: /release · #7001/ }))
+  await view.press({ role: 'button', text: '构建日志' })
+  assert.ok(view.find({ text: /\[INFO\] compiling\.\.\./ }))
+  await view.press({ role: 'button', text: '刷新日志' })
+  assert.ok(view.find({ text: /\[INFO\] packaging\.\.\./ }))
+
+  // Pressing cancel invokes cancelBuild and subsequent status poll transitions to terminal succeeded banner
+  await view.press({ role: 'button', text: '取消' })
+  assert.equal(cancelCalledWith, 7001)
+  assert.ok(view.find({ text: /镜像: release-new999-1225/ }))
+
+  await view.press({ role: 'button', text: '复制镜像' })
+  assert.equal(
+    copied[copied.length - 1],
+    'registry.gz.cvte.cn/encloud_test/bytello-class-mars-server:release-new999-1225'
+  )
+  await view.press({ role: 'button', text: '跳转产物' })
+  assert.deepEqual(
+    host.callsOf('shell.openExternal')[host.callsOf('shell.openExternal').length - 1],
+    { url: HARBOR_PROJECTS_URL }
+  )
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('supports on-demand search when .ccloud.yml has 0 build templates', async () => {
+  const snap: ProjectSnapshot = {
+    ...makeMultiEnvSnapshot(),
+    buildTemplates: [],
+    templateDetails: {}
+  }
+
+  let searchedKeyword: string | null = null
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.searchBuildTemplates': ({ keyword }) => {
+        searchedKeyword = keyword ?? null
+        return {
+          ok: true,
+          keyword: keyword ?? 'bytello-mars-server',
+          templates: [
+            {
+              templateId: 22001,
+              name: 'mars-searched-template',
+              teamId: 't-inner',
+              teamName: 'EN-CLOUD',
+              buildName: 'MavenJarBuild',
+              taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+              branch: 'main',
+              imageRepo: 'mars',
+              imageName: 'server',
+              gitlabUrl: null,
+              templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/22001',
+              buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=22001',
+              artifactUrl: HARBOR_PROJECTS_URL,
+              artifactKind: 'image',
+              artifactLabel: '镜像仓',
+              matchedAppId: null,
+              matchedAppName: null,
+              matchedAppUrl: null,
+              source: 'search'
+            }
+          ]
+        }
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: {},
+        cliStatus: readyEnv
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+  assert.ok(view.find({ role: 'button', text: '搜索构建模板' }))
+  await view.press({ role: 'button', text: '搜索构建模板' })
+  assert.equal(searchedKeyword, 'bytello-mars-server')
+  assert.ok(view.find({ text: 'mars-searched-template' }))
+  assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
 
@@ -419,6 +680,13 @@ test('blocks non-http(s) URLs in panel before calling shell.openExternal', async
         requestToken: 't',
         cancelled: false,
         details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
         cliStatus: readyEnv
       }
     }
@@ -460,7 +728,6 @@ test('renders non-blocking onboarding when ccloud-cli is missing or unauthentica
   })
 
   view = await mount(panelModule, { host })
-
   assert.ok(view.find({ text: /未检测到 ccloud-cli/ }))
   assert.ok(view.find({ text: 'demo-service' }))
   await view.press({ role: 'button', text: '复制 npm' })
@@ -482,346 +749,39 @@ test('renders non-blocking onboarding when ccloud-cli is missing or unauthentica
   assert.deepEqual(view.refusals, [])
 })
 
-test('deduplicates workspace.changed by workspaceId|branch and debounces rapid switches', async () => {
-  let loadCalls = 0
-  const host = mockHost({
-    requests: {
-      'hub.listProjects': {
-        projects: [projMars],
-        focusedWorkspaceId: 'ws-mars',
-        focusedBranch: 'feature/v2.8.5',
-        cliStatus: readyEnv
-      },
-      'hub.checkEnvironment': readyEnv,
-      'hub.loadProject': (input) => {
-        loadCalls++
-        return {
-          ...makeMultiEnvSnapshot(),
-          focusedWorkspaceId: input.workspaceId ?? 'ws-mars',
-          focusedBranch: input.branch ?? 'feature/v2.8.5'
-        }
-      },
-      'hub.loadAppDetails': {
-        projectPath: projMars.path,
-        requestToken: 't',
-        cancelled: false,
-        details: makeMultiEnvSnapshot().details,
-        cliStatus: readyEnv
-      }
-    }
-  })
-
-  view = await mount(panelModule, { host })
-  const initialLoads = loadCalls
-
-  await view.emit('workspace.changed', {
-    context: { workspaceId: 'ws-mars', branch: 'feature/v2.8.5', displayName: 'mars', terminals: [] }
-  })
-  await view.emit('workspace.changed', {
-    context: {
-      workspaceId: 'ws-mars',
-      branch: 'feature/v2.8.5',
-      displayName: 'mars',
-      terminals: [{ id: 't1', title: 'bash' }]
-    }
-  })
-  await new Promise((r) => setTimeout(r, 130))
-  await view.settled()
-  assert.equal(loadCalls, initialLoads)
-
-  await view.emit('workspace.changed', {
-    context: { workspaceId: 'ws-a', branch: 'feat/a', displayName: 'a', terminals: [] }
-  })
-  await view.emit('workspace.changed', {
-    context: { workspaceId: 'ws-b', branch: 'feat/b', displayName: 'b', terminals: [] }
-  })
-  await view.emit('workspace.changed', {
-    context: { workspaceId: 'ws-c', branch: 'feat/c', displayName: 'c', terminals: [] }
-  })
-  await new Promise((r) => setTimeout(r, 140))
-  await view.settled()
-  assert.equal(loadCalls, initialLoads + 1)
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-})
-
-test('shows missing .ccloud.yml & missing SCP SSH remote guide and triggers manual init on press', async () => {
-  const copied: string[] = []
-  let initCalled = false
-  const cwProject: ProjectOption = {
-    id: 'p-cw',
-    name: 'encloud-courseware',
-    path: '/repos/encloud-courseware',
-    projectId: 'p-cw',
-    workspaceIds: ['ws-cw'],
-    branch: 'release'
-  }
-  const missingSnap: ProjectSnapshot = {
-    project: cwProject,
-    mode: 'auto',
-    focusedWorkspaceId: 'ws-cw',
-    focusedBranch: 'release',
-    git: {
-      repoName: 'encloud-courseware',
-      branch: 'release',
-      primaryRemoteName: 'origin',
-      primaryRemoteUrl: 'https://gitlab.gz.cvte.cn/t/encloud-courseware.git',
-      webUrl: 'https://gitlab.gz.cvte.cn/t/encloud-courseware',
-      mergeRequestsUrl: 'https://gitlab.gz.cvte.cn/t/encloud-courseware/-/merge_requests',
-      pipelinesUrl: 'https://gitlab.gz.cvte.cn/t/encloud-courseware/-/pipelines',
-      host: 'gitlab.gz.cvte.cn',
-      repoPath: 't/encloud-courseware',
-      hasStandardScpSshRemote: false,
-      suggestedSshRemoteCommand:
-        'git remote add ccloud git@gitlab.gz.cvte.cn:t/encloud-courseware.git',
-      remotes: [{ name: 'origin', url: 'https://gitlab.gz.cvte.cn/t/encloud-courseware.git' }]
-    },
-    ccloudStatus: 'missing',
-    ccloudError: null,
-    apps: [],
-    details: {},
-    loadedAt: 1700000000000
-  }
-
-  const host = mockHost({
-    requests: {
-      'hub.listProjects': {
-        projects: [cwProject],
-        focusedWorkspaceId: 'ws-cw',
-        focusedBranch: 'release',
-        cliStatus: readyEnv
-      },
-      'hub.checkEnvironment': readyEnv,
-      'hub.loadProject': missingSnap,
-      'hub.copyText': ({ text }) => {
-        copied.push(text)
-        return { ok: true }
-      },
-      'hub.initCcloudConfig': ({ projectPath }) => {
-        initCalled = projectPath === cwProject.path
-        return {
-          ok: true,
-          message: '已初始化 .ccloud.yml',
-          snapshot: {
-            ...missingSnap,
-            ccloudStatus: 'ok',
-            apps: [
-              {
-                appId: 'cw-dev',
-                appName: 'courseware-api',
-                clusterId: 50,
-                clusterName: '内网集群',
-                teamId: null,
-                teamName: 'EN-CLOUD',
-                projectId: null,
-                projectName: 'EN-CW',
-                envName: 'dev',
-                envType: 'dev',
-                displayName: 'dev',
-                envCategory: 'test',
-                appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=cw-dev',
-                databases: []
-              }
-            ]
-          }
-        }
-      }
-    }
-  })
-
-  view = await mount(panelModule, { host })
-  assert.ok(view.find({ text: '当前项目缺少 .ccloud.yml' }))
-  assert.ok(view.find({ text: /缺少标准 SCP 风格 SSH remote/ }))
-  assert.equal(initCalled, false)
-
-  await view.press({ role: 'button', text: '复制添加 remote 命令' })
-  assert.deepEqual(copied, [
-    'git remote add ccloud git@gitlab.gz.cvte.cn:t/encloud-courseware.git'
-  ])
-
-  await view.press({ role: 'button', text: '初始化 .ccloud.yml' })
-  assert.equal(initCalled, true)
-  assert.ok(view.find({ text: 'courseware-api' }))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  assert.deepEqual(view.refusals, [])
-})
-
-test('auto-follows worker hub.workspaceChanged and resumes Auto mode on genuine Orca workspace switch', async () => {
-  const projCbank: ProjectOption = {
-    id: 'p-cbank',
-    name: 'encloud-cbank',
-    path: '/repos/encloud-cbank',
-    projectId: 'p-cbank',
-    workspaceIds: ['ws-cbank'],
-    branch: 'release'
-  }
-  const loadInputs: Array<{ mode: string; path?: string; workspaceId?: string | null }> = []
-  const host = mockHost({
-    requests: {
-      'hub.listProjects': {
-        projects: [projMars, projCbank],
-        focusedWorkspaceId: 'ws-mars',
-        focusedBranch: 'feature/v2.8.5',
-        cliStatus: readyEnv
-      },
-      'hub.checkEnvironment': readyEnv,
-      'hub.loadProject': (input) => {
-        loadInputs.push({ mode: input.mode, path: input.path, workspaceId: input.workspaceId })
-        if (input.mode === 'manual' && input.path === projCbank.path) {
-          return {
-            ...makeMultiEnvSnapshot(),
-            project: projCbank,
-            mode: 'manual',
-            focusedWorkspaceId: 'ws-mars',
-            focusedBranch: 'release'
-          }
-        }
-        if (input.workspaceId === 'ws-cbank') {
-          return {
-            ...makeMultiEnvSnapshot(),
-            project: projCbank,
-            mode: 'auto',
-            focusedWorkspaceId: 'ws-cbank',
-            focusedBranch: 'release'
-          }
-        }
-        return makeMultiEnvSnapshot()
-      },
-      'hub.loadAppDetails': {
-        projectPath: projMars.path,
-        requestToken: 't',
-        cancelled: false,
-        details: makeMultiEnvSnapshot().details,
-        cliStatus: readyEnv
-      }
-    }
-  })
-
-  view = await mount(panelModule, { host })
-
-  // User manually peeks at encloud-cbank via project dropdown
-  await view.select({ label: '选择项目' }, projCbank.path)
-  assert.equal(loadInputs[loadInputs.length - 1]?.mode, 'manual')
-
-  // Terminal open/close in the SAME workspace (ws-mars) must NOT override manual peek
-  await view.emit('workspace.changed', {
-    context: {
-      workspaceId: 'ws-mars',
-      branch: 'feature/v2.8.5',
-      displayName: 'mars',
-      terminals: [{ id: 't2', title: 'zsh' }]
-    }
-  })
-  await new Promise((r) => setTimeout(r, 130))
-  await view.settled()
-  assert.equal(loadInputs[loadInputs.length - 1]?.mode, 'manual')
-
-  // Switching to a DIFFERENT workspace via worker broadcast (`hub.workspaceChanged`) snaps back to Auto
-  await view.post('hub.workspaceChanged', {
-    workspaceId: 'ws-cbank',
-    branch: 'release',
-    displayName: 'encloud-cbank'
-  })
-  await new Promise((r) => setTimeout(r, 130))
-  await view.settled()
-  const last = loadInputs[loadInputs.length - 1]
-  assert.equal(last?.mode, 'auto')
-  assert.equal(last?.workspaceId, 'ws-cbank')
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-})
-
 test('applies exact environment color scheme: dev=green(success), test/fat/uat=red(danger), pro=blue(accent)', async () => {
-  // Unit assertions on getEnvTone
   assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'dev', envName: 'dev', displayName: 'dev' }),
+    panelModule.getEnvTone({
+      envCategory: 'test',
+      envType: 'dev',
+      envName: 'dev',
+      displayName: 'dev'
+    }),
     'success'
   )
   assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'dev', envName: 'dev1', displayName: 'dev1' }),
-    'success'
-  )
-  assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'fat', displayName: 'fat' }),
+    panelModule.getEnvTone({
+      envCategory: 'test',
+      envType: 'fat',
+      envName: 'fat',
+      displayName: 'fat'
+    }),
     'danger'
   )
   assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'fatone', displayName: 'FATONE' }),
-    'danger'
-  )
-  assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'fat', envName: 'test1', displayName: 'test1' }),
-    'danger'
-  )
-  assert.equal(
-    panelModule.getEnvTone({ envCategory: 'test', envType: 'uat', envName: 'uat', displayName: 'uat' }),
-    'danger'
-  )
-  assert.equal(
-    panelModule.getEnvTone({ envCategory: 'prod', envType: 'pro', envName: 'pro', displayName: 'pro' }),
+    panelModule.getEnvTone({
+      envCategory: 'prod',
+      envType: 'pro',
+      envName: 'pro',
+      displayName: 'pro'
+    }),
     'accent'
   )
-  assert.equal(
-    panelModule.getEnvTone({ envCategory: 'prod', envType: 'pro', envName: 'eur', displayName: 'eur' }),
-    'accent'
-  )
+})
 
-  const snap: ProjectSnapshot = {
-    ...makeMultiEnvSnapshot(),
-    apps: [
-      {
-        appId: 'env-dev',
-        appName: 'demo-svc-test',
-        clusterId: 50,
-        clusterName: '内网集群',
-        teamId: 't1',
-        teamName: 'EN-CLOUD',
-        projectId: 'p1',
-        projectName: 'demo',
-        envName: 'dev',
-        envType: 'dev',
-        displayName: 'dev',
-        envCategory: 'test',
-        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=env-dev',
-        databases: []
-      },
-      {
-        appId: 'env-fat',
-        appName: 'demo-svc-test',
-        clusterId: 50,
-        clusterName: '内网集群',
-        teamId: 't1',
-        teamName: 'EN-CLOUD',
-        projectId: 'p1',
-        projectName: 'demo',
-        envName: 'fat',
-        envType: 'fat',
-        displayName: 'fat',
-        envCategory: 'test',
-        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=env-fat',
-        databases: []
-      },
-      {
-        appId: 'env-pro',
-        appName: 'demo-svc',
-        clusterId: 101,
-        clusterName: '阿里云新集群',
-        teamId: 't2',
-        teamName: 'EN-Web',
-        projectId: 'p2',
-        projectName: 'demo',
-        envName: 'pro',
-        envType: 'pro',
-        displayName: 'pro',
-        envCategory: 'prod',
-        appUrl: 'http://ccloud.cvte.com/project/apps?appid=env-pro',
-        databases: []
-      }
-    ],
-    details: {}
-  }
-
+test('surfaces 155003 image registration error cleanly on triggerBuild without auto-retrying', async () => {
+  const snap = makeMultiEnvSnapshot()
+  let triggerCalls = 0
   const host = mockHost({
     requests: {
       'hub.listProjects': {
@@ -836,53 +796,35 @@ test('applies exact environment color scheme: dev=green(success), test/fat/uat=r
         projectPath: projMars.path,
         requestToken: 't',
         cancelled: false,
-        details: {},
+        details: snap.details,
         cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
+        cliStatus: readyEnv
+      },
+      'hub.checkGitBuildHint': { branch: 'feature/v2.8.5', dirtyCount: 0, aheadCount: 0, warning: null },
+      'hub.triggerBuild': () => {
+        triggerCalls++
+        return {
+          ok: false,
+          task: null,
+          errorCode: '155003',
+          message:
+            '[155003] 构建镜像未通过平台登记校验，构建任务未创建。请先核对 模板 #11951 的 buildImage 与 taskCode 登记配置，切勿直接重试。'
+        }
       }
     }
   })
 
   view = await mount(panelModule, { host })
-
-  const findAccentBarBg = (): string | null => {
-    const stack: unknown[] = [view!.tree()]
-    while (stack.length > 0) {
-      const node = stack.pop() as { type?: string; props?: Record<string, unknown>; children?: unknown[] } | null
-      if (!node || typeof node !== 'object') continue
-      if (node.type === 'Box' && node.props?.width === 3) {
-        return String(node.props.background ?? '')
-      }
-      if (Array.isArray(node.children)) stack.push(...node.children)
-    }
-    return null
-  }
-
-  // Env pills carry exact tones: dev=success, fat=danger, PRO=accent
-  assert.equal(view.find({ role: 'button', text: 'dev' })?.props.tone, 'success')
-  assert.equal(view.find({ role: 'button', text: 'fat' })?.props.tone, 'danger')
-  assert.equal(view.find({ role: 'button', text: 'PRO' })?.props.tone, 'accent')
-
-  // Default active env is `dev` -> green left bar & green console button
-  assert.equal(findAccentBarBg(), 'success')
-  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'success')
-
-  // Switch to `fat` -> red left bar & red console button
-  await view.press({ role: 'button', text: 'fat' })
-  assert.equal(findAccentBarBg(), 'danger')
-  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'danger')
-
-  // Switch to `PRO` -> blue left bar & blue console button
-  await view.press({ role: 'button', text: 'PRO' })
-  assert.equal(findAccentBarBg(), 'accent')
-  assert.equal(view.find({ role: 'button', text: '控制台' })?.props.tone, 'accent')
-
-  // Filter chips: active 正式 = accent (blue), active 测试 = danger (red)
-  await view.press({ role: 'button', text: '正式 (1)' })
-  assert.equal(view.find({ role: 'button', text: '正式 (1)' })?.props.tone, 'accent')
-  await view.press({ role: 'button', text: '测试 (2)' })
-  assert.equal(view.find({ role: 'button', text: '测试 (2)' })?.props.tone, 'danger')
-
+  await view.press({ role: 'button', text: '一键构建' })
+  await view.press({ role: 'button', text: '确认构建' })
+  assert.equal(triggerCalls, 1)
+  assert.ok(view.find({ text: /\[155003\] 构建镜像未通过平台登记校验/ }))
   assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })

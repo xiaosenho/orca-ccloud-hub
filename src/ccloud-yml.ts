@@ -1,15 +1,27 @@
-// Zero-dependency local `.ccloud.yml` parser (apps, clusters, resources) with mtimeMs/size caching,
-// environment grouping, cluster-name enrichment, and generic per-environment DB matching.
+// Zero-dependency local `.ccloud.yml` parser (apps, buildTemplates, clusters, resources)
+// with mtimeMs/size caching, environment grouping, cluster-name enrichment,
+// template-to-app association, and per-environment DB host/port matching.
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AppDatabaseInfo,
   CCloudApp,
+  CCloudBuildTemplate,
   CCloudConfigStatus,
   DatabaseEngine,
   EnvCategory
 } from './protocol.ts'
-import { buildCCloudFastQueryUrl, sanitizeExternalUrl } from './url.ts'
+import {
+  buildCCloudTemplateUrls,
+  DEFAULT_CCLOUD_BUILD_ORIGIN,
+  extractUrlOrigin,
+  formatDatabaseAddress,
+  formatDatabaseCopyTarget,
+  parseValidPort,
+  sanitizeExternalUrl
+} from './url.ts'
+
+export { formatDatabaseAddress, formatDatabaseCopyTarget, parseValidPort }
 
 const PROD_ENV_SET = new Set(['pro', 'prod', 'production'])
 
@@ -102,7 +114,12 @@ const KNOWN_ENV_SUFFIXES = new Set([
 ])
 
 const FRONTEND_APP_SUFFIX_RE = /(?:^|[-_])(front|frontend|h5|web-ui|ui|portal|static)$/i
-const BACKEND_APP_HINT_RE = /(?:^|[-_])(server|service|api|backend|provider|consumer|schedule|worker|job)(?:$|[-_])/i
+const BACKEND_APP_HINT_RE =
+  /(?:^|[-_])(server|service|api|backend|provider|consumer|schedule|worker|job)(?:$|[-_])/i
+const PAAS_PORT_AFTER_ROLE_RE = /-(?:master|slave|ap|ro|rw)-(\d{4,5})\.(?:[^.]+\.)*paas\.cvtecs\.com$/i
+const PAAS_PORT_BEFORE_ROLE_RE = /-(\d{4,5})-(?:master|slave|ap|ro|rw)\.(?:[^.]+\.)*paas\.cvtecs\.com$/i
+const TEMPLATE_NOISE_SUFFIX_RE =
+  /(?:的模[板版]|[-_](?:nginx|maven|node|npm|go|golang|python|java|rust|docker)?[-_]?build|[-_](?:obm|dev|test|fat|fatone|uat|sit|pre|pro|prod))+$/i
 
 export type CCloudYamlResource = {
   engine: DatabaseEngine
@@ -113,11 +130,13 @@ export type CCloudYamlResource = {
   identity: string
   masterHost: string | null
   slaveHost: string | null
+  port: number | null
   teamId: string | null
 }
 
 export type ParsedCCloudDocument = {
   apps: CCloudApp[]
+  buildTemplates: CCloudBuildTemplate[]
   clusters: Record<number, string>
   resources: CCloudYamlResource[]
 }
@@ -160,6 +179,80 @@ export function classifyEnvCategory(envType: string, envName: string): EnvCatego
   return 'test'
 }
 
+/**
+ * Splits a raw host value like `tenant@host.example.com:3306` into a clean hostname (never credentials)
+ * and optional explicit port.
+ */
+export function parseHostAndPort(raw: string | undefined): {
+  host: string | null
+  port: number | null
+} {
+  const trimmed = raw?.trim() || ''
+  if (!trimmed || /[\s/\\?&#]/.test(trimmed)) return { host: null, port: null }
+  // Strip user@ / tenant@ prefix if present (e.g., OceanBase `tenant@host`).
+  const atIdx = trimmed.lastIndexOf('@')
+  const hostPart = atIdx >= 0 ? trimmed.slice(atIdx + 1).trim() : trimmed
+  if (!hostPart) return { host: null, port: null }
+
+  const colonIdx = hostPart.lastIndexOf(':')
+  if (colonIdx > 0 && hostPart.indexOf(':') === colonIdx) {
+    const candidateHost = hostPart.slice(0, colonIdx).trim()
+    const candidatePort = parseValidPort(hostPart.slice(colonIdx + 1))
+    if (candidateHost && candidateHost.length <= 253 && candidatePort !== null) {
+      return { host: candidateHost, port: candidatePort }
+    }
+    return { host: null, port: null }
+  }
+
+  if (hostPart.includes(':') || hostPart.length > 253) {
+    return { host: null, port: null }
+  }
+  return { host: hostPart, port: null }
+}
+
+/**
+ * Infers a verified TCP port ONLY for known CVTE PaaS host naming conventions
+ * (`*-master-<port>.*.paas.cvtecs.com` / `*-<port>-master.paas.cvtecs.com`, verified against live APM)
+ * and standard managed cloud RDS hosts (`*.rds.aliyuncs.com`, `*.oceanbase.aliyuncs.com`,
+ * `mysql-rds-*.azure.*`). Never guesses ports on custom private domains.
+ */
+export function inferPortFromHost(host: string | null, engine: DatabaseEngine): number | null {
+  if (!host) return null
+  const lower = host.trim().toLowerCase()
+  if (!lower) return null
+
+  const paasAfter = PAAS_PORT_AFTER_ROLE_RE.exec(lower)
+  if (paasAfter) {
+    const port = parseValidPort(paasAfter[1])
+    if (port && port >= 1024) return port
+  }
+  const paasBefore = PAAS_PORT_BEFORE_ROLE_RE.exec(lower)
+  if (paasBefore) {
+    const port = parseValidPort(paasBefore[1])
+    if (port && port >= 1024) return port
+  }
+
+  if (engine === 'PostgreSQL') {
+    if (lower.endsWith('.rds.aliyuncs.com') || lower.includes('postgres-rds-')) {
+      return 5432
+    }
+    return null
+  }
+
+  if (engine === 'MySQL' || engine === 'PolarDB' || engine === 'Oceanbase' || engine === 'EdgeMySQL') {
+    if (
+      lower.endsWith('.rds.aliyuncs.com') ||
+      lower.endsWith('.polardb.rds.aliyuncs.com') ||
+      lower.endsWith('.oceanbase.aliyuncs.com') ||
+      /^mysql-rds-\d+\.azure\./.test(lower)
+    ) {
+      return 3306
+    }
+  }
+
+  return null
+}
+
 function unquoteYamlScalar(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
@@ -200,16 +293,6 @@ function parseOptionalInt(raw: string | undefined): number | null {
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
-function sanitizeHostname(raw: string | undefined): string | null {
-  const trimmed = raw?.trim() || ''
-  if (!trimmed || /[\s/\\:?&#]/.test(trimmed)) return null
-  // Strip user@ prefix if an OceanBase proxy host looks like `tenant@host` (keep host only).
-  const atIdx = trimmed.lastIndexOf('@')
-  const host = atIdx >= 0 ? trimmed.slice(atIdx + 1).trim() : trimmed
-  if (!host || host.length > 253) return null
-  return host
-}
-
 function finalizeApp(raw: Record<string, string>): CCloudApp | null {
   const appId = raw.appId?.trim() || ''
   const appName = raw.appName?.trim() || ''
@@ -238,6 +321,54 @@ function finalizeApp(raw: Record<string, string>): CCloudApp | null {
   }
 }
 
+function finalizeBuildTemplate(
+  raw: Record<string, string>,
+  fallbackOrigin: string
+): CCloudBuildTemplate | null {
+  const templateId = parseOptionalInt(raw.templateId ?? raw.tplId ?? raw.id)
+  if (!templateId) return null
+
+  const name = raw.name?.trim() || `Template #${templateId}`
+  const buildName = (raw.buildName ?? raw.buildType)?.trim() || null
+  const taskCode = raw.taskCode?.trim() || null
+  const branch = raw.branch?.trim() || null
+  const imageRepo = raw.imageRepo?.trim() || null
+  const imageName = raw.imageName?.trim() || null
+  const gitlabUrl = raw.gitlabUrl?.trim() || null
+
+  const urls = buildCCloudTemplateUrls({
+    templateId,
+    ccloudOrigin: fallbackOrigin,
+    editUrl: raw.editUrl,
+    buildHistoryUrl: raw.buildHistoryUrl,
+    taskCode,
+    imageRepo,
+    imageName
+  })
+
+  return {
+    templateId,
+    name,
+    teamId: raw.teamId?.trim() || null,
+    teamName: raw.teamName?.trim() || null,
+    buildName,
+    taskCode,
+    branch,
+    imageRepo,
+    imageName,
+    gitlabUrl,
+    templateUrl: urls.templateUrl,
+    buildHistoryUrl: urls.buildHistoryUrl,
+    artifactUrl: urls.artifactUrl,
+    artifactKind: urls.artifactKind,
+    artifactLabel: urls.artifactLabel,
+    matchedAppId: null,
+    matchedAppName: null,
+    matchedAppUrl: null,
+    source: 'config'
+  }
+}
+
 function finalizeResource(
   raw: Record<string, string>,
   groupType: string
@@ -252,6 +383,17 @@ function finalizeResource(
   const name = raw.name?.trim() || identity
   if (!identity && !name) return null
 
+  const master = parseHostAndPort(raw.masterHost)
+  const slave = parseHostAndPort(raw.slaveHost)
+  const explicitPort =
+    parseValidPort(raw.port) ??
+    parseValidPort(raw.masterPort) ??
+    parseValidPort(raw.slavePort) ??
+    master.port ??
+    slave.port
+  const primaryHost = master.host ?? slave.host
+  const port = explicitPort ?? inferPortFromHost(primaryHost, engine)
+
   return {
     engine,
     clusterId,
@@ -259,15 +401,15 @@ function finalizeResource(
     resourceId: parseOptionalInt(raw.resourceId),
     name,
     identity: identity || name,
-    masterHost: sanitizeHostname(raw.masterHost),
-    slaveHost: sanitizeHostname(raw.slaveHost),
+    masterHost: master.host,
+    slaveHost: slave.host,
+    port,
     teamId: raw.teamId?.trim() || null
   }
 }
 
 export function sortCCloudApps(apps: CCloudApp[]): CCloudApp[] {
   return [...apps].sort((a, b) => {
-    // Test environments first, then prod (panel groups them separately anyway).
     if (a.envCategory !== b.envCategory) {
       return a.envCategory === 'test' ? -1 : 1
     }
@@ -297,7 +439,94 @@ export function normalizeSlug(raw: string): string {
     .replace(/^_+|_+$/g, '')
 }
 
-function expandAppEnvTokens(app: Pick<CCloudApp, 'envName' | 'displayName' | 'envType'>): Set<string> {
+function normalizeTemplateMatchKey(raw: string): string {
+  const cleaned = raw.trim().replace(TEMPLATE_NOISE_SUFFIX_RE, '').trim()
+  const slug = normalizeSlug(cleaned || raw)
+  return slug || (cleaned || raw).trim().toLowerCase()
+}
+
+function appPreferenceScore(app: CCloudApp): number {
+  // Build templates live on the inner/test CCloud (cluster 50 / ccloud.gz.cvte.cn),
+  // so prefer matching test apps on cluster 50 first for `build history` & app-bound builds.
+  let score = 0
+  if (app.clusterId === 50) score += 20
+  if (app.envCategory === 'test') score += 10
+  if (app.envName.toLowerCase() === 'dev') score += 4
+  if (app.envName.toLowerCase() === 'fat' || app.envName.toLowerCase() === 'test') score += 3
+  return score
+}
+
+/**
+ * Matches a build template to its best corresponding CCloud app in the same repository
+ * (preferring test/inner cluster 50 apps where CCloud builds execute).
+ * Returns `null` when no confident match exists (standalone template build).
+ */
+export function matchAppForBuildTemplate(
+  template: Pick<CCloudBuildTemplate, 'name' | 'imageName' | 'teamId'>,
+  apps: readonly CCloudApp[]
+): CCloudApp | null {
+  if (apps.length === 0) return null
+
+  const tplKeys = new Set<string>()
+  for (const candidate of [template.name, template.imageName]) {
+    if (!candidate?.trim()) continue
+    tplKeys.add(candidate.trim().toLowerCase())
+    tplKeys.add(normalizeTemplateMatchKey(candidate))
+  }
+  const tplTokens = new Set(
+    [...tplKeys]
+      .flatMap((k) => k.split('_'))
+      .filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
+  )
+
+  let best: { app: CCloudApp; score: number } | null = null
+
+  for (const app of apps) {
+    const rawAppName = app.appName.trim().toLowerCase()
+    const appKey = normalizeTemplateMatchKey(app.appName)
+    let score = 0
+
+    if (tplKeys.has(rawAppName) || tplKeys.has(appKey)) {
+      score = 100
+    } else {
+      for (const k of tplKeys) {
+        if (k.length < 4 || appKey.length < 4) continue
+        if (k.startsWith(`${appKey}_`) || appKey.startsWith(`${k}_`)) {
+          score = Math.max(score, 85)
+        } else if (k.includes(appKey) || appKey.includes(k)) {
+          score = Math.max(score, 75)
+        }
+      }
+    }
+
+    if (score === 0 && tplTokens.size > 0) {
+      const appTokens = appKey.split('_').filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
+      let overlap = 0
+      for (const t of appTokens) {
+        if (tplTokens.has(t)) overlap++
+      }
+      if (overlap >= 2 || (overlap === 1 && appTokens.length === 1 && tplTokens.size === 1)) {
+        score = 60 + overlap * 5
+      }
+    }
+
+    if (score > 0) {
+      if (template.teamId && app.teamId && template.teamId === app.teamId) {
+        score += 12
+      }
+      score += appPreferenceScore(app)
+      if (!best || score > best.score) {
+        best = { app, score }
+      }
+    }
+  }
+
+  return best ? best.app : null
+}
+
+function expandAppEnvTokens(
+  app: Pick<CCloudApp, 'envName' | 'displayName' | 'envType'>
+): Set<string> {
   const tokens = new Set<string>()
   for (const raw of [app.envName, app.displayName, app.envType]) {
     if (!raw) continue
@@ -345,11 +574,11 @@ function buildCandidateStems(inputs: Array<string | null | undefined>): {
     compactStems.add(norm.replace(/_/g, ''))
 
     const parts = norm.split('_').filter(Boolean)
-    // Strip trailing generic role/env suffixes iteratively while preserving at least 2 tokens
-    // (or a single distinctive token of length >= 7) so `class_pro_server` reduces to `class_pro`
-    // and never over-reduces to a bare generic word like `class`.
     const trimmedParts = [...parts]
-    while (trimmedParts.length > 1 && GENERIC_SLUG_SUFFIXES.has(trimmedParts[trimmedParts.length - 1])) {
+    while (
+      trimmedParts.length > 1 &&
+      GENERIC_SLUG_SUFFIXES.has(trimmedParts[trimmedParts.length - 1])
+    ) {
       const nextLen = trimmedParts.length - 1
       const candidate = trimmedParts.slice(0, nextLen).join('_')
       if (nextLen === 1 && (candidate.length < 7 || GENERIC_TOKENS.has(candidate))) {
@@ -362,7 +591,6 @@ function buildCandidateStems(inputs: Array<string | null | undefined>): {
       }
     }
 
-    // Distinctive trailing domain token (len >= 7, e.g. `seewo_easygraph` -> `easygraph`)
     if (parts.length >= 2) {
       const last = parts[parts.length - 1]
       if (last.length >= 7 && !GENERIC_TOKENS.has(last)) {
@@ -422,7 +650,6 @@ export function matchYamlResourcesForApp(
     const trailingToken = idParts[idParts.length - 1] ?? ''
     const isExactAppStem = fullStems.has(idNorm) || compactStems.has(idCompact)
     if (!isExactAppStem && KNOWN_ENV_SUFFIXES.has(trailingToken) && !appEnvTokens.has(trailingToken)) {
-      // Resource explicitly belongs to a different environment suffix on this cluster (e.g. *_dev vs fat).
       continue
     }
 
@@ -431,8 +658,6 @@ export function matchYamlResourcesForApp(
       if (idNorm === stem) {
         score = Math.max(score, 100)
       } else if (idNorm.startsWith(`${stem}_`)) {
-        // Ensure the remaining suffix is an env/region qualifier rather than a completely different service
-        // (e.g. `class_pro_server_eur` matches `class_pro_server`, while `bytello_class_mars_node` is skipped for SQL/unrelated suffix).
         const rest = idNorm.slice(stem.length + 1)
         const restParts = rest.split('_').filter(Boolean)
         const allEnvLike = restParts.every((p) => KNOWN_ENV_SUFFIXES.has(p) || appEnvTokens.has(p))
@@ -480,27 +705,18 @@ export function matchYamlResourcesForApp(
     if (seen.has(dedupeKey)) continue
     seen.add(dedupeKey)
 
-    const fq = buildCCloudFastQueryUrl({
-      appUrl: app.appUrl,
-      clusterId: resource.clusterId,
-      teamId: resource.teamId ?? app.teamId,
-      engine: resource.engine,
-      instanceId: resource.instanceId,
-      identity: resource.identity
-    })
+    const host = resource.masterHost ?? resource.slaveHost
+    const port = resource.port ?? inferPortFromHost(host, resource.engine)
 
     result.push({
       engine: resource.engine,
       name: resource.name,
       identity: resource.identity,
-      host: resource.masterHost ?? resource.slaveHost,
+      host,
+      port,
       clusterId: resource.clusterId,
       instanceId: resource.instanceId,
       resourceId: resource.resourceId,
-      fastQueryUrl: fq.fastQueryUrl,
-      consoleUrl: fq.consoleUrl,
-      linkKind: fq.linkKind,
-      exactDeepLink: fq.exactDeepLink,
       source: 'config'
     })
   }
@@ -509,9 +725,8 @@ export function matchYamlResourcesForApp(
 }
 
 /**
- * Parses `apps:`, `clusters:`, and `resources:` from `.ccloud.yml` without external YAML dependencies.
- * Strictly ignores nested sub-blocks inside `apps:` (e.g. per-app `resources:`) so nested fields
- * never overwrite app properties.
+ * Parses `apps:`, `buildTemplates:`, `clusters:`, and `resources:` from `.ccloud.yml`
+ * without external YAML dependencies.
  */
 export function parseCCloudYamlDocument(
   content: string,
@@ -519,10 +734,11 @@ export function parseCCloudYamlDocument(
 ): ParsedCCloudDocument {
   const lines = content.split(/\r?\n/)
   const apps: CCloudApp[] = []
+  const rawTemplates: Record<string, string>[] = []
   const clusters: Record<number, string> = {}
   const resources: CCloudYamlResource[] = []
 
-  type Section = 'none' | 'apps' | 'clusters' | 'resources'
+  type Section = 'none' | 'apps' | 'buildTemplates' | 'clusters' | 'resources'
   let section: Section = 'none'
 
   // State for `apps:`
@@ -530,6 +746,12 @@ export function parseCCloudYamlDocument(
   let appPropIndent: number | null = null
   let currentApp: Record<string, string> | null = null
   let skippingNestedIndent: number | null = null
+
+  // State for `buildTemplates:`
+  let tplItemIndent: number | null = null
+  let tplPropIndent: number | null = null
+  let currentTpl: Record<string, string> | null = null
+  let skippingTplNestedIndent: number | null = null
 
   // State for `clusters:`
   let clusterItemIndent: number | null = null
@@ -549,6 +771,14 @@ export function parseCCloudYamlDocument(
       currentApp = null
     }
     skippingNestedIndent = null
+  }
+
+  const flushTpl = () => {
+    if (currentTpl) {
+      rawTemplates.push(currentTpl)
+      currentTpl = null
+    }
+    skippingTplNestedIndent = null
   }
 
   const flushCluster = () => {
@@ -572,6 +802,7 @@ export function parseCCloudYamlDocument(
 
   const flushAll = () => {
     flushApp()
+    flushTpl()
     flushCluster()
     flushResource()
   }
@@ -582,7 +813,6 @@ export function parseCCloudYamlDocument(
 
     const indent = countIndent(rawLine)
 
-    // Detect top-level section transitions (indent === 0 and not a list item)
     if (indent === 0 && !trimmed.startsWith('-')) {
       flushAll()
       if (/^apps\s*:/.test(trimmed)) {
@@ -590,13 +820,19 @@ export function parseCCloudYamlDocument(
         section = rest === '[]' || rest === 'null' || rest === '~' ? 'none' : 'apps'
         appItemIndent = null
         appPropIndent = null
+      } else if (/^buildTemplates\s*:/.test(trimmed)) {
+        const rest = trimmed.slice(trimmed.indexOf(':') + 1).trim()
+        section = rest === '[]' || rest === 'null' || rest === '~' ? 'none' : 'buildTemplates'
+        tplItemIndent = null
+        tplPropIndent = null
       } else if (/^clusters\s*:/.test(trimmed)) {
         const rest = trimmed.slice(trimmed.indexOf(':') + 1).trim()
         section = rest === '[]' || rest === 'null' || rest === '~' ? 'none' : 'clusters'
         clusterItemIndent = null
       } else if (/^resources\s*:/.test(trimmed)) {
         const rest = trimmed.slice(trimmed.indexOf(':') + 1).trim()
-        section = rest === '{}' || rest === '[]' || rest === 'null' || rest === '~' ? 'none' : 'resources'
+        section =
+          rest === '{}' || rest === '[]' || rest === 'null' || rest === '~' ? 'none' : 'resources'
         resourceGroupIndent = null
         currentResourceGroup = null
         resourceItemIndent = null
@@ -651,6 +887,50 @@ export function parseCCloudYamlDocument(
       continue
     }
 
+    if (section === 'buildTemplates') {
+      if (skippingTplNestedIndent !== null) {
+        if (indent > skippingTplNestedIndent) continue
+        if (indent === skippingTplNestedIndent && trimmed.startsWith('-')) continue
+        skippingTplNestedIndent = null
+      }
+
+      if (trimmed.startsWith('- ') || trimmed === '-') {
+        if (tplItemIndent === null) tplItemIndent = indent
+        if (indent === tplItemIndent) {
+          flushTpl()
+          currentTpl = {}
+          tplPropIndent = null
+          const afterDash = trimmed.slice(1).trim()
+          if (afterDash) {
+            const kv = parseKeyValue(afterDash)
+            if (kv) currentTpl[kv.key] = kv.value
+          }
+          continue
+        }
+        if (indent > tplItemIndent) continue
+      }
+
+      if (!currentTpl || tplItemIndent === null) continue
+      if (indent <= tplItemIndent) {
+        flushTpl()
+        section = 'none'
+        continue
+      }
+
+      if (tplPropIndent === null) tplPropIndent = indent
+      if (indent > tplPropIndent) continue
+      if (indent === tplPropIndent) {
+        const kv = parseKeyValue(trimmed)
+        if (!kv) continue
+        if (kv.value === '' && trimmed.endsWith(':')) {
+          skippingTplNestedIndent = indent
+        } else {
+          currentTpl[kv.key] = kv.value
+        }
+      }
+      continue
+    }
+
     if (section === 'clusters') {
       if (trimmed.startsWith('- ') || trimmed === '-') {
         if (clusterItemIndent === null) clusterItemIndent = indent
@@ -680,7 +960,6 @@ export function parseCCloudYamlDocument(
         resourceGroupIndent = indent
       }
 
-      // Group header line like `  MySQL:` or `  Redis:`
       if (indent === resourceGroupIndent && !trimmed.startsWith('-')) {
         flushResource()
         const kv = parseKeyValue(trimmed)
@@ -727,18 +1006,43 @@ export function parseCCloudYamlDocument(
 
   flushAll()
 
-  const enrichedApps = apps.map((app) => {
-    const clusterName = clusters[app.clusterId] ?? null
-    const databases = matchYamlResourcesForApp(app, resources, options)
-    return {
-      ...app,
-      clusterName,
-      databases
-    }
-  })
+  const enrichedApps = sortCCloudApps(
+    apps.map((app) => {
+      const clusterName = clusters[app.clusterId] ?? null
+      const databases = matchYamlResourcesForApp(app, resources, options)
+      return {
+        ...app,
+        clusterName,
+        databases
+      }
+    })
+  )
+
+  const fallbackOrigin =
+    enrichedApps.find((a) => a.envCategory === 'test' && a.appUrl)?.appUrl ??
+    enrichedApps.find((a) => a.appUrl)?.appUrl ??
+    DEFAULT_CCLOUD_BUILD_ORIGIN
+  const resolvedOrigin = extractUrlOrigin(fallbackOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+
+  const seenTplIds = new Set<number>()
+  const buildTemplates: CCloudBuildTemplate[] = []
+  for (const rawTpl of rawTemplates) {
+    const finalized = finalizeBuildTemplate(rawTpl, resolvedOrigin)
+    if (!finalized || seenTplIds.has(finalized.templateId)) continue
+    seenTplIds.add(finalized.templateId)
+    const matchedApp = matchAppForBuildTemplate(finalized, enrichedApps)
+    buildTemplates.push({
+      ...finalized,
+      matchedAppId: matchedApp?.appId ?? null,
+      matchedAppName: matchedApp?.appName ?? null,
+      matchedAppUrl: matchedApp?.appUrl ?? null
+    })
+  }
+  buildTemplates.sort((a, b) => a.name.localeCompare(b.name) || a.templateId - b.templateId)
 
   return {
-    apps: sortCCloudApps(enrichedApps),
+    apps: enrichedApps,
+    buildTemplates,
     clusters,
     resources
   }
@@ -757,6 +1061,7 @@ export function parseCCloudYaml(
 export type ParsedCCloudFile = {
   status: CCloudConfigStatus
   apps: CCloudApp[]
+  buildTemplates: CCloudBuildTemplate[]
   clusters: Record<number, string>
   resources: CCloudYamlResource[]
   error: string | null
@@ -784,6 +1089,7 @@ export class CCloudYamlCache {
         return {
           status: 'missing',
           apps: [],
+          buildTemplates: [],
           clusters: {},
           resources: [],
           error: null,
@@ -793,6 +1099,7 @@ export class CCloudYamlCache {
       return {
         status: 'error',
         apps: [],
+        buildTemplates: [],
         clusters: {},
         resources: [],
         error: `无法读取 .ccloud.yml: ${err instanceof Error ? err.message : String(err)}`,
@@ -800,25 +1107,15 @@ export class CCloudYamlCache {
       }
     }
 
-    if (!st.isFile()) {
-      this.cache.delete(filePath)
+    const hit = this.cache.get(filePath)
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      const hasAny = hit.doc.apps.length > 0 || hit.doc.buildTemplates.length > 0
       return {
-        status: 'missing',
-        apps: [],
-        clusters: {},
-        resources: [],
-        error: null,
-        fromCache: false
-      }
-    }
-
-    const cached = this.cache.get(filePath)
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      return {
-        status: cached.doc.apps.length > 0 ? 'ok' : 'empty',
-        apps: cached.doc.apps,
-        clusters: cached.doc.clusters,
-        resources: cached.doc.resources,
+        status: hasAny ? 'ok' : 'empty',
+        apps: hit.doc.apps,
+        buildTemplates: hit.doc.buildTemplates,
+        clusters: hit.doc.clusters,
+        resources: hit.doc.resources,
         error: null,
         fromCache: true
       }
@@ -826,20 +1123,24 @@ export class CCloudYamlCache {
 
     try {
       const content = await readFile(filePath, 'utf8')
-      const doc = parseCCloudYamlDocument(content, { repoName: path.basename(projectPath) })
+      const doc = parseCCloudYamlDocument(content)
       this.cache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, doc })
+      const hasAny = doc.apps.length > 0 || doc.buildTemplates.length > 0
       return {
-        status: doc.apps.length > 0 ? 'ok' : 'empty',
+        status: hasAny ? 'ok' : 'empty',
         apps: doc.apps,
+        buildTemplates: doc.buildTemplates,
         clusters: doc.clusters,
         resources: doc.resources,
         error: null,
         fromCache: false
       }
     } catch (err) {
+      this.cache.delete(filePath)
       return {
         status: 'error',
         apps: [],
+        buildTemplates: [],
         clusters: {},
         resources: [],
         error: `解析 .ccloud.yml 失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -850,9 +1151,5 @@ export class CCloudYamlCache {
 
   invalidate(projectPath: string): void {
     this.cache.delete(path.join(projectPath, '.ccloud.yml'))
-  }
-
-  clear(): void {
-    this.cache.clear()
   }
 }

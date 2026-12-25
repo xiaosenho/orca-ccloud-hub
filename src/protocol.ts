@@ -50,6 +50,13 @@ export type GitRepoInfo = {
   remotes: GitRemoteEntry[]
 }
 
+export type GitBuildHint = {
+  branch: string | null
+  dirtyCount: number
+  aheadCount: number
+  warning: string | null
+}
+
 export type EnvCategory = 'test' | 'prod'
 
 export type DatabaseEngine =
@@ -60,8 +67,6 @@ export type DatabaseEngine =
   | 'PostgreSQL'
   | 'Redis'
 
-export type DatabaseLinkKind = 'fast-query' | 'resource-manage' | 'fast-query-home' | 'none'
-
 export type AppDatabaseInfo = {
   engine: DatabaseEngine
   /** Human-readable name from .ccloud.yml or DB schema name. */
@@ -70,17 +75,11 @@ export type AppDatabaseInfo = {
   identity: string
   /** Hostname only (never credentials or passwords). */
   host: string | null
+  /** Non-secret TCP port when known from APM dependencies, .ccloud.yml, or verified PaaS host. */
+  port: number | null
   clusterId: number
   instanceId: number | null
   resourceId: number | null
-  /** Verified exact CCloud FastQuery deep-link URL (SQL engines with full params only). */
-  fastQueryUrl: string | null
-  /** Verified CCloud console URL (exact FastQuery for SQL, Resource Manage for Redis, FastQuery home for APM-only SQL). */
-  consoleUrl: string | null
-  /** Honest classification of the console link so the UI never mislabels generic links. */
-  linkKind: DatabaseLinkKind
-  /** True only when fastQueryUrl pre-selects this exact DB resource in CCloud FastQuery. */
-  exactDeepLink: boolean
   /** Discovery source: pure-fs .ccloud.yml, APM observe dependencies, or both. */
   source: 'config' | 'apm' | 'both'
 }
@@ -101,6 +100,86 @@ export type CCloudApp = {
   appUrl: string | null
   /** Pure-fs matched database/cache resources from .ccloud.yml (0 CLI spawns). */
   databases: AppDatabaseInfo[]
+}
+
+export type BuildArtifactKind = 'image' | 'npm' | 'build-log'
+
+export type BuildTaskPhase = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
+
+export type BuildImageArtifact = {
+  imageRepo: string | null
+  imageName: string | null
+  imageTag: string | null
+  imageDigest: string | null
+  fullImageRef: string | null
+}
+
+export type BuildTaskSummary = {
+  taskId: number
+  templateId: number | null
+  appId: string | null
+  branch: string | null
+  state: number | null
+  stateDesc: string
+  phase: BuildTaskPhase
+  terminal: boolean
+  triggerTime: number | null
+  caller: string | null
+  image: BuildImageArtifact | null
+  error: string | null
+  taskUrl: string | null
+  artifactUrl: string | null
+}
+
+export type CCloudBuildTemplate = {
+  templateId: number
+  name: string
+  teamId: string | null
+  teamName: string | null
+  buildName: string | null
+  taskCode: string | null
+  branch: string | null
+  imageRepo: string | null
+  imageName: string | null
+  gitlabUrl: string | null
+  /** Verified CCloud template edit/detail page URL. */
+  templateUrl: string | null
+  /** Verified CCloud template build history / task log page URL. */
+  buildHistoryUrl: string | null
+  /** Verified Artifact destination URL (Harbor / Artifactory / build history). */
+  artifactUrl: string | null
+  artifactKind: BuildArtifactKind
+  artifactLabel: string
+  /** Optional matched CCloud app from .ccloud.yml for app-bound builds & build history. */
+  matchedAppId: string | null
+  matchedAppName: string | null
+  matchedAppUrl: string | null
+  /** Discovery source: pure-fs .ccloud.yml or on-demand CLI search. */
+  source: 'config' | 'search'
+}
+
+export type BuildTemplateDetailSummary = {
+  templateId: number
+  teamId: string | null
+  name: string
+  gitlabUrl: string | null
+  buildName: string | null
+  taskCode: string | null
+  branch: string | null
+  imageRepo: string | null
+  imageName: string | null
+  enableIncrementalBuild: boolean
+  templateUrl: string | null
+  buildHistoryUrl: string | null
+  artifactUrl: string | null
+  artifactKind: BuildArtifactKind
+  artifactLabel: string
+  matchedAppId: string | null
+  matchedAppName: string | null
+  latestBuild: BuildTaskSummary | null
+  fetchedAt: number
+  fromCache: boolean
+  error: string | null
 }
 
 export type CCloudConfigStatus = 'ok' | 'missing' | 'empty' | 'error'
@@ -137,8 +216,12 @@ export type ProjectSnapshot = {
   ccloudStatus: CCloudConfigStatus
   ccloudError: string | null
   apps: CCloudApp[]
+  /** Pure-fs discovered build templates from .ccloud.yml (0 CLI spawns). */
+  buildTemplates: CCloudBuildTemplate[]
   /** Map keyed by `${clusterId}:${appId}` */
   details: Record<string, AppComprehensiveSummary>
+  /** Map keyed by `${templateId}` */
+  templateDetails: Record<string, BuildTemplateDetailSummary>
   loadedAt: number
 }
 
@@ -173,6 +256,105 @@ export type LoadAppDetailsResult = {
   cliStatus: CliEnvironmentStatus | null
 }
 
+export type LoadBuildTemplatesInput = {
+  projectPath: string
+  requestToken: string
+  forceRefresh?: boolean
+  /** Optional extra template IDs discovered via on-demand search. */
+  extraTemplateIds?: number[]
+}
+
+export type LoadBuildTemplatesResult = {
+  projectPath: string
+  requestToken: string
+  cancelled: boolean
+  templateDetails: Record<string, BuildTemplateDetailSummary>
+  cliStatus: CliEnvironmentStatus | null
+}
+
+export type SearchBuildTemplatesInput = {
+  projectPath: string
+  keyword?: string
+}
+
+export type SearchBuildTemplatesResult = {
+  ok: boolean
+  keyword: string
+  templates: CCloudBuildTemplate[]
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type CheckGitBuildHintInput = {
+  projectPath: string
+}
+
+export type TriggerBuildInput = {
+  projectPath: string
+  templateId: number
+  branch: string
+  appId?: string | null
+  incremental?: boolean
+  ccloudOrigin?: string | null
+}
+
+export type TriggerBuildResult = {
+  ok: boolean
+  task: BuildTaskSummary | null
+  message: string
+  errorCode?: '155003' | '155004' | null
+  authRequired?: boolean
+}
+
+export type GetBuildStatusInput = {
+  taskId: number
+  templateId?: number | null
+  appId?: string | null
+  branch?: string | null
+  taskCode?: string | null
+  imageRepo?: string | null
+  imageName?: string | null
+  ccloudOrigin?: string | null
+}
+
+export type GetBuildStatusResult = {
+  ok: boolean
+  transient?: boolean
+  task: BuildTaskSummary | null
+  errorCode?: '155003' | '155004' | null
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type GetBuildLogInput = {
+  taskId: number
+  position?: number
+}
+
+export type GetBuildLogResult = {
+  ok: boolean
+  taskId: number
+  state: number | null
+  stateDesc: string
+  phase: BuildTaskPhase
+  terminal: boolean
+  position: number
+  content: string
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type CancelBuildInput = {
+  taskId: number
+}
+
+export type CancelBuildResult = {
+  ok: boolean
+  taskId: number
+  message: string
+  authRequired?: boolean
+}
+
 export type InitCcloudConfigInput = {
   projectPath: string
 }
@@ -199,6 +381,16 @@ declare module 'orca' {
     'hub.checkEnvironment': { input: { force?: boolean }; output: CliEnvironmentStatus }
     'hub.loadProject': { input: LoadProjectInput; output: ProjectSnapshot }
     'hub.loadAppDetails': { input: LoadAppDetailsInput; output: LoadAppDetailsResult }
+    'hub.loadBuildTemplates': { input: LoadBuildTemplatesInput; output: LoadBuildTemplatesResult }
+    'hub.searchBuildTemplates': {
+      input: SearchBuildTemplatesInput
+      output: SearchBuildTemplatesResult
+    }
+    'hub.checkGitBuildHint': { input: CheckGitBuildHintInput; output: GitBuildHint }
+    'hub.triggerBuild': { input: TriggerBuildInput; output: TriggerBuildResult }
+    'hub.getBuildStatus': { input: GetBuildStatusInput; output: GetBuildStatusResult }
+    'hub.getBuildLog': { input: GetBuildLogInput; output: GetBuildLogResult }
+    'hub.cancelBuild': { input: CancelBuildInput; output: CancelBuildResult }
     'hub.initCcloudConfig': { input: InitCcloudConfigInput; output: InitCcloudConfigResult }
     'hub.copyText': { input: CopyTextInput; output: CopyTextResult }
   }
@@ -216,6 +408,11 @@ declare module 'orca' {
       projectPath: string
       requestToken: string
       details: Record<string, AppComprehensiveSummary>
+    }
+    'hub.buildTemplatesUpdated': {
+      projectPath: string
+      requestToken: string
+      templateDetails: Record<string, BuildTemplateDetailSummary>
     }
   }
 }

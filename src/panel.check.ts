@@ -1,6 +1,7 @@
 // Scenarios for `orca plugin check` and `orca plugin shot --scenario <name>`.
 import { defineCheck } from 'orca/testing'
 import type { CliEnvironmentStatus, ProjectOption, ProjectSnapshot } from './protocol.ts'
+import { ARTIFACTORY_HOME_URL, HARBOR_PROJECTS_URL } from './url.ts'
 
 const demoProject: ProjectOption = {
   id: 'proj-cbank',
@@ -18,6 +19,15 @@ const marsProject: ProjectOption = {
   projectId: 'proj-mars',
   workspaceIds: ['ws-mars'],
   branch: 'feature/v2.8.5'
+}
+
+const easygraphProject: ProjectOption = {
+  id: 'proj-easygraph',
+  name: 'seewo-easygraph',
+  path: '/tmp/demo/seewo-easygraph',
+  projectId: 'proj-easygraph',
+  workspaceIds: ['ws-eg'],
+  branch: 'main'
 }
 
 const readyEnv: CliEnvironmentStatus = {
@@ -75,7 +85,19 @@ const readySnapshot: ProjectSnapshot = {
       displayName: 'dev',
       envCategory: 'test',
       appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1',
-      databases: []
+      databases: [
+        {
+          engine: 'MySQL',
+          name: 'encloud_api_cw',
+          identity: 'encloud_api_cw',
+          host: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+          port: 3306,
+          clusterId: 50,
+          instanceId: 54161,
+          resourceId: 3680,
+          source: 'both'
+        }
+      ]
     },
     {
       appId: 'app-fat-1',
@@ -110,6 +132,29 @@ const readySnapshot: ProjectSnapshot = {
       databases: []
     }
   ],
+  buildTemplates: [
+    {
+      templateId: 5235,
+      name: 'encloud-cbank-schedule-server',
+      teamId: 't1',
+      teamName: 'EN-CLOUD',
+      buildName: 'MavenJarBuild',
+      taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+      branch: 'test',
+      imageRepo: 'encloud_cbank_test',
+      imageName: 'encloud-courseware-bank-schedule-server',
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:t/tech-app/dev/tbe/encloud-server/encloud-cbank.git',
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/5235',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=5235',
+      artifactUrl: HARBOR_PROJECTS_URL,
+      artifactKind: 'image',
+      artifactLabel: '镜像仓',
+      matchedAppId: 'app-dev-1',
+      matchedAppName: 'encloud-cbank-schedule-server-test',
+      matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1',
+      source: 'config'
+    }
+  ],
   details: {
     '50:app-dev-1': {
       appId: 'app-dev-1',
@@ -125,7 +170,30 @@ const readySnapshot: ProjectSnapshot = {
       containerMonitorUrl: null,
       grafanaContainerMonitorUrl: null,
       nginxAccessLogUrl: null,
-      databases: [],
+      databases: [
+        {
+          engine: 'MySQL',
+          name: 'encloud_api_cw',
+          identity: 'encloud_api_cw',
+          host: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+          port: 3306,
+          clusterId: 50,
+          instanceId: 54161,
+          resourceId: 3680,
+          source: 'both'
+        },
+        {
+          engine: 'Redis',
+          name: 'cbank:',
+          identity: 'cbank:',
+          host: 'redis-encloud.hz.cvte.cn',
+          port: 19001,
+          clusterId: 50,
+          instanceId: 54162,
+          resourceId: 3681,
+          source: 'apm'
+        }
+      ],
       fetchedAt: 1700000000000,
       fromCache: true,
       error: null
@@ -149,19 +217,61 @@ const readySnapshot: ProjectSnapshot = {
           engine: 'MySQL',
           name: 'resource_library',
           identity: 'resource_library',
-          host: 'encloud-resource-library-mysql-master-3561.op2.hz.paas.cvtecs.com',
+          host: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+          port: 3306,
           clusterId: 101,
           instanceId: 54684,
           resourceId: 3680,
-          fastQueryUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=t2&resourceType=MySQL&instanceId=54684&identity=resource_library',
-          consoleUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=t2&resourceType=MySQL&instanceId=54684&identity=resource_library',
-          linkKind: 'fast-query',
-          exactDeepLink: true,
-          source: 'apm'
+          source: 'both'
         }
       ],
+      fetchedAt: 1700000000000,
+      fromCache: true,
+      error: null
+    }
+  },
+  templateDetails: {
+    '5235': {
+      templateId: 5235,
+      teamId: 't1',
+      name: 'encloud-cbank-schedule-server',
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:t/tech-app/dev/tbe/encloud-server/encloud-cbank.git',
+      buildName: 'MavenJarBuild',
+      taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+      branch: 'test',
+      imageRepo: 'encloud_cbank_test',
+      imageName: 'encloud-courseware-bank-schedule-server',
+      enableIncrementalBuild: false,
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/5235',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=5235',
+      artifactUrl: HARBOR_PROJECTS_URL,
+      artifactKind: 'image',
+      artifactLabel: '镜像仓',
+      matchedAppId: 'app-dev-1',
+      matchedAppName: 'encloud-cbank-schedule-server-test',
+      latestBuild: {
+        taskId: 3036192,
+        templateId: 5235,
+        appId: 'app-dev-1',
+        branch: 'test',
+        state: 50,
+        stateDesc: '成功',
+        phase: 'succeeded',
+        terminal: true,
+        triggerTime: 1798183801000,
+        caller: 'dev',
+        image: {
+          imageRepo: 'encloud_cbank_test',
+          imageName: 'encloud-courseware-bank-schedule-server',
+          imageTag: 'test-ff9117c2c-12251540',
+          imageDigest: 'sha256:2901',
+          fullImageRef:
+            'registry.gz.cvte.cn/encloud_cbank_test/encloud-courseware-bank-schedule-server:test-ff9117c2c-12251540'
+        },
+        error: null,
+        taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=5235&taskId=3036192',
+        artifactUrl: HARBOR_PROJECTS_URL
+      },
       fetchedAt: 1700000000000,
       fromCache: true,
       error: null
@@ -170,23 +280,23 @@ const readySnapshot: ProjectSnapshot = {
   loadedAt: 1700000000000
 }
 
-const multiProdSnapshot: ProjectSnapshot = {
-  project: marsProject,
+const buildTemplatesSnapshot: ProjectSnapshot = {
+  project: easygraphProject,
   mode: 'auto',
-  focusedWorkspaceId: 'ws-mars',
-  focusedBranch: 'feature/v2.8.5',
+  focusedWorkspaceId: 'ws-eg',
+  focusedBranch: 'main',
   git: {
-    repoName: 'bytello-mars-server',
-    branch: 'feature/v2.8.5',
+    repoName: 'seewo-easygraph',
+    branch: 'main',
     primaryRemoteName: 'origin',
-    primaryRemoteUrl: 'https://gitlab.gz.cvte.cn/t/tech-app/dev/tbe/encloud-server/bytello-mars-server',
-    webUrl: 'https://gitlab.gz.cvte.cn/t/tech-app/dev/tbe/encloud-server/bytello-mars-server',
+    primaryRemoteUrl: 'git@gitlab.gz.cvte.cn:media/hve/dev/cube1-backend/seewo-easygraph.git',
+    webUrl: 'https://gitlab.gz.cvte.cn/media/hve/dev/cube1-backend/seewo-easygraph',
     mergeRequestsUrl:
-      'https://gitlab.gz.cvte.cn/t/tech-app/dev/tbe/encloud-server/bytello-mars-server/-/merge_requests',
+      'https://gitlab.gz.cvte.cn/media/hve/dev/cube1-backend/seewo-easygraph/-/merge_requests',
     pipelinesUrl:
-      'https://gitlab.gz.cvte.cn/t/tech-app/dev/tbe/encloud-server/bytello-mars-server/-/pipelines',
+      'https://gitlab.gz.cvte.cn/media/hve/dev/cube1-backend/seewo-easygraph/-/pipelines',
     host: 'gitlab.gz.cvte.cn',
-    repoPath: 't/tech-app/dev/tbe/encloud-server/bytello-mars-server',
+    repoPath: 'media/hve/dev/cube1-backend/seewo-easygraph',
     hasStandardScpSshRemote: true,
     suggestedSshRemoteCommand: null,
     remotes: []
@@ -195,198 +305,132 @@ const multiProdSnapshot: ProjectSnapshot = {
   ccloudError: null,
   apps: [
     {
-      appId: 'mars-test',
-      appName: 'bytello-class-mars-server',
+      appId: '052ad8d385394775a0971ecc',
+      appName: 'graph-front',
       clusterId: 50,
       clusterName: '内网集群',
-      teamId: 't-inner',
-      teamName: 'EN-CLOUD',
-      projectId: 'p-test',
-      projectName: 'class-pro-server',
-      envName: 'fat',
-      envType: 'fat',
-      displayName: 'test',
+      teamId: 'f00d4bfff1904e8993650510',
+      teamName: '魔方·开发平台',
+      projectId: '78142d8214e34055a7226788',
+      projectName: '希沃智图',
+      envName: 'dev',
+      envType: 'dev',
+      displayName: 'dev',
       envCategory: 'test',
-      appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
-      databases: [
-        {
-          engine: 'MySQL',
-          name: 'class_pro_server_test',
-          identity: 'class_pro_server_test',
-          host: 'mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com',
-          clusterId: 50,
-          instanceId: 51150,
-          resourceId: 4156,
-          fastQueryUrl:
-            'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-          consoleUrl:
-            'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
-          linkKind: 'fast-query',
-          exactDeepLink: true,
-          source: 'both'
-        }
-      ]
-    },
-    {
-      appId: 'mars-eur',
-      appName: 'bytello-class-mars-server',
-      clusterId: 977,
-      clusterName: 'azure德国新集群',
-      teamId: 't-pro',
-      teamName: 'EN-Web',
-      projectId: 'p-eur',
-      projectName: 'class-pro-server',
-      envName: 'eur',
-      envType: 'pro',
-      displayName: 'eur',
-      envCategory: 'prod',
-      appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-eur',
-      databases: [
-        {
-          engine: 'MySQL',
-          name: 'class_pro_server_eur',
-          identity: 'class_pro_server_eur',
-          host: 'mysql-rds-2.azure.cvte.eus',
-          clusterId: 977,
-          instanceId: 54183,
-          resourceId: 7330,
-          fastQueryUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          consoleUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          linkKind: 'fast-query',
-          exactDeepLink: true,
-          source: 'config'
-        },
-        {
-          engine: 'Redis',
-          name: 'classPro:',
-          identity: 'classPro:',
-          host: 'redis-master-2.azure.cvte.eus',
-          clusterId: 977,
-          instanceId: 54595,
-          resourceId: 7333,
-          fastQueryUrl: null,
-          consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
-          linkKind: 'resource-manage',
-          exactDeepLink: false,
-          source: 'config'
-        }
-      ]
-    },
-    {
-      appId: 'mars-eur-inner',
-      appName: 'bytello-class-mars-server',
-      clusterId: 977,
-      clusterName: 'azure德国新集群',
-      teamId: 't-pro',
-      teamName: 'EN-Web',
-      projectId: 'p-eur-inner',
-      projectName: 'class-pro-server',
-      envName: 'inner',
-      envType: 'pro',
-      displayName: 'eurInner',
-      envCategory: 'prod',
-      appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-eur-inner',
-      databases: [
-        {
-          engine: 'MySQL',
-          name: 'class_pro_server_eur',
-          identity: 'class_pro_server_eur',
-          host: 'mysql-rds-2.azure.cvte.eus',
-          clusterId: 977,
-          instanceId: 54183,
-          resourceId: 7330,
-          fastQueryUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          consoleUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          linkKind: 'fast-query',
-          exactDeepLink: true,
-          source: 'config'
-        }
-      ]
-    },
-    {
-      appId: 'mars-sgp',
-      appName: 'bytello-class-mars-server',
-      clusterId: 270,
-      clusterName: 'Azure 新加坡集群',
-      teamId: 't-pro',
-      teamName: 'EN-Web',
-      projectId: 'p-sgp',
-      projectName: 'class-pro-server',
-      envName: 'sgp',
-      envType: 'pro',
-      displayName: 'sgp',
-      envCategory: 'prod',
-      appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-sgp',
-      databases: []
-    },
-    {
-      appId: 'mars-usa',
-      appName: 'bytello-class-mars-server',
-      clusterId: 720,
-      clusterName: 'Azure 美西集群',
-      teamId: 't-pro',
-      teamName: 'EN-Web',
-      projectId: 'p-usa',
-      projectName: 'class-pro-server',
-      envName: 'usa',
-      envType: 'pro',
-      displayName: 'usa',
-      envCategory: 'prod',
-      appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-usa',
+      appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=052ad8d385394775a0971ecc',
       databases: []
     }
   ],
-  details: {
-    '977:mars-eur': {
-      appId: 'mars-eur',
-      clusterId: 977,
-      namespace: 'en-web65ce938b-pro-eur',
-      clusterName: 'Azure德国新集群',
-      appType: 'Java',
-      apolloAppId: 'class-pro-server',
-      apolloSource: 'local',
-      apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=class-pro-server',
-      logSystemUrl: 'https://ccloud.cvte.com/coop/log-query?cluster=977',
-      apmUrl: 'http://ccloud.cvte.com/cloud/api/v1/redirect/apm',
-      containerMonitorUrl: null,
-      grafanaContainerMonitorUrl: null,
-      nginxAccessLogUrl: null,
-      databases: [
-        {
-          engine: 'MySQL',
-          name: 'class_pro_server_eur',
-          identity: 'class_pro_server_eur',
-          host: 'mysql-rds-2.azure.cvte.eus',
-          clusterId: 977,
-          instanceId: 54183,
-          resourceId: 7330,
-          fastQueryUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          consoleUrl:
-            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
-          linkKind: 'fast-query',
-          exactDeepLink: true,
-          source: 'config'
+  buildTemplates: [
+    {
+      templateId: 14562,
+      name: 'graph-front-nginx-build',
+      teamId: 'f00d4bfff1904e8993650510',
+      teamName: '魔方·开发平台',
+      buildName: 'NginxBuild',
+      taskCode: 'BUILD_NGINX_IMAGE',
+      branch: 'main',
+      imageRepo: 'seewo-easygraph',
+      imageName: 'graph-front',
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:media/hve/dev/cube1-backend/seewo-easygraph.git',
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/14562',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562',
+      artifactUrl: HARBOR_PROJECTS_URL,
+      artifactKind: 'image',
+      artifactLabel: '镜像仓',
+      matchedAppId: '052ad8d385394775a0971ecc',
+      matchedAppName: 'graph-front',
+      matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=052ad8d385394775a0971ecc',
+      source: 'config'
+    },
+    {
+      templateId: 14999,
+      name: 'easygraph-sdk-npm',
+      teamId: 'f00d4bfff1904e8993650510',
+      teamName: '魔方·开发平台',
+      buildName: 'NpmJsBuild',
+      taskCode: 'BUILD_NPM_JS_IMAGE',
+      branch: 'release',
+      imageRepo: null,
+      imageName: null,
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:media/hve/dev/cube1-backend/seewo-easygraph.git',
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/14999',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999',
+      artifactUrl: ARTIFACTORY_HOME_URL,
+      artifactKind: 'npm',
+      artifactLabel: '制品库',
+      matchedAppId: null,
+      matchedAppName: null,
+      matchedAppUrl: null,
+      source: 'config'
+    }
+  ],
+  details: {},
+  templateDetails: {
+    '14562': {
+      templateId: 14562,
+      teamId: 'f00d4bfff1904e8993650510',
+      name: 'graph-front-nginx-build',
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:media/hve/dev/cube1-backend/seewo-easygraph.git',
+      buildName: 'NginxBuild',
+      taskCode: 'BUILD_NGINX_IMAGE',
+      branch: 'main',
+      imageRepo: 'seewo-easygraph',
+      imageName: 'graph-front',
+      enableIncrementalBuild: false,
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/14562',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562',
+      artifactUrl: HARBOR_PROJECTS_URL,
+      artifactKind: 'image',
+      artifactLabel: '镜像仓',
+      matchedAppId: '052ad8d385394775a0971ecc',
+      matchedAppName: 'graph-front',
+      latestBuild: {
+        taskId: 3036192,
+        templateId: 14562,
+        appId: '052ad8d385394775a0971ecc',
+        branch: 'main',
+        state: 50,
+        stateDesc: '成功',
+        phase: 'succeeded',
+        terminal: true,
+        triggerTime: 1798183801000,
+        caller: 'yangmaocong',
+        image: {
+          imageRepo: 'seewo-easygraph',
+          imageName: 'graph-front',
+          imageTag: 'main-ff9117c2c-12251540',
+          imageDigest: 'sha256:290109f9',
+          fullImageRef:
+            'registry.gz.cvte.cn/seewo-easygraph/graph-front:main-ff9117c2c-12251540'
         },
-        {
-          engine: 'Redis',
-          name: 'classPro:',
-          identity: 'classPro:',
-          host: 'redis-master-2.azure.cvte.eus',
-          clusterId: 977,
-          instanceId: 54595,
-          resourceId: 7333,
-          fastQueryUrl: null,
-          consoleUrl: 'http://ccloud.cvte.com/product/resource-manage?tid=t-pro',
-          linkKind: 'resource-manage',
-          exactDeepLink: false,
-          source: 'config'
-        }
-      ],
+        error: null,
+        taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562&taskId=3036192',
+        artifactUrl: HARBOR_PROJECTS_URL
+      },
+      fetchedAt: 1700000000000,
+      fromCache: true,
+      error: null
+    },
+    '14999': {
+      templateId: 14999,
+      teamId: 'f00d4bfff1904e8993650510',
+      name: 'easygraph-sdk-npm',
+      gitlabUrl: 'git@gitlab.gz.cvte.cn:media/hve/dev/cube1-backend/seewo-easygraph.git',
+      buildName: 'NpmJsBuild',
+      taskCode: 'BUILD_NPM_JS_IMAGE',
+      branch: 'release',
+      imageRepo: null,
+      imageName: null,
+      enableIncrementalBuild: false,
+      templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/14999',
+      buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999',
+      artifactUrl: ARTIFACTORY_HOME_URL,
+      artifactKind: 'npm',
+      artifactLabel: '制品库',
+      matchedAppId: null,
+      matchedAppName: null,
+      latestBuild: null,
       fetchedAt: 1700000000000,
       fromCache: true,
       error: null
@@ -399,7 +443,7 @@ export default defineCheck({
   ready: {
     requests: {
       'hub.listProjects': {
-        projects: [demoProject, marsProject],
+        projects: [demoProject, marsProject, easygraphProject],
         focusedWorkspaceId: 'ws-1',
         focusedBranch: 'release',
         cliStatus: readyEnv
@@ -412,24 +456,38 @@ export default defineCheck({
         cancelled: false,
         details: readySnapshot.details,
         cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: demoProject.path,
+        requestToken: 'check-tpl',
+        cancelled: false,
+        templateDetails: readySnapshot.templateDetails,
+        cliStatus: readyEnv
       }
     }
   },
-  multiProdRegions: {
+  buildTemplates: {
     requests: {
       'hub.listProjects': {
-        projects: [marsProject, demoProject],
-        focusedWorkspaceId: 'ws-mars',
-        focusedBranch: 'feature/v2.8.5',
+        projects: [easygraphProject, demoProject],
+        focusedWorkspaceId: 'ws-eg',
+        focusedBranch: 'main',
         cliStatus: readyEnv
       },
       'hub.checkEnvironment': readyEnv,
-      'hub.loadProject': multiProdSnapshot,
+      'hub.loadProject': buildTemplatesSnapshot,
       'hub.loadAppDetails': {
-        projectPath: marsProject.path,
-        requestToken: 'check-mars',
+        projectPath: easygraphProject.path,
+        requestToken: 'check-eg',
         cancelled: false,
-        details: multiProdSnapshot.details,
+        details: buildTemplatesSnapshot.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: easygraphProject.path,
+        requestToken: 'check-eg-tpl',
+        cancelled: false,
+        templateDetails: buildTemplatesSnapshot.templateDetails,
         cliStatus: readyEnv
       }
     }
@@ -515,7 +573,9 @@ export default defineCheck({
         },
         ccloudStatus: 'missing',
         apps: [],
-        details: {}
+        buildTemplates: [],
+        details: {},
+        templateDetails: {}
       }
     }
   }

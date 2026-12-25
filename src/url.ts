@@ -1,22 +1,79 @@
 // URL safety validation, relative URL resolution, Git remote normalization,
-// Apollo portal URL synthesis, and verified CCloud FastQuery URL builder.
-import type { DatabaseEngine, DatabaseLinkKind } from './protocol.ts'
+// Apollo portal URL synthesis, verified CCloud Build Template / Task / Artifact URL builders,
+// and browser-safe DB endpoint formatting helpers (ZERO node:* imports).
+import type { AppDatabaseInfo, BuildArtifactKind } from './protocol.ts'
+
+export function parseValidPort(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : null
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!/^\d{1,5}$/.test(trimmed)) return null
+    const n = Number(trimmed)
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null
+  }
+  return null
+}
+
+/**
+ * Formats the complete copyable database endpoint string:
+ * - SQL engines: `<host>:<port>/<database>` (gracefully omits port/host if unknown)
+ * - Redis: `<host>:<port>` (or `<host>` / `<identity>` fallback)
+ */
+export function formatDatabaseCopyTarget(
+  db: Pick<AppDatabaseInfo, 'engine' | 'host' | 'port' | 'identity'>
+): string {
+  const host = db.host?.trim() || ''
+  const port = parseValidPort(db.port)
+  const identity = db.identity?.trim() || ''
+  const endpoint = host ? (port ? `${host}:${port}` : host) : ''
+
+  if (db.engine === 'Redis') {
+    return endpoint || identity
+  }
+
+  if (endpoint && identity) {
+    return `${endpoint}/${identity}`
+  }
+  return endpoint || identity
+}
+
+/**
+ * Formats a concise host[:port] subtitle for display in the 300px DB row.
+ */
+export function formatDatabaseAddress(
+  db: Pick<AppDatabaseInfo, 'host' | 'port' | 'instanceId'>
+): string | null {
+  const host = db.host?.trim() || ''
+  const port = parseValidPort(db.port)
+  if (host) {
+    return port ? `${host}:${port}` : host
+  }
+  if (db.instanceId) {
+    return `#${db.instanceId}`
+  }
+  return null
+}
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
 const SCP_SSH_REMOTE_RE = /^git@([a-zA-Z0-9.-]+):([^/\s][^:\s]*)$/
 const STRICT_SCP_SSH_REMOTE_RE = /^git@([a-zA-Z0-9.-]+):([^/\s][^:\s]*\.git)$/
 export const SAFE_APOLLO_APP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
 
-/**
- * SQL engines supported by CCloud `/coop/fast-query` URL query-parameter auto-selection
- * (verified against CCloud FastQuery SPA `componentDidMount`).
- */
-export const FAST_QUERY_SQL_ENGINES: ReadonlySet<DatabaseEngine> = new Set<DatabaseEngine>([
-  'MySQL',
-  'PolarDB',
-  'Oceanbase',
-  'EdgeMySQL',
-  'PostgreSQL'
+/** Verified default CCloud UAT/inner origin where build templates live. */
+export const DEFAULT_CCLOUD_BUILD_ORIGIN = 'http://ccloud.gz.cvte.cn'
+/** Verified live CVTE Harbor v2.5.3 container image registry console. */
+export const HARBOR_REGISTRY_HOST = 'registry.gz.cvte.cn'
+export const HARBOR_PROJECTS_URL = 'https://registry.gz.cvte.cn/harbor/projects'
+/** Verified live CVTE Artifactory portal for npm / package builds. */
+export const ARTIFACTORY_HOME_URL = 'https://artifactory.gz.cvte.cn/'
+
+const NO_IMAGE_TASK_CODES = new Set([
+  'BUILD_WITHOUT_IMAGE_AMD64',
+  'BUILD_WITHOUT_IMAGE_ARM64',
+  'BUILD_WITHOUT_IMAGE_LOONGARCH64',
+  'BUILD_ANDROID_IMAGE'
 ])
 
 /**
@@ -46,6 +103,19 @@ export function sanitizeExternalUrl(raw: unknown): string | null {
   }
 
   return parsed.toString()
+}
+
+/**
+ * Extracts a safe `http(s)://host[:port]` origin from any candidate URL.
+ */
+export function extractUrlOrigin(raw: unknown): string | null {
+  const safe = sanitizeExternalUrl(raw)
+  if (!safe) return null
+  try {
+    return new URL(safe).origin
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -132,128 +202,140 @@ export function buildApolloUrlWithAppId(
   return safeBase
 }
 
-export type BuiltDatabaseLink = {
-  /** Convenience primary URL (same as `fastQueryUrl` when exact, else `consoleUrl`). */
-  url: string | null
-  /** Strictly the verified exact SQL `/coop/fast-query?...` deep-link, or null when unavailable. */
-  fastQueryUrl: string | null
-  /** Real CCloud console URL (exact FastQuery, team Resource Manage for Redis, or FastQuery home). */
-  consoleUrl: string | null
-  exactDeepLink: boolean
-  linkKind: DatabaseLinkKind
+export type BuiltTemplateUrls = {
+  /** Verified `/coop/build-template/detail/edit/:templateId` page URL. */
+  templateUrl: string | null
+  /** Verified `/coop/build-template?templateId=:templateId` build history & log modal URL. */
+  buildHistoryUrl: string | null
+  /** Verified Artifact console URL (Harbor / Artifactory / build history). */
+  artifactUrl: string | null
+  artifactKind: BuildArtifactKind
+  artifactLabel: string
 }
 
 /**
- * Builds verified CCloud database/cache console links on the same origin as `appUrl`.
+ * Builds verified CCloud build-template, build-task, and artifact URLs.
  *
- * Verified directly against CCloud prod (`ccloud.cvte.com`) and UAT (`ccloud.gz.cvte.cn`)
- * `FastQuery/index.tsx` (`componentDidMount`) and `ResourceManage/index.tsx`:
- * - SQL engines (`MySQL`, `PolarDB`, `Oceanbase`, `EdgeMySQL`, `PostgreSQL`) with valid
- *   `clusterId`, `teamId`, `instanceId`, and `identity`:
- *   `${origin}/coop/fast-query?clusterId=<clusterId>&teamId=<teamId>&resourceType=<SQLType>&instanceId=<instanceId>&identity=<dbName>`
- *   (`exactDeepLink: true`, `linkKind: 'fast-query'`).
- * - `Redis`: CCloud `/coop/fast-query` `componentDidMount` explicitly excludes Redis from URL
- *   query-param auto-selection (passing query params triggers a false permission error toast).
- *   Therefore Redis NEVER receives a generic `/coop/fast-query` link disguised as quick-query;
- *   instead it links honestly to `${origin}/product/resource-manage?tid=<teamId>`
- *   (`exactDeepLink: false`, `linkKind: 'resource-manage'`) when `teamId` is known.
- * - SQL resources lacking `instanceId`/`teamId` (e.g. APM-only discoveries not in `.ccloud.yml`):
- *   omits deep-link query params and returns `${origin}/coop/fast-query` as `consoleUrl`
- *   (`fastQueryUrl: null`, `exactDeepLink: false`, `linkKind: 'fast-query-home'`).
+ * All routes verified directly against live CCloud SPA chunks (`BuildTemplate/index.tsx`,
+ * `BuildTemplate/TemplateDetail/index.tsx`, `ShortcutTaskModal/Modal.tsx`) and live
+ * Harbor v2.5.3 (`registry.gz.cvte.cn`) / Artifactory (`artifactory.gz.cvte.cn`):
+ * - Template detail (edit): `${origin}/coop/build-template/detail/edit/${templateId}`
+ * - Template build history (auto-opens ShortcutTaskModal): `${origin}/coop/build-template?templateId=${templateId}`
+ * - Build task / log deep-link (auto-selects exact taskId): `${origin}/coop/build-template?templateId=${templateId}&taskId=${taskId}`
+ * - Container image artifact console: `https://registry.gz.cvte.cn/harbor/projects`
+ *   (Harbor v2.5.3 `ArtifactModule` casts `:id` via `+projectId` so string project names cannot be used in `/harbor/projects/:id/repositories/:repo`.)
+ * - NPM package build (`BUILD_NPM_JS_IMAGE`): `https://artifactory.gz.cvte.cn/`
+ * - No-image / Android / unknown artifact: falls back honestly to the verified build task/history URL.
  */
-export function buildCCloudFastQueryUrl(params: {
-  appUrl: string | null | undefined
-  clusterId: number
-  teamId: string | null | undefined
-  engine: DatabaseEngine
-  instanceId: number | null | undefined
-  identity: string | null | undefined
-}): BuiltDatabaseLink {
-  const safeAppUrl = sanitizeExternalUrl(params.appUrl)
-  if (!safeAppUrl) {
+export function buildCCloudTemplateUrls(params: {
+  templateId: number
+  ccloudOrigin?: string | null
+  editUrl?: string | null
+  buildHistoryUrl?: string | null
+  taskCode?: string | null
+  imageRepo?: string | null
+  imageName?: string | null
+  latestTaskId?: number | null
+}): BuiltTemplateUrls {
+  if (!Number.isInteger(params.templateId) || params.templateId <= 0) {
     return {
-      url: null,
-      fastQueryUrl: null,
-      consoleUrl: null,
-      exactDeepLink: false,
-      linkKind: 'none'
+      templateUrl: null,
+      buildHistoryUrl: null,
+      artifactUrl: null,
+      artifactKind: 'build-log',
+      artifactLabel: '构建记录'
     }
   }
 
-  let origin: string
-  try {
-    origin = new URL(safeAppUrl).origin
-  } catch {
+  const origin =
+    extractUrlOrigin(params.ccloudOrigin) ??
+    extractUrlOrigin(params.editUrl) ??
+    extractUrlOrigin(params.buildHistoryUrl) ??
+    DEFAULT_CCLOUD_BUILD_ORIGIN
+
+  const templateUrl =
+    sanitizeExternalUrl(params.editUrl) ??
+    sanitizeExternalUrl(`${origin}/coop/build-template/detail/edit/${params.templateId}`)
+
+  const buildHistoryUrl =
+    sanitizeExternalUrl(params.buildHistoryUrl) ??
+    sanitizeExternalUrl(`${origin}/coop/build-template?templateId=${params.templateId}`)
+
+  const cleanTaskCode = params.taskCode?.trim().toUpperCase() || ''
+  const hasImageTarget = Boolean(params.imageRepo?.trim() && params.imageName?.trim())
+
+  if (cleanTaskCode === 'BUILD_NPM_JS_IMAGE') {
     return {
-      url: null,
-      fastQueryUrl: null,
-      consoleUrl: null,
-      exactDeepLink: false,
-      linkKind: 'none'
+      templateUrl,
+      buildHistoryUrl,
+      artifactUrl: sanitizeExternalUrl(ARTIFACTORY_HOME_URL),
+      artifactKind: 'npm',
+      artifactLabel: '制品库'
     }
   }
 
-  const cleanTeamId = params.teamId?.trim() || ''
-  const cleanIdentity = params.identity?.trim() || ''
-  const hasValidInstance =
-    typeof params.instanceId === 'number' &&
-    Number.isInteger(params.instanceId) &&
-    params.instanceId > 0
-  const hasValidCluster = Number.isInteger(params.clusterId) && params.clusterId > 0
-
-  if (params.engine === 'Redis') {
-    if (!cleanTeamId) {
-      return {
-        url: null,
-        fastQueryUrl: null,
-        consoleUrl: null,
-        exactDeepLink: false,
-        linkKind: 'none'
-      }
-    }
-    const rmUrl = new URL('/product/resource-manage', origin)
-    rmUrl.searchParams.set('tid', cleanTeamId)
-    const safeRmUrl = sanitizeExternalUrl(rmUrl.toString())
+  if (hasImageTarget && !NO_IMAGE_TASK_CODES.has(cleanTaskCode)) {
     return {
-      url: safeRmUrl,
-      fastQueryUrl: null,
-      consoleUrl: safeRmUrl,
-      exactDeepLink: false,
-      linkKind: safeRmUrl ? 'resource-manage' : 'none'
+      templateUrl,
+      buildHistoryUrl,
+      artifactUrl: sanitizeExternalUrl(HARBOR_PROJECTS_URL),
+      artifactKind: 'image',
+      artifactLabel: '镜像仓'
     }
   }
 
-  const baseUrl = new URL('/coop/fast-query', origin)
-  if (
-    FAST_QUERY_SQL_ENGINES.has(params.engine) &&
-    hasValidCluster &&
-    hasValidInstance &&
-    cleanTeamId &&
-    cleanIdentity
-  ) {
-    baseUrl.searchParams.set('clusterId', String(params.clusterId))
-    baseUrl.searchParams.set('teamId', cleanTeamId)
-    baseUrl.searchParams.set('resourceType', params.engine)
-    baseUrl.searchParams.set('instanceId', String(params.instanceId))
-    baseUrl.searchParams.set('identity', cleanIdentity)
-    const exactUrl = sanitizeExternalUrl(baseUrl.toString())
-    return {
-      url: exactUrl,
-      fastQueryUrl: exactUrl,
-      consoleUrl: exactUrl,
-      exactDeepLink: Boolean(exactUrl),
-      linkKind: exactUrl ? 'fast-query' : 'none'
-    }
-  }
+  const fallbackArtifactUrl =
+    params.latestTaskId && Number.isInteger(params.latestTaskId) && params.latestTaskId > 0
+      ? buildCCloudBuildTaskUrl({
+          ccloudOrigin: origin,
+          templateId: params.templateId,
+          taskId: params.latestTaskId
+        })
+      : buildHistoryUrl
 
-  const fallbackHome = sanitizeExternalUrl(baseUrl.toString())
   return {
-    url: fallbackHome,
-    fastQueryUrl: null,
-    consoleUrl: fallbackHome,
-    exactDeepLink: false,
-    linkKind: fallbackHome ? 'fast-query-home' : 'none'
+    templateUrl,
+    buildHistoryUrl,
+    artifactUrl: fallbackArtifactUrl,
+    artifactKind: 'build-log',
+    artifactLabel: '构建记录'
   }
+}
+
+/**
+ * Builds the verified CCloud build-task deep-link that auto-opens `ShortcutTaskModal`
+ * and highlights the exact `taskId` (`BuildTemplate/index.tsx` + `ShortcutTaskModal/Modal.tsx`).
+ */
+export function buildCCloudBuildTaskUrl(params: {
+  templateId?: number | null
+  taskId: number
+  ccloudOrigin?: string | null
+}): string | null {
+  if (!Number.isInteger(params.taskId) || params.taskId <= 0) return null
+  const origin = extractUrlOrigin(params.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+  const url = new URL('/coop/build-template', origin)
+  if (params.templateId && Number.isInteger(params.templateId) && params.templateId > 0) {
+    url.searchParams.set('templateId', String(params.templateId))
+  }
+  url.searchParams.set('taskId', String(params.taskId))
+  return sanitizeExternalUrl(url.toString())
+}
+
+/**
+ * Formats a clean pullable Docker image reference (`registry.gz.cvte.cn/<repo>/<name>:<tag>`).
+ */
+export function buildFullImageRef(params: {
+  imageRepo: string | null | undefined
+  imageName: string | null | undefined
+  imageTag?: string | null | undefined
+  registryHost?: string | null | undefined
+}): string | null {
+  const repo = params.imageRepo?.trim() || ''
+  const name = params.imageName?.trim() || ''
+  if (!repo || !name) return null
+  const host = params.registryHost?.trim() || HARBOR_REGISTRY_HOST
+  const tag = params.imageTag?.trim() || ''
+  return tag ? `${host}/${repo}/${name}:${tag}` : `${host}/${repo}/${name}`
 }
 
 export type NormalizedGitRemote = {
