@@ -2,7 +2,7 @@
 // local Apollo scanner, .git reader & status hint parser, .ccloud.yml parser (apps/buildTemplates/clusters/resources),
 // DB host/port extraction & copy target formatting, build-template/trigger/status/log CLI parsers,
 // TTL caches (v4 comprehensive + v1 build-templates), and project deduplication/security.
-import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, describe, mockHost, test } from 'orca/testing'
@@ -38,6 +38,23 @@ import {
   runWithConcurrency
 } from './ccloud-cli.ts'
 import {
+  buildDatabaseChangeCliArgs,
+  detectLocalLanIpv4,
+  isValidLocalDebugAddr,
+  parseAppDetailOutput,
+  parseAppImagesOutput,
+  parseAppPodsOutput,
+  parseDatabaseChangeOutput,
+  parseLbListL4Output,
+  parseLbListL5Output,
+  parseLocalDebugConfigOutput,
+  parsePipelineSearchOutput,
+  parseSqlAuditOutput,
+  parseTestReleaseByAppOutput,
+  runPipelineDatabaseChange,
+  runPipelineSqlAudit
+} from './ccloud-ops.ts'
+import {
   CCloudYamlCache,
   classifyEnvCategory,
   formatDatabaseAddress,
@@ -58,10 +75,18 @@ import {
   ARTIFACTORY_HOME_URL,
   buildApolloUrlWithAppId,
   buildCCloudBuildTaskUrl,
+  buildCCloudPipelineUrl,
   buildCCloudTemplateUrls,
+  buildDbStudioFileName,
   buildFullImageRef,
+  buildL5RouteUrl,
   buildSuggestedCcloudRemoteCommand,
+  containsCreateIndexStatement,
   HARBOR_PROJECTS_URL,
+  isEligibleDatabaseChangeRow,
+  isEligibleDbStudioRow,
+  isInternalCloudApp,
+  isProEnvironment,
   isStandardScpSshRemote,
   normalizeGitRemoteUrl,
   resolveExternalUrl,
@@ -1042,5 +1067,314 @@ describe('cache.ts & projects.ts — TTL caches (v4 comprehensive + v1 build-tem
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
+  })
+})
+
+describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipelines, SQL audit/db-change & DB Studio helpers', () => {
+  test('enforces PRO hard guard, internal-cloud detection, DB eligibility, CREATE INDEX warning, and safe filenames', () => {
+    assert.equal(isProEnvironment({ envCategory: 'prod', envType: 'dev', envName: 'dev' }), true)
+    assert.equal(isProEnvironment({ envCategory: 'test', envType: 'PRO', envName: 'eur' }), true)
+    assert.equal(isProEnvironment({ envCategory: 'test', envType: 'fat', envName: 'prod' }), true)
+    assert.equal(isProEnvironment({ envCategory: 'test', envType: 'dev', envName: 'dev' }), false)
+    assert.equal(isProEnvironment({ envCategory: 'test', envType: 'fat', envName: 'fatone' }), false)
+
+    assert.equal(
+      isInternalCloudApp({
+        clusterId: 50,
+        envCategory: 'test',
+        envType: 'fat',
+        envName: 'fat',
+        displayName: 'test',
+        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=a1'
+      }),
+      true
+    )
+    assert.equal(
+      isInternalCloudApp({
+        clusterId: 101,
+        envCategory: 'prod',
+        envType: 'pro',
+        envName: 'pro',
+        displayName: 'pro',
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=a2'
+      }),
+      false
+    )
+
+    // Eligible for database-change: MySQL / Oceanbase / PolarDB with positive clusterId & resourceId ONLY
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'MySQL', clusterId: 50, resourceId: 201 }), true)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'Oceanbase', clusterId: 50, resourceId: 202 }), true)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'PolarDB', clusterId: 101, resourceId: 203 }), true)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'EdgeMySQL', clusterId: 50, resourceId: 204 }), false)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'Redis', clusterId: 50, resourceId: 205 }), false)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'PostgreSQL', clusterId: 50, resourceId: 206 }), false)
+    assert.equal(isEligibleDatabaseChangeRow({ engine: 'MySQL', clusterId: 50, resourceId: null }), false)
+
+    // Eligible for DB Studio: SQL engines (including EdgeMySQL & PostgreSQL), NOT Redis
+    assert.equal(isEligibleDbStudioRow({ engine: 'MySQL', clusterId: 50, resourceId: 201 }), true)
+    assert.equal(isEligibleDbStudioRow({ engine: 'EdgeMySQL', clusterId: 50, resourceId: 204 }), true)
+    assert.equal(isEligibleDbStudioRow({ engine: 'PostgreSQL', clusterId: 50, resourceId: 206 }), true)
+    assert.equal(isEligibleDbStudioRow({ engine: 'Redis', clusterId: 50, resourceId: 205 }), false)
+
+    // CREATE INDEX warning
+    assert.equal(containsCreateIndexStatement('CREATE INDEX idx_user ON t_user(uid);'), true)
+    assert.equal(containsCreateIndexStatement('create unique index idx_u on t_user(uid);'), true)
+    assert.equal(containsCreateIndexStatement('-- CREATE INDEX commented\nALTER TABLE t_user ADD INDEX idx_u (uid);'), false)
+
+    // Safe L5 route URL, Pipeline URL, and .dbstudio filename
+    assert.equal(buildL5RouteUrl('bloom.test.bytello.com', '/api', false), 'http://bloom.test.bytello.com/api')
+    assert.equal(buildL5RouteUrl('bloom.test.bytello.com', '/api', true), 'https://bloom.test.bytello.com/api')
+    assert.equal(buildL5RouteUrl('javascript:alert(1)', '/', false), null)
+    assert.equal(
+      buildCCloudPipelineUrl({ psdcloudId: 50, pipelineId: 70608 }),
+      'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608'
+    )
+    assert.equal(
+      buildCCloudPipelineUrl({
+        psdcloudId: 101,
+        pipelineId: 88,
+        pipelineUrl: 'https://ccloud.cvte.com/coop/pipeline/detail/88'
+      }),
+      'https://ccloud.cvte.com/coop/pipeline/detail/88'
+    )
+    assert.equal(
+      buildDbStudioFileName('class_pro_server/../../etc', 'PRO · eur', 7330),
+      'class_pro_server-etc-pro-eur-r7330.dbstudio'
+    )
+  })
+
+  test('parses app detail/pods/images, local-debug rules, LAN IPv4, L5/L4 routes, and paired pipelines', () => {
+    const detail = parseAppDetailOutput(
+      JSON.stringify({
+        data: {
+          versions: [
+            {
+              appVersionId: 'ver-old',
+              versionNum: 22,
+              versionName: 'v22',
+              scenario: 'RELEASE',
+              trafficState: 'ENABLE',
+              trafficWeight: 0,
+              replicaNum: 1,
+              availableReplicas: 1,
+              imageName: 'mars',
+              imageTag: 'old-tag'
+            },
+            {
+              appVersionId: 'ver-live',
+              versionNum: 23,
+              versionName: 'v23',
+              scenario: 'RELEASE',
+              trafficState: 'ENABLE',
+              trafficWeight: 100,
+              replicaNum: 2,
+              availableReplicas: 2,
+              imageName: 'mars',
+              imageTag: 'live-tag'
+            }
+          ]
+        }
+      })
+    )
+    assert.equal(detail?.primaryVersion?.appVersionId, 'ver-live')
+    assert.equal(detail?.primaryVersion?.imageTag, 'live-tag')
+
+    const pods = parseAppPodsOutput(
+      JSON.stringify({
+        data: [
+          { podName: 'p1', appVersionId: 'ver-live', phase: 'Running', ready: true, restartCount: 2 },
+          { podName: 'p2', appVersionId: 'ver-live', phase: 'Running', ready: true, restartCount: 1 }
+        ]
+      })
+    )
+    assert.equal(pods.length, 2)
+    assert.equal(pods[0].restartCount, 2)
+
+    const images = parseAppImagesOutput(
+      JSON.stringify({
+        data: [
+          { tag: 'older', buildTime: 1000 },
+          { tag: 'newer', buildTime: 2000 }
+        ]
+      })
+    )
+    assert.equal(images[0].tag, 'newer')
+
+    const debugRules = parseLocalDebugConfigOutput(
+      JSON.stringify({
+        data: [{ matchExpression: 'http_x_debug==alice', localIp: '10.20.1.9:8080', enabled: true }]
+      })
+    )
+    assert.equal(debugRules.length, 1)
+    assert.equal(debugRules[0].enabled, true)
+    assert.equal(isValidLocalDebugAddr('10.20.1.9:8080'), true)
+    assert.equal(isValidLocalDebugAddr('http://10.20.1.9:8080'), false)
+    assert.equal(isValidLocalDebugAddr('10.20.1.9:99999'), false)
+
+    const lanIp = detectLocalLanIpv4({
+      lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '', internal: true, cidr: null }],
+      utun0: [{ address: '198.18.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '', internal: false, cidr: null }],
+      en0: [{ address: '172.20.10.5', netmask: '255.255.255.0', family: 'IPv4', mac: '', internal: false, cidr: null }]
+    })
+    assert.equal(lanIp, '172.20.10.5')
+
+    const l5 = parseLbListL5Output(
+      JSON.stringify({
+        data: [
+          { hostName: 'bloom.test.bytello.com', requestPath: '/api', ssl: false, containerPort: 8080 }
+        ]
+      })
+    )
+    assert.equal(l5[0].url, 'http://bloom.test.bytello.com/api')
+
+    const l4 = parseLbListL4Output(
+      JSON.stringify({
+        data: [{ lbType: 'tcp', hostName: 'tcp.test.local', lbPort: 9000, containerPort: 8080 }]
+      })
+    )
+    assert.equal(l4[0].endpoint, 'TCP tcp.test.local:9000 → :8080')
+
+    const search = parsePipelineSearchOutput(
+      JSON.stringify({
+        data: {
+          count: 1,
+          data: [
+            {
+              psdcloudId: 50,
+              pipelineId: 70608,
+              name: '【产品需求】锁机管理',
+              teamId: 't1',
+              state: 'RUNNING',
+              currentSeq: 2,
+              currentNode: { title: '开发', state: 'RUNNING', processorName: 'alice', nodeId: 322 }
+            }
+          ]
+        }
+      })
+    )
+    assert.equal(search.count, 1)
+    assert.equal(search.items[0].psdcloudId, 50)
+    assert.equal(search.items[0].pipelineId, 70608)
+    assert.equal(search.items[0].currentNode?.processorName, 'alice')
+    assert.equal(search.items[0].pipelineUrl, 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608')
+
+    const rel = parseTestReleaseByAppOutput(
+      JSON.stringify({
+        data: {
+          psdcloudId: 50,
+          appId: 'app-1',
+          contexts: [
+            {
+              summary: {
+                psdcloudId: 50,
+                pipelineId: 70700,
+                name: '送测单',
+                state: 'RUNNING',
+                currentNode: { title: '测试', state: 'RUNNING', processorName: 'bob', nodeId: 11 }
+              }
+            }
+          ]
+        }
+      })
+    )
+    assert.equal(rel.length, 1)
+    assert.equal(rel[0].psdcloudId, 50)
+    assert.equal(rel[0].pipelineId, 70700)
+  })
+
+  test('builds sql-audit/database-change args without fabricating flags, cleans up temp SQL file, and handles STARTED_UNCONFIRMED / UNKNOWN', async () => {
+    const defaultArgs = buildDatabaseChangeCliArgs('sql-audit', {
+      clusterId: 50,
+      resourceId: 201,
+      sqlFilePath: '/tmp/change.sql'
+    })
+    assert.ok(!defaultArgs.includes('--need-dba-approval'))
+    assert.ok(!defaultArgs.includes('--no-need-dba-approval'))
+    assert.ok(!defaultArgs.includes('--need-verify'))
+    assert.ok(!defaultArgs.includes('--no-need-verify'))
+    assert.ok(!defaultArgs.includes('--yes'))
+
+    const explicitArgs = buildDatabaseChangeCliArgs('database-change', {
+      clusterId: 50,
+      resourceId: 201,
+      sqlFilePath: '/tmp/change.sql',
+      needDbaApproval: true,
+      needVerify: true,
+      verifyStep: '核对字段'
+    })
+    assert.ok(explicitArgs.includes('--need-dba-approval'))
+    assert.ok(explicitArgs.includes('--need-verify'))
+    assert.ok(explicitArgs.includes('--verify-step'))
+    assert.ok(explicitArgs.includes('--yes'))
+
+    // Verify temp SQL file exists during CLI execution and is deleted in finally!
+    let observedSqlFile = ''
+    let observedContent = ''
+    const auditRes = await runPipelineSqlAudit({
+      cliPath: '/usr/local/bin/ccloud-cli',
+      clusterId: 50,
+      resourceId: 201,
+      sql: 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;',
+      execFileRunner: async (_file, args) => {
+        const idx = args.indexOf('--sql-file')
+        observedSqlFile = args[idx + 1] ?? ''
+        observedContent = await readFile(observedSqlFile, 'utf8')
+        return {
+          stdout: JSON.stringify({
+            data: { passed: true, summary: '预审通过', warnings: [], templateCode: 'DATABASE_CHANGE' }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+    })
+    assert.equal(auditRes.ok, true)
+    assert.equal(auditRes.passed, true)
+    assert.equal(observedContent, 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;')
+    await assert.rejects(() => access(observedSqlFile), /ENOENT/)
+
+    const parsedAudit = parseSqlAuditOutput(
+      JSON.stringify({ data: { passed: false, warnings: [{ level: 'WARN', message: '缺少注释' }] } })
+    )
+    assert.equal(parsedAudit.passed, false)
+    assert.ok(parsedAudit.warnings[0].includes('缺少注释'))
+
+    // STARTED_UNCONFIRMED & DATABASE_CHANGE_START_OUTCOME_UNKNOWN: strictly 1 call, never retried
+    const unconfirmed = parseDatabaseChangeOutput(
+      JSON.stringify({
+        data: {
+          psdcloudId: 50,
+          pipelineId: 8899,
+          resultState: 'STARTED_UNCONFIRMED',
+          pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/8899',
+          warning: '状态读取失败'
+        }
+      })
+    )
+    assert.equal(unconfirmed.outcome, 'started_unconfirmed')
+    assert.equal(unconfirmed.pipelineId, 8899)
+    assert.equal(unconfirmed.pipelineUrl, 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/8899')
+
+    let dbChangeCalls = 0
+    let dbChangeTmpFile = ''
+    const unknownRes = await runPipelineDatabaseChange({
+      cliPath: '/usr/local/bin/ccloud-cli',
+      clusterId: 50,
+      resourceId: 201,
+      sql: 'ALTER TABLE demo ADD INDEX idx_a (a);',
+      execFileRunner: async (_file, args) => {
+        dbChangeCalls++
+        const idx = args.indexOf('--sql-file')
+        dbChangeTmpFile = args[idx + 1] ?? ''
+        return {
+          stdout: '',
+          stderr: 'DATABASE_CHANGE_START_OUTCOME_UNKNOWN: gateway timeout',
+          exitCode: 1
+        }
+      }
+    })
+    assert.equal(dbChangeCalls, 1, 'Must NEVER auto-retry on DATABASE_CHANGE_START_OUTCOME_UNKNOWN')
+    assert.equal(unknownRes.outcome, 'outcome_unknown')
+    await assert.rejects(() => access(dbChangeTmpFile), /ENOENT/)
   })
 })

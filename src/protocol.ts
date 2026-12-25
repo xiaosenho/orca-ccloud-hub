@@ -375,6 +375,341 @@ export type CopyTextResult = {
   error?: string
 }
 
+// --- Feature 1: Environment Runtime Health + Non-PRO Deploy ---
+
+export type AppVersionRuntime = {
+  appVersionId: string
+  versionNum: number | null
+  versionName: string | null
+  scenario: string | null
+  trafficState: string | null
+  trafficWeight: number | null
+  replicaNum: number
+  readyReplicaNum: number
+  availableReplicas: number
+  unavailableReplicas: number
+  currentReplicaNum: number
+  imageName: string | null
+  imageTag: string | null
+}
+
+export type AppPodRuntime = {
+  podName: string
+  appVersionId: string | null
+  phase: string
+  ready: boolean
+  restartCount: number
+  podIP: string | null
+  startTime: string | null
+}
+
+export type AppImageTag = {
+  tag: string
+  buildTime: number | null
+}
+
+export type AppRuntimeHealth = {
+  appId: string
+  clusterId: number
+  versions: AppVersionRuntime[]
+  primaryVersion: AppVersionRuntime | null
+  pods: AppPodRuntime[]
+  totalRestarts: number
+  unreadyPods: number
+  images: AppImageTag[]
+  fetchedAt: number
+  fromCache: boolean
+  error: string | null
+}
+
+export type GetAppRuntimeInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  forceRefresh?: boolean
+}
+
+export type GetAppRuntimeResult = {
+  ok: boolean
+  runtime: AppRuntimeHealth | null
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type DeployAppInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  appVersionId: string
+  imageTag: string
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type DeployAppResult = {
+  ok: boolean
+  message: string
+  runtime?: AppRuntimeHealth | null
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+// --- Feature 2: Local Debug Routing ---
+
+export type LocalDebugRule = {
+  matchExpression: string
+  localIp: string
+  enabled: boolean
+}
+
+export type GetLocalDebugConfigInput = {
+  projectPath: string
+  appId: string
+  clusterId?: number
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type GetLocalDebugConfigResult = {
+  ok: boolean
+  rules: LocalDebugRule[]
+  suggestedLocalIp: string | null
+  unsupported?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type AddLocalDebugConfigInput = {
+  projectPath: string
+  appId: string
+  clusterId?: number
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+  matchExpression: string
+  localAddr: string
+}
+
+export type DisableLocalDebugConfigInput = {
+  projectPath: string
+  appId: string
+  clusterId?: number
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+  matchExpression: string
+}
+
+export type MutateLocalDebugConfigResult = {
+  ok: boolean
+  rules: LocalDebugRule[]
+  message: string
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+// --- Feature 3: App Domains & Routes ---
+
+export type AppL5Route = {
+  hostName: string
+  requestPath: string
+  ssl: boolean
+  matchMode: string | null
+  ingressClass: string | null
+  containerPort: number | null
+  url: string | null
+}
+
+export type AppL4Route = {
+  protocol: string
+  host: string | null
+  lbPort: number | null
+  containerPort: number | null
+  ingressClass: string | null
+  endpoint: string
+}
+
+export type AppRoutesSummary = {
+  appId: string
+  clusterId: number
+  l5: AppL5Route[]
+  l4: AppL4Route[]
+  fetchedAt: number
+  fromCache: boolean
+  error: string | null
+}
+
+export type GetAppRoutesInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  forceRefresh?: boolean
+}
+
+export type GetAppRoutesResult = {
+  ok: boolean
+  routes: AppRoutesSummary | null
+  authRequired?: boolean
+  error?: string | null
+}
+
+// --- Feature 4: Active Release Pipelines Overview ---
+
+export type PipelineNodeSummary = {
+  title: string
+  state: string | null
+  processorName: string | null
+  nodeId: number | null
+}
+
+export type PipelineOverviewItem = {
+  psdcloudId: number
+  pipelineId: number
+  name: string
+  teamId: string | null
+  teamName: string | null
+  templateName: string | null
+  templateCode: string | null
+  state: string
+  currentSeq: number | null
+  currentNode: PipelineNodeSummary | null
+  updateTime: string | null
+  pipelineUrl: string | null
+  source: 'app-release' | 'my-running' | 'db-change'
+  sourceAppId?: string | null
+}
+
+export type LoadPipelinesInput = {
+  projectPath: string
+  forceRefresh?: boolean
+}
+
+export type LoadPipelinesResult = {
+  ok: boolean
+  pipelines: PipelineOverviewItem[]
+  pendingCount: number | null
+  fetchedAt: number
+  fromCache: boolean
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type GetPipelineSummaryInput = {
+  psdcloudId: number
+  pipelineId: number
+  ccloudOrigin?: string | null
+}
+
+export type GetPipelineSummaryResult = {
+  ok: boolean
+  item: PipelineOverviewItem | null
+  authRequired?: boolean
+  error?: string | null
+}
+
+// --- Feature 5: Database Change Pipeline ---
+
+export type DatabaseChangeEligibleEngine = 'MySQL' | 'Oceanbase' | 'PolarDB'
+
+export type AuditDatabaseSqlInput = {
+  projectPath: string
+  clusterId: number
+  resourceId: number
+  engine: DatabaseEngine
+  sql: string
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+}
+
+export type AuditDatabaseSqlResult = {
+  ok: boolean
+  passed: boolean | null
+  summary: string
+  warnings: string[]
+  details: string[]
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type StartDatabaseChangeInput = {
+  projectPath: string
+  clusterId: number
+  resourceId: number
+  engine: DatabaseEngine
+  sql: string
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+  confirmed: boolean
+}
+
+export type DatabaseChangeOutcome =
+  | 'started_confirmed'
+  | 'started_unconfirmed'
+  | 'outcome_unknown'
+  | 'failed'
+
+export type StartDatabaseChangeResult = {
+  ok: boolean
+  outcome: DatabaseChangeOutcome
+  psdcloudId: number | null
+  pipelineId: number | null
+  pipelineState: string | null
+  templateCode: string | null
+  pipelineUrl: string | null
+  currentSeq: number | null
+  warning: string | null
+  message: string
+  authRequired?: boolean
+}
+
+export type SearchDatabaseChangePipelinesInput = {
+  projectPath: string
+  teamId?: string | null
+  resourceId?: number | null
+}
+
+export type SearchDatabaseChangePipelinesResult = {
+  ok: boolean
+  pipelines: PipelineOverviewItem[]
+  authRequired?: boolean
+  error?: string | null
+}
+
+// --- Feature 6: Add & Jump to DB Studio (.dbstudio Handoff) ---
+
+export type DbStudioHandoffEngine =
+  | 'MySQL'
+  | 'PolarDB'
+  | 'Oceanbase'
+  | 'EdgeMySQL'
+  | 'PostgreSQL'
+
+export type OpenInDbStudioInput = {
+  projectPath: string
+  workspaceId?: string | null
+  clusterId: number
+  resourceId: number
+  engine: DatabaseEngine
+  database: string
+  env: string
+  host: string | null
+  port: number | null
+  appName: string
+  instanceId: number | null
+}
+
+export type OpenInDbStudioResult = {
+  ok: boolean
+  filePath?: string
+  relativePath?: string
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'hub.listProjects': { output: ListProjectsResult }
@@ -393,6 +728,36 @@ declare module 'orca' {
     'hub.cancelBuild': { input: CancelBuildInput; output: CancelBuildResult }
     'hub.initCcloudConfig': { input: InitCcloudConfigInput; output: InitCcloudConfigResult }
     'hub.copyText': { input: CopyTextInput; output: CopyTextResult }
+    'hub.getAppRuntime': { input: GetAppRuntimeInput; output: GetAppRuntimeResult }
+    'hub.deployApp': { input: DeployAppInput; output: DeployAppResult }
+    'hub.getLocalDebugConfig': {
+      input: GetLocalDebugConfigInput
+      output: GetLocalDebugConfigResult
+    }
+    'hub.addLocalDebugConfig': {
+      input: AddLocalDebugConfigInput
+      output: MutateLocalDebugConfigResult
+    }
+    'hub.disableLocalDebugConfig': {
+      input: DisableLocalDebugConfigInput
+      output: MutateLocalDebugConfigResult
+    }
+    'hub.getAppRoutes': { input: GetAppRoutesInput; output: GetAppRoutesResult }
+    'hub.loadPipelines': { input: LoadPipelinesInput; output: LoadPipelinesResult }
+    'hub.getPipelineSummary': {
+      input: GetPipelineSummaryInput
+      output: GetPipelineSummaryResult
+    }
+    'hub.auditDatabaseSql': { input: AuditDatabaseSqlInput; output: AuditDatabaseSqlResult }
+    'hub.startDatabaseChange': {
+      input: StartDatabaseChangeInput
+      output: StartDatabaseChangeResult
+    }
+    'hub.searchDatabaseChangePipelines': {
+      input: SearchDatabaseChangePipelinesInput
+      output: SearchDatabaseChangePipelinesResult
+    }
+    'hub.openInDbStudio': { input: OpenInDbStudioInput; output: OpenInDbStudioResult }
   }
   interface PluginPanelEvents {
     'hub.envChanged': CliEnvironmentStatus

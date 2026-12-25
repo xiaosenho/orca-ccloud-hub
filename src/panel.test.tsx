@@ -394,17 +394,23 @@ test('removes DB quick-query jumps and copies full host:port/database for SQL an
   assert.equal(view.find({ role: 'button', text: '查询台' }), null)
   assert.equal(view.find({ role: 'button', text: '资源管理' }), null)
 
-  // Copy MySQL -> copies complete host:port/database
-  await view.press({ label: '复制 class_pro_server_eur 连接地址' })
+  // Copy MySQL -> copies complete host:port/database; shows DB Studio + 库变更 on MySQL
+  assert.ok(view.find({ role: 'button', text: 'DB Studio' }))
+  assert.ok(view.find({ role: 'button', text: '库变更' }))
+  await view.press({ role: 'button', text: '复制' })
   assert.equal(copied[0], 'mysql-rds-2.azure.cvte.eus:3306/class_pro_server_eur')
   assert.ok(view.find({ text: /已复制 mysql-rds-2\.azure\.cvte\.eus:3306\/class_pro_server_eur/ }))
 
-  // Expand secondary caches -> Redis also has zero jump buttons and copies host:port
+  // Expand secondary caches -> Redis also has zero jump buttons (no DB Studio / 库变更) and copies host:port
   await view.toggle({ text: /更多数据库 \/ 缓存 \(1\)/ })
   assert.equal(view.find({ role: 'button', text: '资源管理' }), null)
   assert.ok(view.find({ text: 'redis-seewo-test-public-6624-master.paas.cvtecs.com:6624' }))
-  await view.press({ label: '复制 classPro: 连接地址' })
+  const copyButtons = view.findAll({ role: 'button', text: '复制' })
+  assert.equal(copyButtons.length, 2)
+  await view.press(copyButtons[1])
   assert.equal(copied[1], 'redis-seewo-test-public-6624-master.paas.cvtecs.com:6624')
+  assert.equal(view.findAll({ role: 'button', text: 'DB Studio' }).length, 1)
+  assert.equal(view.findAll({ role: 'button', text: '库变更' }).length, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -825,6 +831,319 @@ test('surfaces 155003 image registration error cleanly on triggerBuild without a
   await view.press({ role: 'button', text: '确认构建' })
   assert.equal(triggerCalls, 1)
   assert.ok(view.find({ text: /\[155003\] 构建镜像未通过平台登记校验/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag deploy, local-debug, routes, pipelines, SQL audit/db-change secondary confirm & DB Studio toast', async () => {
+  const snap = makeMultiEnvSnapshot()
+  const deployCalls: unknown[] = []
+  const debugAddCalls: unknown[] = []
+  const debugDisableCalls: unknown[] = []
+  const auditCalls: unknown[] = []
+  const dbChangeCalls: unknown[] = []
+  const dbStudioCalls: unknown[] = []
+  let statusCheckCalled = false
+
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
+        cliStatus: readyEnv
+      },
+      'hub.checkGitBuildHint': { branch: 'feature/v2.8.5', dirtyCount: 0, aheadCount: 0, warning: null },
+      'hub.triggerBuild': () => ({
+        ok: true,
+        task: {
+          taskId: 4001,
+          templateId: 11951,
+          appId: 'mars-test',
+          branch: 'feature/v2.8.5',
+          state: 50,
+          stateDesc: '成功',
+          phase: 'succeeded' as const,
+          terminal: true,
+          triggerTime: 1700000000000,
+          caller: 'dev',
+          image: {
+            imageRepo: 'bytello-class-mars-server',
+            imageName: 'bytello-class-mars-server',
+            imageTag: 'fresh-session-tag-999',
+            imageDigest: 'sha256:abc',
+            fullImageRef:
+              'registry.gz.cvte.cn/bytello-class-mars-server/bytello-class-mars-server:fresh-session-tag-999'
+          },
+          error: null,
+          taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951&taskId=4001',
+          artifactUrl: HARBOR_PROJECTS_URL
+        },
+        message: '已触发构建 #4001'
+      }),
+      'hub.getAppRuntime': ({ appId, clusterId }) => ({
+        ok: true,
+        runtime: {
+          appId,
+          clusterId,
+          versions: [
+            {
+              appVersionId: 'ver-23',
+              versionNum: 23,
+              versionName: 'v23',
+              scenario: 'RELEASE',
+              trafficState: 'ENABLE',
+              trafficWeight: 100,
+              replicaNum: 2,
+              readyReplicaNum: 2,
+              availableReplicas: 2,
+              unavailableReplicas: 0,
+              currentReplicaNum: 2,
+              imageName: 'bytello-class-mars-server',
+              imageTag: 'old-running-tag-123'
+            }
+          ],
+          primaryVersion: {
+            appVersionId: 'ver-23',
+            versionNum: 23,
+            versionName: 'v23',
+            scenario: 'RELEASE',
+            trafficState: 'ENABLE',
+            trafficWeight: 100,
+            replicaNum: 2,
+            readyReplicaNum: 2,
+            availableReplicas: 2,
+            unavailableReplicas: 0,
+            currentReplicaNum: 2,
+            imageName: 'bytello-class-mars-server',
+            imageTag: 'old-running-tag-123'
+          },
+          pods: [],
+          totalRestarts: 2,
+          unreadyPods: 0,
+          images: [{ tag: 'old-running-tag-123', buildTime: 1700000000000 }],
+          fetchedAt: 1700000000000,
+          fromCache: false,
+          error: null
+        }
+      }),
+      'hub.deployApp': (input) => {
+        deployCalls.push(input)
+        return { ok: true, message: `已提交部署 ${input.imageTag}` }
+      },
+      'hub.getLocalDebugConfig': () => ({
+        ok: true,
+        rules: [{ matchExpression: 'http_x_debug==old', localIp: '10.0.0.2:8080', enabled: true }],
+        suggestedLocalIp: '10.20.30.40'
+      }),
+      'hub.addLocalDebugConfig': (input) => {
+        debugAddCalls.push(input)
+        return {
+          ok: true,
+          rules: [
+            { matchExpression: 'http_x_debug==old', localIp: '10.0.0.2:8080', enabled: true },
+            { matchExpression: input.matchExpression, localIp: input.localAddr, enabled: true }
+          ],
+          message: `已启用联调规则 ${input.matchExpression}`
+        }
+      },
+      'hub.disableLocalDebugConfig': (input) => {
+        debugDisableCalls.push(input)
+        return {
+          ok: true,
+          rules: [{ matchExpression: input.matchExpression, localIp: '10.0.0.2:8080', enabled: false }],
+          message: `已停用联调规则 ${input.matchExpression}`
+        }
+      },
+      'hub.getAppRoutes': ({ appId, clusterId }) => ({
+        ok: true,
+        routes: {
+          appId,
+          clusterId,
+          l5: [
+            {
+              hostName: 'bloom.test.bytello.com',
+              requestPath: '/api',
+              ssl: false,
+              matchMode: 'prefix',
+              ingressClass: 'apisix',
+              containerPort: 8080,
+              url: 'http://bloom.test.bytello.com/api'
+            }
+          ],
+          l4: [
+            {
+              protocol: 'TCP',
+              host: 'tcp.test.bytello.com',
+              lbPort: 9000,
+              containerPort: 8080,
+              ingressClass: 'l4',
+              endpoint: 'TCP tcp.test.bytello.com:9000 → :8080'
+            }
+          ],
+          fetchedAt: 1700000000000,
+          fromCache: false,
+          error: null
+        }
+      }),
+      'hub.loadPipelines': () => ({
+        ok: true,
+        pipelines: [
+          {
+            psdcloudId: 50,
+            pipelineId: 70608,
+            name: '【产品需求】锁机管理',
+            teamId: 't-inner',
+            teamName: 'EN-CLOUD',
+            templateName: '送测发布流程',
+            templateCode: 'TEST_AND_RELEASE_FULL_STACK',
+            state: 'RUNNING',
+            currentSeq: 2,
+            currentNode: { title: '开发', state: 'RUNNING', processorName: 'alice', nodeId: 322 },
+            updateTime: '2026-12-18T12:51:58',
+            pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608',
+            source: 'app-release' as const
+          }
+        ],
+        pendingCount: 2,
+        fetchedAt: 1700000000000,
+        fromCache: false
+      }),
+      'hub.auditDatabaseSql': (input) => {
+        auditCalls.push(input)
+        return {
+          ok: true,
+          passed: true,
+          summary: 'SQL 预审通过',
+          warnings: [],
+          details: ['模板: DATABASE_CHANGE']
+        }
+      },
+      'hub.startDatabaseChange': (input) => {
+        dbChangeCalls.push(input)
+        return {
+          ok: true,
+          outcome: 'started_unconfirmed' as const,
+          psdcloudId: 50,
+          pipelineId: 9912,
+          pipelineState: 'RUNNING',
+          templateCode: 'DATABASE_CHANGE',
+          pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/9912',
+          currentSeq: 1,
+          warning: '状态待确认，切勿重复发起',
+          message: '变更流水线 #9912 已发起（状态待确认，请勿重试）'
+        }
+      },
+      'hub.getPipelineSummary': () => {
+        statusCheckCalled = true
+        return {
+          ok: true,
+          item: {
+            psdcloudId: 50,
+            pipelineId: 9912,
+            name: '数据库变更-4156',
+            teamId: 't-inner',
+            teamName: 'EN-CLOUD',
+            templateName: '数据库变更',
+            templateCode: 'DATABASE_CHANGE',
+            state: 'RUNNING',
+            currentSeq: 1,
+            currentNode: { title: 'DBA审批', state: 'RUNNING', processorName: 'dba', nodeId: 88 },
+            updateTime: '2026-12-25T10:00:00',
+            pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/9912',
+            source: 'db-change' as const
+          }
+        }
+      },
+      'hub.openInDbStudio': (input) => {
+        dbStudioCalls.push(input)
+        return { ok: true, message: `已在 DB Studio 打开 ${input.database}` }
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  // Feature 1: Runtime health pill renders Ready + restart warning + running tag; non-PRO shows 部署 & 联调
+  assert.ok(view.find({ text: '2/2 Ready' }))
+  assert.ok(view.find({ text: '重启 2' }))
+  assert.ok(view.find({ text: 'old-running-tag-123' }))
+  assert.ok(view.find({ role: 'button', text: '部署' }))
+  assert.ok(view.find({ role: 'button', text: '联调' }))
+
+  // Trigger a build in Build Templates -> freshly built tag is pre-selected in Deploy drawer!
+  await view.press({ role: 'button', text: '一键构建' })
+  await view.press({ role: 'button', text: '确认构建' })
+  await view.press({ role: 'button', text: '部署' })
+  await view.press({ role: 'button', text: '确认部署' })
+  assert.equal(deployCalls.length, 1)
+  assert.equal((deployCalls[0] as { imageTag: string }).imageTag, 'fresh-session-tag-999')
+  await view.press({ role: 'button', text: '停止轮询' })
+
+  // Feature 2: Local debug drawer pre-fills LAN IPv4, disables existing rule, and saves new rule
+  await view.press({ role: 'button', text: '联调' })
+  assert.ok(view.find({ text: 'http_x_debug==old' }))
+  await view.press({ role: 'button', text: '停用' })
+  assert.equal(debugDisableCalls.length, 1)
+  await view.type({ label: '匹配表达式' }, 'http_x_debug==newuser', { replace: true })
+  await view.press({ role: 'button', text: '保存并启用' })
+  assert.equal(debugAddCalls.length, 1)
+  assert.equal((debugAddCalls[0] as { localAddr: string }).localAddr, '10.20.30.40:8080')
+
+  // Feature 3: Expand 域名 / 路由 -> displays L5 + L4 routes
+  await view.toggle({ text: /域名 \/ 路由/ })
+  assert.ok(view.find({ text: 'bloom.test.bytello.com/api' }))
+  assert.ok(view.find({ text: 'TCP tcp.test.bytello.com:9000 → :8080' }))
+
+  // Feature 4: Expand 流水线 -> displays running pipeline with current node
+  await view.toggle({ text: /^流水线/ })
+  assert.ok(view.find({ text: '【产品需求】锁机管理' }))
+  assert.ok(view.find({ text: /开发 · alice/ }))
+
+  // Feature 6: DB Studio handoff button + toast
+  await view.press({ role: 'button', text: 'DB Studio' })
+  assert.equal(dbStudioCalls.length, 1)
+  assert.ok(view.find({ text: '已在 DB Studio 打开 class_pro_server_test' }))
+
+  // Feature 5: DB Change drawer (CREATE INDEX warning, SQL audit, secondary confirm, STARTED_UNCONFIRMED read-only check)
+  await view.press({ role: 'button', text: '库变更' })
+  await view.type({ label: '变更 SQL' }, 'CREATE INDEX idx_bad ON t_demo(a);', { replace: true })
+  assert.ok(view.find({ text: /ALTER TABLE \.\.\. ADD INDEX/ }))
+  await view.type({ label: '变更 SQL' }, 'ALTER TABLE t_demo ADD INDEX idx_ok (a);', { replace: true })
+  await view.press({ role: 'button', text: 'SQL 预审' })
+  assert.equal(auditCalls.length, 1)
+  assert.ok(view.find({ text: /模板: DATABASE_CHANGE/ }))
+  await view.press({ role: 'button', text: '发起变更流水线' })
+  assert.equal(dbChangeCalls.length, 0, 'Must require explicit secondary confirmation before calling worker')
+  assert.ok(view.find({ text: /二次确认：发起数据库变更流水线/ }))
+  await view.press({ role: 'button', text: '确认发起变更' })
+  assert.equal(dbChangeCalls.length, 1)
+  assert.equal((dbChangeCalls[0] as { confirmed: boolean }).confirmed, true)
+  await view.press({ role: 'button', text: '查流水线状态' })
+  assert.equal(statusCheckCalled, true)
+  assert.ok(view.find({ text: /DBA审批/ }))
+
+  // PRO Hard Guard in UI: switching to PRO · eur MUST hide BOTH 部署 and 联调!
+  await view.press({ role: 'button', text: 'PRO · eur' })
+  assert.equal(view.find({ role: 'button', text: '部署' }), null)
+  assert.equal(view.find({ role: 'button', text: '联调' }), null)
+
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })

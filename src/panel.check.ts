@@ -463,6 +463,169 @@ export default defineCheck({
         cancelled: false,
         templateDetails: readySnapshot.templateDetails,
         cliStatus: readyEnv
+      },
+      'hub.getAppRuntime': {
+        ok: true,
+        runtime: {
+          appId: 'app-dev-1',
+          clusterId: 50,
+          versions: [
+            {
+              appVersionId: 'a23af99dde57',
+              versionNum: 1,
+              versionName: 'v1',
+              scenario: 'RELEASE',
+              trafficState: 'ENABLE',
+              trafficWeight: 100,
+              replicaNum: 2,
+              readyReplicaNum: 2,
+              availableReplicas: 2,
+              unavailableReplicas: 0,
+              currentReplicaNum: 2,
+              imageName: 'encloud-courseware-bank-schedule-server',
+              imageTag: 'test-ff9117c2c-12251540'
+            }
+          ],
+          primaryVersion: {
+            appVersionId: 'a23af99dde57',
+            versionNum: 1,
+            versionName: 'v1',
+            scenario: 'RELEASE',
+            trafficState: 'ENABLE',
+            trafficWeight: 100,
+            replicaNum: 2,
+            readyReplicaNum: 2,
+            availableReplicas: 2,
+            unavailableReplicas: 0,
+            currentReplicaNum: 2,
+            imageName: 'encloud-courseware-bank-schedule-server',
+            imageTag: 'test-ff9117c2c-12251540'
+          },
+          pods: [],
+          totalRestarts: 0,
+          unreadyPods: 0,
+          images: [{ tag: 'test-ff9117c2c-12251540', buildTime: 1798183801000 }],
+          fetchedAt: 1700000000000,
+          fromCache: true,
+          error: null
+        }
+      },
+      'hub.getAppRoutes': {
+        ok: true,
+        routes: {
+          appId: 'app-dev-1',
+          clusterId: 50,
+          l5: [
+            {
+              hostName: 'cbank.test.cvte.cn',
+              requestPath: '/api',
+              ssl: false,
+              matchMode: 'prefix',
+              ingressClass: 'apisix',
+              containerPort: 8080,
+              url: 'http://cbank.test.cvte.cn/api'
+            }
+          ],
+          l4: [],
+          fetchedAt: 1700000000000,
+          fromCache: true,
+          error: null
+        }
+      },
+      'hub.loadPipelines': {
+        ok: true,
+        pipelines: [
+          {
+            psdcloudId: 50,
+            pipelineId: 70608,
+            name: '【产品需求】锁机管理',
+            teamId: 't1',
+            teamName: 'EN-CLOUD',
+            templateName: '送测发布流程',
+            templateCode: 'TEST_AND_RELEASE_FULL_STACK',
+            state: 'RUNNING',
+            currentSeq: 2,
+            currentNode: { title: '开发', state: 'RUNNING', processorName: 'dev', nodeId: 322964 },
+            updateTime: '2026-12-18T12:51:58',
+            pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608',
+            source: 'app-release'
+          }
+        ],
+        pendingCount: 1,
+        fetchedAt: 1700000000000,
+        fromCache: true
+      }
+    }
+  },
+  opsRuntimeWarning: {
+    requests: {
+      'hub.listProjects': {
+        projects: [demoProject, marsProject],
+        focusedWorkspaceId: 'ws-1',
+        focusedBranch: 'release',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': readySnapshot,
+      'hub.loadAppDetails': {
+        projectPath: demoProject.path,
+        requestToken: 'check-ops',
+        cancelled: false,
+        details: readySnapshot.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: demoProject.path,
+        requestToken: 'check-ops-tpl',
+        cancelled: false,
+        templateDetails: readySnapshot.templateDetails,
+        cliStatus: readyEnv
+      },
+      'hub.getAppRuntime': {
+        ok: true,
+        runtime: {
+          appId: 'app-dev-1',
+          clusterId: 50,
+          versions: [
+            {
+              appVersionId: 'a23af99dde57',
+              versionNum: 1,
+              versionName: 'v1',
+              scenario: 'RELEASE',
+              trafficState: 'ENABLE',
+              trafficWeight: 100,
+              replicaNum: 2,
+              readyReplicaNum: 1,
+              availableReplicas: 1,
+              unavailableReplicas: 1,
+              currentReplicaNum: 2,
+              imageName: 'encloud-courseware-bank-schedule-server',
+              imageTag: 'feat-very-long-branch-tag-99118822-12251540'
+            }
+          ],
+          primaryVersion: {
+            appVersionId: 'a23af99dde57',
+            versionNum: 1,
+            versionName: 'v1',
+            scenario: 'RELEASE',
+            trafficState: 'ENABLE',
+            trafficWeight: 100,
+            replicaNum: 2,
+            readyReplicaNum: 1,
+            availableReplicas: 1,
+            unavailableReplicas: 1,
+            currentReplicaNum: 2,
+            imageName: 'encloud-courseware-bank-schedule-server',
+            imageTag: 'feat-very-long-branch-tag-99118822-12251540'
+          },
+          pods: [],
+          totalRestarts: 3,
+          unreadyPods: 1,
+          images: [{ tag: 'feat-very-long-branch-tag-99118822-12251540', buildTime: 1798183801000 }],
+          fetchedAt: 1700000000000,
+          fromCache: false,
+          error: null
+        }
       }
     }
   },

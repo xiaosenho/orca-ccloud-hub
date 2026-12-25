@@ -1,0 +1,1682 @@
+// Extended CCloud CLI parsers & safe runners for:
+// 1. Runtime health (`app detail`, `app pods`, `app images`) + non-PRO `app deploy`
+// 2. Local debug routing (`app get/add/disable-local-debug-config`) + local LAN IPv4 detection
+// 3. App domains & routes (`lb list-l5`, `lb list-l4`)
+// 4. Active release pipelines (`pipeline test-release-by-app`, `pipeline search`, `pipeline summary`)
+// 5. Database change pipeline (`pipeline sql-audit`, `pipeline database-change --yes`) using secure temp SQL files
+// Strictly zero shell interpolation, strict allowlist parsing, and zero secret persistence.
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  buildAugmentedEnv,
+  defaultExecFileRunner,
+  extractJsonObject,
+  isAuthRequiredError,
+  isPositiveIntId,
+  SAFE_APP_ID_RE,
+  sanitizeCliErrorMessage,
+  type ExecFileRunner
+} from './ccloud-cli.ts'
+import type {
+  AppImageTag,
+  AppL4Route,
+  AppL5Route,
+  AppPodRuntime,
+  AppRoutesSummary,
+  AppRuntimeHealth,
+  AppVersionRuntime,
+  AuditDatabaseSqlResult,
+  CCloudApp,
+  LocalDebugRule,
+  PipelineNodeSummary,
+  PipelineOverviewItem,
+  StartDatabaseChangeResult
+} from './protocol.ts'
+import {
+  buildCCloudPipelineUrl,
+  buildL5RouteUrl,
+  parseValidPort,
+  sanitizeExternalUrl
+} from './url.ts'
+
+export const DEFAULT_RUNTIME_TIMEOUT_MS = 14_000
+export const DEFAULT_DEPLOY_TIMEOUT_MS = 30_000
+export const DEFAULT_LOCAL_DEBUG_TIMEOUT_MS = 14_000
+export const DEFAULT_ROUTES_TIMEOUT_MS = 14_000
+export const DEFAULT_PIPELINE_TIMEOUT_MS = 16_000
+export const DEFAULT_DB_CHANGE_TIMEOUT_MS = 45_000
+
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
+const SAFE_VERSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+const SAFE_IMAGE_TAG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/
+const SAFE_LOCAL_ADDR_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/
+const MAX_SQL_LENGTH = 1_048_576
+const UNSUPPORTED_LOCAL_DEBUG_RE =
+  /跨云|cross[- ]?cloud|not supported|当前内网鲸云|找不到应用|app not found|不存在|未找到该应用/i
+const OUTCOME_UNKNOWN_RE = /DATABASE_CHANGE_START_OUTCOME_UNKNOWN/i
+
+function asNonEmptyString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed : null
+}
+
+function asFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw.trim())
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
+function asNonNegInt(raw: unknown, fallback = 0): number {
+  const n = asFiniteNumber(raw)
+  if (n === null || n < 0) return fallback
+  return Math.floor(n)
+}
+
+function extractDataField(rawStdout: string): unknown {
+  const root = extractJsonObject(rawStdout)
+  if (!root) return null
+  return 'data' in root ? root.data : root
+}
+
+// ============================================================================
+// Feature 1: Runtime Health (`app detail`, `app pods`, `app images`) + Deploy
+// ============================================================================
+
+export function selectPrimaryAppVersion(
+  versions: readonly AppVersionRuntime[]
+): AppVersionRuntime | null {
+  if (versions.length === 0) return null
+  const sorted = [...versions].sort((a, b) => {
+    const aRel = a.scenario?.toUpperCase() === 'RELEASE' ? 1 : 0
+    const bRel = b.scenario?.toUpperCase() === 'RELEASE' ? 1 : 0
+    const aEnabled = a.trafficState?.toUpperCase() === 'ENABLE' ? 1 : 0
+    const bEnabled = b.trafficState?.toUpperCase() === 'ENABLE' ? 1 : 0
+    const aActiveRel = aRel && aEnabled && (a.trafficWeight ?? 0) > 0 ? 1 : 0
+    const bActiveRel = bRel && bEnabled && (b.trafficWeight ?? 0) > 0 ? 1 : 0
+    if (aActiveRel !== bActiveRel) return bActiveRel - aActiveRel
+
+    const weightDiff = (b.trafficWeight ?? -1) - (a.trafficWeight ?? -1)
+    if (weightDiff !== 0) return weightDiff
+
+    if (aRel !== bRel) return bRel - aRel
+    if (aEnabled !== bEnabled) return bEnabled - aEnabled
+
+    return (b.versionNum ?? -1) - (a.versionNum ?? -1)
+  })
+  return sorted[0] ?? null
+}
+
+export function parseAppDetailOutput(
+  rawStdout: string
+): { versions: AppVersionRuntime[]; primaryVersion: AppVersionRuntime | null } | null {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const rec = data as Record<string, unknown>
+  const rawVersions = Array.isArray(rec.versions) ? rec.versions : []
+
+  const versions: AppVersionRuntime[] = []
+  for (const item of rawVersions) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const v = item as Record<string, unknown>
+    const appVersionId = asNonEmptyString(v.appVersionId)
+    if (!appVersionId) continue
+    versions.push({
+      appVersionId,
+      versionNum: asFiniteNumber(v.versionNum),
+      versionName: asNonEmptyString(v.versionName),
+      scenario: asNonEmptyString(v.scenario),
+      trafficState: asNonEmptyString(v.trafficState),
+      trafficWeight: asFiniteNumber(v.trafficWeight),
+      replicaNum: asNonNegInt(v.replicaNum, 0),
+      readyReplicaNum: asNonNegInt(v.readyReplicaNum ?? v.availableReplicas, 0),
+      availableReplicas: asNonNegInt(v.availableReplicas ?? v.readyReplicaNum, 0),
+      unavailableReplicas: asNonNegInt(v.unavailableReplicas, 0),
+      currentReplicaNum: asNonNegInt(v.currentReplicaNum ?? v.replicaNum, 0),
+      imageName: asNonEmptyString(v.imageName),
+      imageTag: asNonEmptyString(v.imageTag)
+    })
+  }
+
+  return {
+    versions,
+    primaryVersion: selectPrimaryAppVersion(versions)
+  }
+}
+
+export function parseAppPodsOutput(rawStdout: string): AppPodRuntime[] {
+  const data = extractDataField(rawStdout)
+  const list = Array.isArray(data)
+    ? data
+    : data && typeof data === 'object' && Array.isArray((data as Record<string, unknown>).pods)
+      ? ((data as Record<string, unknown>).pods as unknown[])
+      : []
+
+  const pods: AppPodRuntime[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const p = item as Record<string, unknown>
+    const podName = asNonEmptyString(p.podName)
+    if (!podName) continue
+    pods.push({
+      podName,
+      appVersionId: asNonEmptyString(p.appVersionId),
+      phase: asNonEmptyString(p.phase) ?? 'Unknown',
+      ready: Boolean(p.ready),
+      restartCount: asNonNegInt(p.restartCount, 0),
+      podIP: asNonEmptyString(p.podIP),
+      startTime: asNonEmptyString(p.startTime)
+    })
+  }
+  return pods
+}
+
+export function parseAppImagesOutput(rawStdout: string): AppImageTag[] {
+  const data = extractDataField(rawStdout)
+  const list = Array.isArray(data)
+    ? data
+    : data && typeof data === 'object' && Array.isArray((data as Record<string, unknown>).images)
+      ? ((data as Record<string, unknown>).images as unknown[])
+      : []
+
+  const seen = new Set<string>()
+  const images: AppImageTag[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const img = item as Record<string, unknown>
+    const tag = asNonEmptyString(img.tag ?? img.imageTag)
+    if (!tag || seen.has(tag)) continue
+    seen.add(tag)
+    images.push({
+      tag,
+      buildTime: asFiniteNumber(img.buildTime)
+    })
+  }
+  images.sort((a, b) => (b.buildTime ?? 0) - (a.buildTime ?? 0))
+  return images
+}
+
+export async function fetchAppRuntimeHealth(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+  now?: () => number
+}): Promise<{
+  ok: boolean
+  aborted?: boolean
+  authRequired?: boolean
+  runtime: AppRuntimeHealth | null
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const now = params.now ?? Date.now
+  const timeoutMs = params.timeoutMs ?? DEFAULT_RUNTIME_TIMEOUT_MS
+
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, runtime: null, error: '无效的 appId 或 clusterId' }
+  }
+
+  const env = buildAugmentedEnv(params.cliPath)
+  const commonArgs = ['--app-id', params.appId, '--cluster-id', String(params.clusterId), '--request-timeout', '12']
+
+  const [detailRes, podsRes, imagesRes] = await Promise.all([
+    runner(params.cliPath, ['app', 'detail', ...commonArgs], {
+      timeoutMs,
+      signal: params.signal,
+      env
+    }),
+    runner(params.cliPath, ['app', 'pods', ...commonArgs], {
+      timeoutMs,
+      signal: params.signal,
+      env
+    }),
+    runner(params.cliPath, ['app', 'images', ...commonArgs], {
+      timeoutMs,
+      signal: params.signal,
+      env
+    })
+  ])
+
+  if (detailRes.aborted || podsRes.aborted || imagesRes.aborted || params.signal?.aborted) {
+    return { ok: false, aborted: true, runtime: null }
+  }
+
+  for (const r of [detailRes, podsRes, imagesRes]) {
+    if (r.exitCode !== 0 && isAuthRequiredError(`${r.stderr}\n${r.stdout}`)) {
+      return {
+        ok: false,
+        authRequired: true,
+        runtime: null,
+        error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+      }
+    }
+  }
+
+  if (detailRes.exitCode !== 0) {
+    const errMsg = detailRes.timedOut
+      ? '拉取应用运行状态超时'
+      : sanitizeCliErrorMessage(
+          detailRes.stderr,
+          detailRes.stdout,
+          detailRes.errorMessage ?? '拉取应用运行状态失败'
+        )
+    return {
+      ok: false,
+      runtime: {
+        appId: params.appId,
+        clusterId: params.clusterId,
+        versions: [],
+        primaryVersion: null,
+        pods: [],
+        totalRestarts: 0,
+        unreadyPods: 0,
+        images: [],
+        fetchedAt: now(),
+        fromCache: false,
+        error: errMsg
+      },
+      error: errMsg
+    }
+  }
+
+  const parsedDetail = parseAppDetailOutput(detailRes.stdout)
+  if (!parsedDetail) {
+    const errMsg = '无法解析 app detail 返回数据'
+    return { ok: false, runtime: null, error: errMsg }
+  }
+
+  const pods = podsRes.exitCode === 0 ? parseAppPodsOutput(podsRes.stdout) : []
+  const images = imagesRes.exitCode === 0 ? parseAppImagesOutput(imagesRes.stdout) : []
+
+  const primaryId = parsedDetail.primaryVersion?.appVersionId ?? null
+  const relevantPods =
+    primaryId && pods.some((p) => p.appVersionId === primaryId)
+      ? pods.filter((p) => p.appVersionId === primaryId)
+      : pods
+
+  const totalRestarts = relevantPods.reduce((acc, p) => acc + p.restartCount, 0)
+  const unreadyPods = relevantPods.filter((p) => !p.ready || p.phase.toLowerCase() !== 'running').length
+
+  return {
+    ok: true,
+    runtime: {
+      appId: params.appId,
+      clusterId: params.clusterId,
+      versions: parsedDetail.versions,
+      primaryVersion: parsedDetail.primaryVersion,
+      pods,
+      totalRestarts,
+      unreadyPods,
+      images,
+      fetchedAt: now(),
+      fromCache: false,
+      error: null
+    }
+  }
+}
+
+export async function runAppDeploy(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  appVersionId: string
+  imageTag: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ ok: boolean; authRequired?: boolean; message: string }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanVersionId = params.appVersionId.trim()
+  const cleanTag = params.imageTag.trim()
+
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  if (!SAFE_VERSION_ID_RE.test(cleanVersionId)) {
+    return { ok: false, message: '无效的 appVersionId' }
+  }
+  if (!SAFE_IMAGE_TAG_RE.test(cleanTag)) {
+    return { ok: false, message: '无效的镜像 Tag' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'deploy',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      '--app-version-id',
+      cleanVersionId,
+      '--image-tag',
+      cleanTag,
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, message: '部署请求已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const msg = res.timedOut
+      ? '部署请求超时，请刷新运行状态确认是否已生效（勿盲目重试）'
+      : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '部署失败')
+    return { ok: false, message: msg }
+  }
+
+  return { ok: true, message: `已提交部署 ${cleanTag}，正在跟踪滚动更新…` }
+}
+
+// ============================================================================
+// Feature 2: Local Debug Routing (`local-debug-config`) + LAN IPv4 Detection
+// ============================================================================
+
+function isPrivateLanIpv4(addr: string): boolean {
+  if (addr.startsWith('10.')) return true
+  if (addr.startsWith('192.168.')) return true
+  const m = /^172\.(\d{1,3})\./.exec(addr)
+  if (m) {
+    const second = Number(m[1])
+    return second >= 16 && second <= 31
+  }
+  return false
+}
+
+export function detectLocalLanIpv4(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()
+): string | null {
+  const candidates: Array<{ address: string; score: number }> = []
+  for (const [ifaceName, entries] of Object.entries(interfaces)) {
+    if (!entries) continue
+    for (const info of entries) {
+      const fam = String(info.family)
+      if ((fam !== 'IPv4' && fam !== '4') || info.internal) continue
+      const addr = info.address?.trim()
+      if (!addr || addr.startsWith('169.254.') || addr.startsWith('127.')) continue
+
+      let score = 10
+      if (isPrivateLanIpv4(addr)) score += 50
+      const lowerName = ifaceName.toLowerCase()
+      if (lowerName === 'en0' || lowerName === 'eth0' || lowerName === 'wlan0') score += 20
+      else if (lowerName.startsWith('en') || lowerName.startsWith('eth')) score += 10
+      else if (
+        lowerName.startsWith('utun') ||
+        lowerName.startsWith('docker') ||
+        lowerName.startsWith('bridge') ||
+        lowerName.startsWith('veth')
+      ) {
+        score -= 15
+      }
+      candidates.push({ address: addr, score })
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score)
+  return candidates[0]?.address ?? null
+}
+
+export function parseLocalDebugConfigOutput(rawStdout: string): LocalDebugRule[] {
+  const data = extractDataField(rawStdout)
+  if (!Array.isArray(data)) return []
+
+  const rules: LocalDebugRule[] = []
+  for (const item of data) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const matchExpression = asNonEmptyString(rec.matchExpression)
+    const localIp = asNonEmptyString(rec.localIp ?? rec.localAddr) ?? ''
+    if (!matchExpression) continue
+    rules.push({
+      matchExpression,
+      localIp,
+      enabled: Boolean(rec.enabled)
+    })
+  }
+  return rules
+}
+
+export function isValidLocalDebugAddr(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 253 || CONTROL_CHARS_RE.test(trimmed)) return false
+  if (trimmed.includes('://') || trimmed.includes('/')) return false
+  if (!SAFE_LOCAL_ADDR_RE.test(trimmed)) return false
+  const colonIdx = trimmed.lastIndexOf(':')
+  if (colonIdx > 0) {
+    return parseValidPort(trimmed.slice(colonIdx + 1)) !== null
+  }
+  return true
+}
+
+export async function fetchLocalDebugConfig(params: {
+  cliPath: string
+  appId: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  rules: LocalDebugRule[]
+  unsupported?: boolean
+  authRequired?: boolean
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId)) {
+    return { ok: false, rules: [], error: '无效的 appId' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    ['app', 'get-local-debug-config', '--app-id', params.appId, '--request-timeout', '10'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_LOCAL_DEBUG_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, rules: [], error: '请求已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      rules: [],
+      authRequired: true,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const rawMsg = sanitizeCliErrorMessage(
+      res.stderr,
+      res.stdout,
+      res.errorMessage ?? '获取本地联调配置失败'
+    )
+    if (UNSUPPORTED_LOCAL_DEBUG_RE.test(combined)) {
+      return {
+        ok: false,
+        rules: [],
+        unsupported: true,
+        error: '当前应用不支持本地联调（仅当前内网鲸云管理的非生产应用支持）'
+      }
+    }
+    return { ok: false, rules: [], error: res.timedOut ? '获取联调配置超时' : rawMsg }
+  }
+
+  return {
+    ok: true,
+    rules: parseLocalDebugConfigOutput(res.stdout)
+  }
+}
+
+export async function runAddLocalDebugConfig(params: {
+  cliPath: string
+  appId: string
+  matchExpression: string
+  localAddr: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ ok: boolean; rules: LocalDebugRule[]; authRequired?: boolean; message: string }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const matchExpr = params.matchExpression.trim()
+  const localAddr = params.localAddr.trim()
+
+  if (!SAFE_APP_ID_RE.test(params.appId)) {
+    return { ok: false, rules: [], message: '无效的 appId' }
+  }
+  if (!matchExpr || matchExpr.length > 512 || CONTROL_CHARS_RE.test(matchExpr)) {
+    return { ok: false, rules: [], message: '请填写有效的匹配表达式（如 http_x_debug==yourname）' }
+  }
+  if (!isValidLocalDebugAddr(localAddr)) {
+    return {
+      ok: false,
+      rules: [],
+      message: '本机地址格式无效，请使用 IP/域名[:端口]（如 10.0.0.8:8080，勿带 http:// 或路径）'
+    }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'add-local-debug-config',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--match-expression',
+      matchExpr,
+      '--local-addr',
+      localAddr,
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_LOCAL_DEBUG_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, rules: [], message: '保存联调规则已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      rules: [],
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      rules: [],
+      message: res.timedOut
+        ? '保存联调规则超时，请刷新规则列表核验状态'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '保存联调规则失败')
+    }
+  }
+
+  const rules = parseLocalDebugConfigOutput(res.stdout)
+  return {
+    ok: true,
+    rules,
+    message: `已启用联调规则 ${matchExpr} → ${localAddr}`
+  }
+}
+
+export async function runDisableLocalDebugConfig(params: {
+  cliPath: string
+  appId: string
+  matchExpression: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ ok: boolean; rules: LocalDebugRule[]; authRequired?: boolean; message: string }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const matchExpr = params.matchExpression.trim()
+
+  if (!SAFE_APP_ID_RE.test(params.appId)) {
+    return { ok: false, rules: [], message: '无效的 appId' }
+  }
+  if (!matchExpr || matchExpr.length > 512 || CONTROL_CHARS_RE.test(matchExpr)) {
+    return { ok: false, rules: [], message: '无效的匹配表达式' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'disable-local-debug-config',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--match-expression',
+      matchExpr,
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_LOCAL_DEBUG_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, rules: [], message: '停用联调规则已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      rules: [],
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      rules: [],
+      message: res.timedOut
+        ? '停用联调规则超时，请刷新规则列表核验状态'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '停用联调规则失败')
+    }
+  }
+
+  const rules = parseLocalDebugConfigOutput(res.stdout)
+  return {
+    ok: true,
+    rules,
+    message: `已停用联调规则 ${matchExpr}`
+  }
+}
+
+// ============================================================================
+// Feature 3: App Domains & Routes (`lb list-l5` / `lb list-l4`)
+// ============================================================================
+
+export function parseLbListL5Output(rawStdout: string): AppL5Route[] {
+  const data = extractDataField(rawStdout)
+  if (!Array.isArray(data)) return []
+
+  const seen = new Set<string>()
+  const routes: AppL5Route[] = []
+
+  for (const item of data) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const hostName = asNonEmptyString(rec.hostName ?? rec.domain ?? rec.host)
+    if (!hostName) continue
+    const requestPath = asNonEmptyString(rec.requestPath ?? rec.path) ?? '/'
+    const ssl = Boolean(rec.ssl)
+    const url = buildL5RouteUrl(hostName, requestPath, ssl)
+    const key = `${ssl ? 'https' : 'http'}|${hostName.toLowerCase()}|${requestPath}`
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    routes.push({
+      hostName,
+      requestPath,
+      ssl,
+      matchMode: asNonEmptyString(rec.matchMode),
+      ingressClass: asNonEmptyString(rec.ingressClass),
+      containerPort: parseValidPort(rec.containerPort),
+      url
+    })
+  }
+  return routes
+}
+
+export function parseLbListL4Output(rawStdout: string): AppL4Route[] {
+  const data = extractDataField(rawStdout)
+  if (!Array.isArray(data)) return []
+
+  const seen = new Set<string>()
+  const routes: AppL4Route[] = []
+
+  for (const item of data) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const protocol = (asNonEmptyString(rec.lbType ?? rec.protocol) ?? 'tcp').toUpperCase()
+    const host = asNonEmptyString(rec.hostName ?? rec.host ?? rec.vip ?? rec.ip ?? rec.lbKey)
+    const lbPort = parseValidPort(rec.lbPort ?? rec.port ?? rec.listenPort)
+    const containerPort = parseValidPort(rec.containerPort)
+    const ingressClass = asNonEmptyString(rec.ingressClass)
+
+    const hostPort = host && lbPort ? `${host}:${lbPort}` : host ?? (lbPort ? `:${lbPort}` : '')
+    const endpoint = hostPort
+      ? containerPort
+        ? `${protocol} ${hostPort} → :${containerPort}`
+        : `${protocol} ${hostPort}`
+      : containerPort
+        ? `${protocol} :${containerPort}`
+        : protocol
+
+    const key = `${protocol}|${host ?? ''}|${lbPort ?? ''}|${containerPort ?? ''}|${ingressClass ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    routes.push({
+      protocol,
+      host,
+      lbPort,
+      containerPort,
+      ingressClass,
+      endpoint
+    })
+  }
+  return routes
+}
+
+export async function fetchAppRoutes(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+  now?: () => number
+}): Promise<{
+  ok: boolean
+  aborted?: boolean
+  authRequired?: boolean
+  routes: AppRoutesSummary | null
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const now = params.now ?? Date.now
+  const timeoutMs = params.timeoutMs ?? DEFAULT_ROUTES_TIMEOUT_MS
+
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, routes: null, error: '无效的 appId 或 clusterId' }
+  }
+
+  const env = buildAugmentedEnv(params.cliPath)
+  const commonArgs = ['--cluster-id', String(params.clusterId), '--app-id', params.appId, '--request-timeout', '12']
+
+  const [l5Res, l4Res] = await Promise.all([
+    runner(params.cliPath, ['lb', 'list-l5', ...commonArgs], {
+      timeoutMs,
+      signal: params.signal,
+      env
+    }),
+    runner(params.cliPath, ['lb', 'list-l4', ...commonArgs], {
+      timeoutMs,
+      signal: params.signal,
+      env
+    })
+  ])
+
+  if (l5Res.aborted || l4Res.aborted || params.signal?.aborted) {
+    return { ok: false, aborted: true, routes: null }
+  }
+
+  for (const r of [l5Res, l4Res]) {
+    if (r.exitCode !== 0 && isAuthRequiredError(`${r.stderr}\n${r.stdout}`)) {
+      return {
+        ok: false,
+        authRequired: true,
+        routes: null,
+        error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+      }
+    }
+  }
+
+  if (l5Res.exitCode !== 0 && l4Res.exitCode !== 0) {
+    const errMsg = sanitizeCliErrorMessage(
+      l5Res.stderr || l4Res.stderr,
+      l5Res.stdout || l4Res.stdout,
+      l5Res.errorMessage ?? '拉取域名与路由失败'
+    )
+    return {
+      ok: false,
+      routes: {
+        appId: params.appId,
+        clusterId: params.clusterId,
+        l5: [],
+        l4: [],
+        fetchedAt: now(),
+        fromCache: false,
+        error: errMsg
+      },
+      error: errMsg
+    }
+  }
+
+  return {
+    ok: true,
+    routes: {
+      appId: params.appId,
+      clusterId: params.clusterId,
+      l5: l5Res.exitCode === 0 ? parseLbListL5Output(l5Res.stdout) : [],
+      l4: l4Res.exitCode === 0 ? parseLbListL4Output(l4Res.stdout) : [],
+      fetchedAt: now(),
+      fromCache: false,
+      error: null
+    }
+  }
+}
+
+// ============================================================================
+// Feature 4: Active Release Pipelines (`test-release-by-app`, `search`, `summary`)
+// ============================================================================
+
+function parsePipelineNode(raw: unknown): PipelineNodeSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const n = raw as Record<string, unknown>
+  const title = asNonEmptyString(n.title ?? n.name)
+  if (!title) return null
+  return {
+    title,
+    state: asNonEmptyString(n.state),
+    processorName: asNonEmptyString(n.processorName),
+    nodeId: asFiniteNumber(n.nodeId)
+  }
+}
+
+export function parsePipelineSummaryRecord(
+  rec: Record<string, unknown>,
+  source: PipelineOverviewItem['source'],
+  options?: {
+    fallbackPsdcloudId?: number | null
+    ccloudOrigin?: string | null
+    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+    sourceAppId?: string | null
+  }
+): PipelineOverviewItem | null {
+  const psdcloudId = asFiniteNumber(rec.psdcloudId) ?? options?.fallbackPsdcloudId ?? null
+  const pipelineId = asFiniteNumber(rec.pipelineId)
+  if (!isPositiveIntId(psdcloudId) || !isPositiveIntId(pipelineId)) return null
+
+  const name = asNonEmptyString(rec.name) ?? `流水线 #${pipelineId}`
+  const state = (asNonEmptyString(rec.state ?? rec.pipelineState) ?? 'UNKNOWN').toUpperCase()
+  const pipelineUrl = buildCCloudPipelineUrl({
+    psdcloudId,
+    pipelineId,
+    pipelineUrl: asNonEmptyString(rec.pipelineUrl),
+    ccloudOrigin: options?.ccloudOrigin,
+    apps: options?.apps
+  })
+
+  return {
+    psdcloudId,
+    pipelineId,
+    name,
+    teamId: asNonEmptyString(rec.teamId),
+    teamName: asNonEmptyString(rec.teamName),
+    templateName: asNonEmptyString(rec.templateName),
+    templateCode: asNonEmptyString(rec.templateCode),
+    state,
+    currentSeq: asFiniteNumber(rec.currentSeq),
+    currentNode: parsePipelineNode(rec.currentNode),
+    updateTime: asNonEmptyString(rec.updateTime),
+    pipelineUrl,
+    source,
+    ...(options?.sourceAppId ? { sourceAppId: options.sourceAppId } : {})
+  }
+}
+
+export function parsePipelineSearchOutput(
+  rawStdout: string,
+  source: PipelineOverviewItem['source'] = 'my-running',
+  options?: {
+    ccloudOrigin?: string | null
+    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  }
+): { count: number; items: PipelineOverviewItem[] } {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { count: 0, items: [] }
+  }
+  const rec = data as Record<string, unknown>
+  const count = asNonNegInt(rec.count, 0)
+  const rows = Array.isArray(rec.data) ? rec.data : []
+
+  const items: PipelineOverviewItem[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const item = parsePipelineSummaryRecord(row as Record<string, unknown>, source, options)
+    if (item) items.push(item)
+  }
+  return { count, items }
+}
+
+export function parseTestReleaseByAppOutput(
+  rawStdout: string,
+  options?: {
+    sourceAppId?: string | null
+    ccloudOrigin?: string | null
+    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  }
+): PipelineOverviewItem[] {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return []
+  const rec = data as Record<string, unknown>
+  const fallbackPsdcloudId = asFiniteNumber(rec.psdcloudId)
+  const sourceAppId = asNonEmptyString(rec.appId) ?? options?.sourceAppId ?? null
+  const contexts = Array.isArray(rec.contexts) ? rec.contexts : []
+
+  const items: PipelineOverviewItem[] = []
+  for (const ctx of contexts) {
+    if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) continue
+    const ctxRec = ctx as Record<string, unknown>
+    const summaryRec =
+      ctxRec.summary && typeof ctxRec.summary === 'object' && !Array.isArray(ctxRec.summary)
+        ? (ctxRec.summary as Record<string, unknown>)
+        : ctxRec
+    const item = parsePipelineSummaryRecord(summaryRec, 'app-release', {
+      fallbackPsdcloudId,
+      ccloudOrigin: options?.ccloudOrigin,
+      apps: options?.apps,
+      sourceAppId
+    })
+    if (item) items.push(item)
+  }
+  return items
+}
+
+export function parsePipelineSummaryOutput(
+  rawStdout: string,
+  options?: {
+    ccloudOrigin?: string | null
+    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  }
+): PipelineOverviewItem | null {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  return parsePipelineSummaryRecord(data as Record<string, unknown>, 'my-running', options)
+}
+
+export async function fetchTestReleaseByApp(params: {
+  cliPath: string
+  appId: string
+  ccloudOrigin?: string | null
+  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{ ok: boolean; authRequired?: boolean; items: PipelineOverviewItem[]; error?: string | null }> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId)) {
+    return { ok: false, items: [], error: '无效的 appId' }
+  }
+  const res = await runner(
+    params.cliPath,
+    ['pipeline', 'test-release-by-app', '--app-id', params.appId, '--request-timeout', '12'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+  if (res.aborted || params.signal?.aborted) return { ok: false, items: [] }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      items: [],
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      items: [],
+      error: sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询应用发布流水线失败')
+    }
+  }
+  return {
+    ok: true,
+    items: parseTestReleaseByAppOutput(res.stdout, {
+      sourceAppId: params.appId,
+      ccloudOrigin: params.ccloudOrigin,
+      apps: params.apps
+    })
+  }
+}
+
+export async function fetchPipelineSearch(params: {
+  cliPath: string
+  states?: string[]
+  relations?: string[]
+  teamIds?: string[]
+  templateCodes?: string[]
+  name?: string
+  size?: number
+  source?: PipelineOverviewItem['source']
+  ccloudOrigin?: string | null
+  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  authRequired?: boolean
+  count: number
+  items: PipelineOverviewItem[]
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const args: string[] = ['pipeline', 'search']
+  if (params.states && params.states.length > 0) {
+    args.push('--states', params.states.join(','))
+  }
+  if (params.relations && params.relations.length > 0) {
+    args.push('--relations', params.relations.join(','))
+  }
+  if (params.teamIds && params.teamIds.length > 0) {
+    args.push('--team-ids', params.teamIds.join(','))
+  }
+  if (params.templateCodes && params.templateCodes.length > 0) {
+    args.push('--template-codes', params.templateCodes.join(','))
+  }
+  if (params.name?.trim()) {
+    args.push('--name', params.name.trim())
+  }
+  const size = Math.max(1, Math.min(100, Math.floor(params.size ?? 10)))
+  args.push('--size', String(size), '--request-timeout', '12')
+
+  const res = await runner(params.cliPath, args, {
+    timeoutMs: params.timeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS,
+    signal: params.signal,
+    env: buildAugmentedEnv(params.cliPath)
+  })
+  if (res.aborted || params.signal?.aborted) return { ok: false, count: 0, items: [] }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      count: 0,
+      items: [],
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      count: 0,
+      items: [],
+      error: sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询流水线失败')
+    }
+  }
+  const parsed = parsePipelineSearchOutput(res.stdout, params.source ?? 'my-running', {
+    ccloudOrigin: params.ccloudOrigin,
+    apps: params.apps
+  })
+  return { ok: true, count: parsed.count, items: parsed.items }
+}
+
+export async function fetchPipelineSummary(params: {
+  cliPath: string
+  psdcloudId: number
+  pipelineId: number
+  ccloudOrigin?: string | null
+  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  authRequired?: boolean
+  item: PipelineOverviewItem | null
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!isPositiveIntId(params.psdcloudId) || !isPositiveIntId(params.pipelineId)) {
+    return { ok: false, item: null, error: '无效的 psdcloudId 或 pipelineId' }
+  }
+  const res = await runner(
+    params.cliPath,
+    [
+      'pipeline',
+      'summary',
+      '--psdcloud-id',
+      String(params.psdcloudId),
+      '--pipeline-id',
+      String(params.pipelineId),
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+  if (res.aborted || params.signal?.aborted) return { ok: false, item: null }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      item: null,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      item: null,
+      error: sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询流水线状态失败')
+    }
+  }
+  const item = parsePipelineSummaryOutput(res.stdout, {
+    ccloudOrigin: params.ccloudOrigin,
+    apps: params.apps
+  })
+  if (!item) {
+    return { ok: false, item: null, error: '无法解析流水线摘要' }
+  }
+  return { ok: true, item }
+}
+
+// ============================================================================
+// Feature 5: Database Change Pipeline (`sql-audit` & `database-change`)
+// ============================================================================
+
+async function withTempSqlFile<T>(sql: string, fn: (sqlFilePath: string) => Promise<T>): Promise<T> {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-sql-'))
+  const sqlFilePath = path.join(tmpDir, 'change.sql')
+  try {
+    await writeFile(sqlFilePath, sql, { encoding: 'utf8', mode: 0o600 })
+    return await fn(sqlFilePath)
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+export function buildDatabaseChangeCliArgs(
+  action: 'sql-audit' | 'database-change',
+  params: {
+    clusterId: number
+    resourceId: number
+    sqlFilePath: string
+    needDbaApproval?: boolean
+    needVerify?: boolean
+    verifyStep?: string
+  }
+): string[] {
+  const args: string[] = [
+    'pipeline',
+    action,
+    '--cluster-id',
+    String(params.clusterId),
+    '--resource-id',
+    String(params.resourceId),
+    '--sql-file',
+    params.sqlFilePath
+  ]
+
+  // Only pass optional risk-control flags when explicitly enabled by user; NEVER fabricate defaults.
+  if (params.needDbaApproval === true) {
+    args.push('--need-dba-approval')
+  }
+  if (params.needVerify === true) {
+    args.push('--need-verify')
+    const step = params.verifyStep?.trim()
+    if (step) {
+      args.push('--verify-step', step)
+    }
+  }
+
+  if (action === 'database-change') {
+    args.push('--yes')
+  }
+
+  args.push('--request-timeout', '30')
+  return args
+}
+
+function collectStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim())
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>
+      const msg =
+        asNonEmptyString(rec.message) ??
+        asNonEmptyString(rec.errorMessage) ??
+        asNonEmptyString(rec.advice) ??
+        asNonEmptyString(rec.reason) ??
+        asNonEmptyString(rec.summary)
+      const level = asNonEmptyString(rec.level ?? rec.severity ?? rec.errorLevel)
+      if (msg) {
+        out.push(level ? `[${level}] ${msg}` : msg)
+      }
+    }
+  }
+  return out
+}
+
+export function parseSqlAuditOutput(rawStdout: string): AuditDatabaseSqlResult {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      ok: true,
+      passed: null,
+      summary: 'SQL 预审已返回结果',
+      warnings: [],
+      details: []
+    }
+  }
+
+  const rec = data as Record<string, unknown>
+  const warnings: string[] = [
+    ...collectStringList(rec.warnings),
+    ...collectStringList(rec.errors),
+    ...collectStringList(rec.risks)
+  ]
+  const details: string[] = [
+    ...collectStringList(rec.details),
+    ...collectStringList(rec.results),
+    ...collectStringList(rec.items),
+    ...collectStringList(rec.auditItems),
+    ...collectStringList(rec.statements)
+  ]
+
+  const templateCode = asNonEmptyString(rec.templateCode)
+  const autoApproval =
+    typeof rec.autoApproval === 'boolean'
+      ? rec.autoApproval
+      : typeof rec.needDbaApproval === 'boolean'
+        ? !rec.needDbaApproval
+        : null
+  const affectedRows = asFiniteNumber(rec.affectedRows ?? rec.estimateAffectedRows)
+  const sqlType = asNonEmptyString(rec.sqlType ?? rec.operationType)
+
+  if (templateCode) details.unshift(`模板: ${templateCode}`)
+  if (sqlType) details.push(`语句类型: ${sqlType}`)
+  if (affectedRows !== null) details.push(`预估影响行数: ${affectedRows}`)
+  if (autoApproval !== null) {
+    details.push(autoApproval ? '审批判定: 可自动审批' : '审批判定: 需人工/DBA审批')
+  }
+
+  let passed: boolean | null = null
+  if (typeof rec.passed === 'boolean') passed = rec.passed
+  else if (typeof rec.pass === 'boolean') passed = rec.pass
+  else if (typeof rec.success === 'boolean') passed = rec.success
+  else {
+    const status = asNonEmptyString(rec.status ?? rec.auditStatus ?? rec.result ?? rec.auditResult)?.toUpperCase()
+    if (status) {
+      if (status.includes('PASS') || status === 'SUCCESS' || status === 'OK') passed = true
+      else if (status.includes('FAIL') || status.includes('REJECT') || status.includes('ERROR')) passed = false
+    }
+  }
+
+  const explicitSummary =
+    asNonEmptyString(rec.summary) ??
+    asNonEmptyString(rec.message) ??
+    asNonEmptyString(rec.infoTip) ??
+    asNonEmptyString(rec.auditSummary)
+
+  const summary =
+    explicitSummary ??
+    (passed === true
+      ? 'SQL 预审通过'
+      : passed === false
+        ? 'SQL 预审未通过，请查看风险提示'
+        : warnings.length > 0
+          ? `SQL 预审返回 ${warnings.length} 条提示`
+          : 'SQL 预审完成')
+
+  return {
+    ok: true,
+    passed,
+    summary,
+    warnings: [...new Set(warnings)].slice(0, 12),
+    details: [...new Set(details)].slice(0, 12),
+    error: null
+  }
+}
+
+export function parseDatabaseChangeOutput(
+  rawStdout: string,
+  options?: {
+    ccloudOrigin?: string | null
+    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  }
+): StartDatabaseChangeResult {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      ok: false,
+      outcome: 'outcome_unknown',
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: '返回结构无法解析，请只读查询流水线确认结果，切勿直接重试',
+      message: '变更发起结果未确认，请点击「查流水线状态」只读核验'
+    }
+  }
+
+  const rec = data as Record<string, unknown>
+  const psdcloudId = asFiniteNumber(rec.psdcloudId)
+  const pipelineId = asFiniteNumber(rec.pipelineId)
+  const currentSeq = asFiniteNumber(rec.currentSeq)
+  const pipelineState = asNonEmptyString(rec.pipelineState ?? rec.state)
+  const templateCode = asNonEmptyString(rec.templateCode)
+  const rawResultState = asNonEmptyString(rec.resultState)?.toUpperCase() ?? ''
+  const warning = asNonEmptyString(rec.warning)
+  const pipelineUrl =
+    sanitizeExternalUrl(rec.pipelineUrl) ??
+    (isPositiveIntId(pipelineId)
+      ? buildCCloudPipelineUrl({
+          psdcloudId,
+          pipelineId,
+          ccloudOrigin: options?.ccloudOrigin,
+          apps: options?.apps
+        })
+      : null)
+
+  if (rawResultState === 'STARTED_UNCONFIRMED') {
+    return {
+      ok: true,
+      outcome: 'started_unconfirmed',
+      psdcloudId: isPositiveIntId(psdcloudId) ? psdcloudId : null,
+      pipelineId: isPositiveIntId(pipelineId) ? pipelineId : null,
+      pipelineState,
+      templateCode,
+      pipelineUrl,
+      currentSeq,
+      warning:
+        warning ??
+        '变更流水线已发起但后置状态确认失败（STARTED_UNCONFIRMED），请只读查询状态或直接打开链接，切勿重复发起',
+      message: pipelineId
+        ? `变更流水线 #${pipelineId} 已发起（状态待确认，请勿重试）`
+        : '变更流水线已发起（STARTED_UNCONFIRMED，请勿重试）'
+    }
+  }
+
+  if (OUTCOME_UNKNOWN_RE.test(rawResultState) || OUTCOME_UNKNOWN_RE.test(rawStdout)) {
+    return {
+      ok: false,
+      outcome: 'outcome_unknown',
+      psdcloudId: isPositiveIntId(psdcloudId) ? psdcloudId : null,
+      pipelineId: isPositiveIntId(pipelineId) ? pipelineId : null,
+      pipelineState,
+      templateCode,
+      pipelineUrl,
+      currentSeq,
+      warning:
+        warning ??
+        '变更发起结果未知（DATABASE_CHANGE_START_OUTCOME_UNKNOWN），禁止自动重试，请先只读查询确认',
+      message: '发起结果未知（DATABASE_CHANGE_START_OUTCOME_UNKNOWN），请只读查询流水线确认'
+    }
+  }
+
+  return {
+    ok: true,
+    outcome: 'started_confirmed',
+    psdcloudId: isPositiveIntId(psdcloudId) ? psdcloudId : null,
+    pipelineId: isPositiveIntId(pipelineId) ? pipelineId : null,
+    pipelineState: pipelineState ?? 'RUNNING',
+    templateCode,
+    pipelineUrl,
+    currentSeq,
+    warning,
+    message: pipelineId
+      ? `已发起数据库变更流水线 #${pipelineId}`
+      : '已发起数据库变更流水线'
+  }
+}
+
+export async function runPipelineSqlAudit(params: {
+  cliPath: string
+  clusterId: number
+  resourceId: number
+  sql: string
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<AuditDatabaseSqlResult> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanSql = params.sql.trim()
+
+  if (!isPositiveIntId(params.clusterId) || !isPositiveIntId(params.resourceId)) {
+    return {
+      ok: false,
+      passed: null,
+      summary: '无效的 clusterId 或 resourceId',
+      warnings: [],
+      details: [],
+      error: '无效的 clusterId 或 resourceId'
+    }
+  }
+  if (!cleanSql) {
+    return {
+      ok: false,
+      passed: null,
+      summary: 'SQL 不能为空',
+      warnings: [],
+      details: [],
+      error: '请输入要预审的 SQL 语句'
+    }
+  }
+  if (cleanSql.length > MAX_SQL_LENGTH) {
+    return {
+      ok: false,
+      passed: null,
+      summary: 'SQL 超过最大长度限制',
+      warnings: [],
+      details: [],
+      error: 'SQL 长度超过 1MB 上限'
+    }
+  }
+
+  return await withTempSqlFile(cleanSql, async (sqlFilePath) => {
+    const args = buildDatabaseChangeCliArgs('sql-audit', {
+      clusterId: params.clusterId,
+      resourceId: params.resourceId,
+      sqlFilePath,
+      needDbaApproval: params.needDbaApproval,
+      needVerify: params.needVerify,
+      verifyStep: params.verifyStep
+    })
+
+    const res = await runner(params.cliPath, args, {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DB_CHANGE_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    })
+
+    if (res.aborted || params.signal?.aborted) {
+      return {
+        ok: false,
+        passed: null,
+        summary: 'SQL 预审已取消',
+        warnings: [],
+        details: [],
+        error: 'SQL 预审已取消'
+      }
+    }
+
+    const combined = `${res.stderr}\n${res.stdout}`
+    if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+      return {
+        ok: false,
+        passed: null,
+        summary: '未登录',
+        warnings: [],
+        details: [],
+        authRequired: true,
+        error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+      }
+    }
+
+    if (res.exitCode !== 0) {
+      const msg = res.timedOut
+        ? 'SQL 预审超时，请稍后重试'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? 'SQL 预审失败')
+      return {
+        ok: false,
+        passed: false,
+        summary: 'SQL 预审失败',
+        warnings: [msg],
+        details: [],
+        error: msg
+      }
+    }
+
+    return parseSqlAuditOutput(res.stdout)
+  })
+}
+
+export async function runPipelineDatabaseChange(params: {
+  cliPath: string
+  clusterId: number
+  resourceId: number
+  sql: string
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+  ccloudOrigin?: string | null
+  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<StartDatabaseChangeResult> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanSql = params.sql.trim()
+
+  if (!isPositiveIntId(params.clusterId) || !isPositiveIntId(params.resourceId)) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: null,
+      message: '无效的 clusterId 或 resourceId'
+    }
+  }
+  if (!cleanSql) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: null,
+      message: 'SQL 不能为空'
+    }
+  }
+  if (cleanSql.length > MAX_SQL_LENGTH) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: null,
+      message: 'SQL 长度超过 1MB 上限'
+    }
+  }
+
+  return await withTempSqlFile(cleanSql, async (sqlFilePath) => {
+    const args = buildDatabaseChangeCliArgs('database-change', {
+      clusterId: params.clusterId,
+      resourceId: params.resourceId,
+      sqlFilePath,
+      needDbaApproval: params.needDbaApproval,
+      needVerify: params.needVerify,
+      verifyStep: params.verifyStep
+    })
+
+    const res = await runner(params.cliPath, args, {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DB_CHANGE_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    })
+
+    if (res.aborted || params.signal?.aborted) {
+      return {
+        ok: false,
+        outcome: 'outcome_unknown',
+        psdcloudId: null,
+        pipelineId: null,
+        pipelineState: null,
+        templateCode: null,
+        pipelineUrl: null,
+        currentSeq: null,
+        warning: '请求已中止，后端可能已受理，请只读查询流水线确认，切勿直接重试',
+        message: '请求已中止（状态未知，请只读查询流水线）'
+      }
+    }
+
+    const combined = `${res.stderr}\n${res.stdout}`
+    if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+      return {
+        ok: false,
+        outcome: 'failed',
+        psdcloudId: null,
+        pipelineId: null,
+        pipelineState: null,
+        templateCode: null,
+        pipelineUrl: null,
+        currentSeq: null,
+        warning: null,
+        authRequired: true,
+        message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+      }
+    }
+
+    if (OUTCOME_UNKNOWN_RE.test(combined) || res.timedOut) {
+      return {
+        ok: false,
+        outcome: 'outcome_unknown',
+        psdcloudId: null,
+        pipelineId: null,
+        pipelineState: null,
+        templateCode: null,
+        pipelineUrl: null,
+        currentSeq: null,
+        warning: res.timedOut
+          ? '发起变更请求超时（结果未知），严禁自动重试，请点击「查流水线状态」只读确认'
+          : '后端返回 DATABASE_CHANGE_START_OUTCOME_UNKNOWN，严禁自动重试，请点击「查流水线状态」只读确认',
+        message: res.timedOut
+          ? '发起变更超时（状态未知，请勿重试）'
+          : 'DATABASE_CHANGE_START_OUTCOME_UNKNOWN（请只读查询流水线，切勿重试）'
+      }
+    }
+
+    if (res.exitCode !== 0) {
+      return {
+        ok: false,
+        outcome: 'failed',
+        psdcloudId: null,
+        pipelineId: null,
+        pipelineState: null,
+        templateCode: null,
+        pipelineUrl: null,
+        currentSeq: null,
+        warning: null,
+        message: sanitizeCliErrorMessage(
+          res.stderr,
+          res.stdout,
+          res.errorMessage ?? '发起数据库变更流水线失败'
+        )
+      }
+    }
+
+    return parseDatabaseChangeOutput(res.stdout, {
+      ccloudOrigin: params.ccloudOrigin,
+      apps: params.apps
+    })
+  })
+}

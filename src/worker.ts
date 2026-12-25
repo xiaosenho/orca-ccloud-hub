@@ -5,8 +5,11 @@
 // - On-demand async ccloud-cli app comprehensive + observe dependencies (bounded concurrency,
 //   timeout, cancellation & TTL allowlisted cache)
 // - On-demand async build-template detail/history/search + one-click build trigger/status/log/cancel
+// - On-demand runtime health, non-PRO deploy, internal-cloud local debug routing, L5/L4 routes,
+//   active release pipelines, SQL audit + database-change pipeline, and DB Studio `.dbstudio` handoff
 // - Explicit user-triggered `ccloud-cli config init` & environment detection
-import { realpath } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
@@ -48,6 +51,26 @@ import {
   type ExecFileRunner
 } from './ccloud-cli.ts'
 import {
+  DEFAULT_DB_CHANGE_TIMEOUT_MS,
+  DEFAULT_DEPLOY_TIMEOUT_MS,
+  DEFAULT_LOCAL_DEBUG_TIMEOUT_MS,
+  DEFAULT_PIPELINE_TIMEOUT_MS,
+  DEFAULT_ROUTES_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TIMEOUT_MS,
+  detectLocalLanIpv4,
+  fetchAppRoutes,
+  fetchAppRuntimeHealth,
+  fetchLocalDebugConfig,
+  fetchPipelineSearch,
+  fetchPipelineSummary,
+  fetchTestReleaseByApp,
+  runAddLocalDebugConfig,
+  runAppDeploy,
+  runDisableLocalDebugConfig,
+  runPipelineDatabaseChange,
+  runPipelineSqlAudit
+} from './ccloud-ops.ts'
+import {
   CCloudYamlCache,
   matchYamlResourcesForApp,
   type CCloudYamlResource
@@ -62,28 +85,49 @@ import {
 } from './projects.ts'
 import type {
   AppComprehensiveSummary,
+  AppRoutesSummary,
+  AppRuntimeHealth,
   BuildTemplateDetailSummary,
   CCloudApp,
   CCloudBuildTemplate,
   CliEnvironmentStatus,
+  PipelineOverviewItem,
   ProjectOption,
   ProjectSnapshot
 } from './protocol.ts'
-import { DEFAULT_CCLOUD_BUILD_ORIGIN, extractUrlOrigin } from './url.ts'
+import {
+  buildDbStudioFileName,
+  DEFAULT_CCLOUD_BUILD_ORIGIN,
+  extractUrlOrigin,
+  isEligibleDatabaseChangeRow,
+  isEligibleDbStudioRow,
+  isProEnvironment,
+  parseValidPort
+} from './url.ts'
 
 export type WorkerDependencies = {
   findBinary?: BinaryResolver
   execFileRunner?: ExecFileRunner
   clipboardWriter?: ClipboardWriter
   realpathFn?: RealpathFn
+  networkInterfacesFn?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>
   now?: () => number
   detailsTtlMs?: number
   buildTemplatesTtlMs?: number
+  runtimeTtlMs?: number
+  routesTtlMs?: number
+  pipelinesTtlMs?: number
   detailsConcurrency?: number
   comprehensiveTimeoutMs?: number
   dependenciesTimeoutMs?: number
   buildDetailTimeoutMs?: number
   buildActionTimeoutMs?: number
+  runtimeTimeoutMs?: number
+  deployTimeoutMs?: number
+  localDebugTimeoutMs?: number
+  routesTimeoutMs?: number
+  pipelineTimeoutMs?: number
+  dbChangeTimeoutMs?: number
 }
 
 let activeDeactivate: (() => void) | null = null
@@ -93,12 +137,22 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   const execFileRunner = deps.execFileRunner ?? defaultExecFileRunner
   const clipboardWriter = deps.clipboardWriter ?? defaultClipboardWriter
   const realpathFn = deps.realpathFn ?? realpath
+  const networkInterfacesFn = deps.networkInterfacesFn ?? (() => os.networkInterfaces())
   const now = deps.now ?? Date.now
   const concurrency = deps.detailsConcurrency ?? DEFAULT_CONCURRENCY
   const comprehensiveTimeoutMs = deps.comprehensiveTimeoutMs ?? DEFAULT_COMPREHENSIVE_TIMEOUT_MS
   const dependenciesTimeoutMs = deps.dependenciesTimeoutMs ?? DEFAULT_DEPENDENCIES_TIMEOUT_MS
   const buildDetailTimeoutMs = deps.buildDetailTimeoutMs ?? DEFAULT_BUILD_DETAIL_TIMEOUT_MS
   const buildActionTimeoutMs = deps.buildActionTimeoutMs ?? DEFAULT_BUILD_ACTION_TIMEOUT_MS
+  const runtimeTimeoutMs = deps.runtimeTimeoutMs ?? DEFAULT_RUNTIME_TIMEOUT_MS
+  const deployTimeoutMs = deps.deployTimeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS
+  const localDebugTimeoutMs = deps.localDebugTimeoutMs ?? DEFAULT_LOCAL_DEBUG_TIMEOUT_MS
+  const routesTimeoutMs = deps.routesTimeoutMs ?? DEFAULT_ROUTES_TIMEOUT_MS
+  const pipelineTimeoutMs = deps.pipelineTimeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS
+  const dbChangeTimeoutMs = deps.dbChangeTimeoutMs ?? DEFAULT_DB_CHANGE_TIMEOUT_MS
+  const runtimeTtlMs = deps.runtimeTtlMs ?? 60_000
+  const routesTtlMs = deps.routesTtlMs ?? 5 * 60_000
+  const pipelinesTtlMs = deps.pipelinesTtlMs ?? 60_000
 
   const yamlCache = new CCloudYamlCache()
   const detailsCache = new ComprehensiveDetailsCache(orca.storage, {
@@ -111,6 +165,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   })
   const localApolloCache = new Map<string, { scannedAt: number; result: LocalApolloScanResult }>()
   const LOCAL_APOLLO_CACHE_TTL_MS = 60_000
+  const runtimeCache = new Map<string, AppRuntimeHealth>()
+  const routesCache = new Map<string, AppRoutesSummary>()
+  const pipelinesCache = new Map<
+    string,
+    { pipelines: PipelineOverviewItem[]; pendingCount: number | null; fetchedAt: number }
+  >()
 
   let cliStatus: CliEnvironmentStatus | null = null
   let envProbeInFlight: Promise<CliEnvironmentStatus> | null = null
@@ -268,6 +328,69 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         activeBuildAborts.delete(controller)
       }
     }
+  }
+
+  async function readProjectCCloud(canonical: string, catalog: LocalProjectCatalog) {
+    let parsed = await yamlCache.readProject(canonical)
+    const projectOption = catalog.projectByRealPath.get(canonical)
+    if (
+      parsed.status === 'missing' &&
+      projectOption &&
+      projectOption.path !== canonical &&
+      catalog.allowedRealPaths.has(projectOption.path)
+    ) {
+      parsed = await yamlCache.readProject(projectOption.path)
+    }
+    return parsed
+  }
+
+  function checkProGuard(params: {
+    apps: readonly CCloudApp[]
+    appId: string
+    clusterId?: number
+    envCategory?: 'test' | 'prod'
+    envType?: string
+    envName?: string
+    actionLabel: string
+  }): { blocked: boolean; message: string; matchedApp: CCloudApp | null } {
+    if (
+      isProEnvironment({
+        envCategory: params.envCategory,
+        envType: params.envType,
+        envName: params.envName
+      })
+    ) {
+      return {
+        blocked: true,
+        message: `安全拦截：生产环境（PRO）禁止${params.actionLabel}`,
+        matchedApp: null
+      }
+    }
+
+    const matchedApp =
+      params.apps.find(
+        (a) =>
+          a.appId === params.appId &&
+          (params.clusterId === undefined || a.clusterId === params.clusterId)
+      ) ?? null
+
+    if (!matchedApp) {
+      return {
+        blocked: true,
+        message: `安全拦截：未在当前仓库 .ccloud.yml 中核验到非生产应用 ${params.appId}，拒绝${params.actionLabel}`,
+        matchedApp: null
+      }
+    }
+
+    if (isProEnvironment(matchedApp)) {
+      return {
+        blocked: true,
+        message: `安全拦截：生产环境（PRO · ${matchedApp.displayName}）禁止${params.actionLabel}`,
+        matchedApp
+      }
+    }
+
+    return { blocked: false, message: '', matchedApp }
   }
 
   /**
@@ -1192,6 +1315,890 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
     orca.panels.handle('hub.copyText', async (input) => {
       return await clipboardWriter(input.text)
+    }),
+
+    // --- Feature 1: Environment Runtime Health + Non-PRO One-Click Deploy ---
+
+    orca.panels.handle('hub.getAppRuntime', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      const key = appDetailKey(input.clusterId, input.appId)
+      if (!input.forceRefresh) {
+        const cached = runtimeCache.get(key)
+        if (cached && now() - cached.fetchedAt <= runtimeTtlMs) {
+          return {
+            ok: true,
+            runtime: { ...cached, fromCache: true }
+          }
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          runtime: null,
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchAppRuntimeHealth({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          signal: controller.signal,
+          timeoutMs: runtimeTimeoutMs,
+          execFileRunner,
+          now
+        })
+
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        if (res.ok && res.runtime) {
+          runtimeCache.set(key, res.runtime)
+        }
+        return {
+          ok: res.ok,
+          runtime: res.runtime,
+          authRequired: res.authRequired,
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.deployApp', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '一键部署'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          authRequired: cliRes.authRequired,
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runAppDeploy({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          appVersionId: input.appVersionId,
+          imageTag: input.imageTag,
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return {
+          ok: res.ok,
+          message: res.message,
+          authRequired: res.authRequired
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 2: Local Debug Routing (`local-debug-config`) ---
+
+    orca.panels.handle('hub.getLocalDebugConfig', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '本地联调路由'
+      })
+      if (guard.blocked) {
+        return {
+          ok: false,
+          blocked: true,
+          rules: [],
+          suggestedLocalIp: null,
+          error: guard.message
+        }
+      }
+
+      const suggestedLocalIp = detectLocalLanIpv4(networkInterfacesFn())
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          rules: [],
+          suggestedLocalIp,
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchLocalDebugConfig({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          signal: controller.signal,
+          timeoutMs: localDebugTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return {
+          ok: res.ok,
+          rules: res.rules,
+          suggestedLocalIp,
+          unsupported: res.unsupported,
+          authRequired: res.authRequired,
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.addLocalDebugConfig', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '本地联调路由'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, rules: [], message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          rules: [],
+          authRequired: cliRes.authRequired,
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runAddLocalDebugConfig({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          matchExpression: input.matchExpression,
+          localAddr: input.localAddr,
+          signal: controller.signal,
+          timeoutMs: localDebugTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.disableLocalDebugConfig', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '本地联调路由'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, rules: [], message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          rules: [],
+          authRequired: cliRes.authRequired,
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runDisableLocalDebugConfig({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          matchExpression: input.matchExpression,
+          signal: controller.signal,
+          timeoutMs: localDebugTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 3: App Domains & Routes (`lb list-l5` / `lb list-l4`) ---
+
+    orca.panels.handle('hub.getAppRoutes', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      const key = appDetailKey(input.clusterId, input.appId)
+      if (!input.forceRefresh) {
+        const cached = routesCache.get(key)
+        if (cached && now() - cached.fetchedAt <= routesTtlMs) {
+          return {
+            ok: true,
+            routes: { ...cached, fromCache: true }
+          }
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          routes: null,
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchAppRoutes({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          signal: controller.signal,
+          timeoutMs: routesTimeoutMs,
+          execFileRunner,
+          now
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        if (res.ok && res.routes) {
+          routesCache.set(key, res.routes)
+        }
+        return {
+          ok: res.ok,
+          routes: res.routes,
+          authRequired: res.authRequired,
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 4: Active Release Pipelines Overview ---
+
+    orca.panels.handle('hub.loadPipelines', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      if (!input.forceRefresh) {
+        const cached = pipelinesCache.get(canonical)
+        if (cached && now() - cached.fetchedAt <= pipelinesTtlMs) {
+          return {
+            ok: true,
+            pipelines: cached.pipelines,
+            pendingCount: cached.pendingCount,
+            fetchedAt: cached.fetchedAt,
+            fromCache: true
+          }
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          pipelines: [],
+          pendingCount: null,
+          fetchedAt: now(),
+          fromCache: false,
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+      const activeCliPath = cliRes.cliPath
+
+      const parsed = await readProjectCCloud(canonical, catalog)
+      const ccloudOrigin = resolveCCloudBuildOrigin(parsed.apps, parsed.buildTemplates)
+      const projectTeamIds = new Set(
+        parsed.apps.map((a) => a.teamId?.trim()).filter((id): id is string => Boolean(id))
+      )
+
+      // Candidate source apps for `test-release-by-app` (non-PRO / internal-cloud source apps first, capped to 6).
+      const candidateApps = parsed.apps
+        .filter((a) => a.envCategory === 'test' || a.clusterId === 50)
+        .slice(0, 6)
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const appReleaseItems: PipelineOverviewItem[] = []
+        let authInvalidated = false
+
+        const [myRunningRes, pendingRes] = await Promise.all([
+          fetchPipelineSearch({
+            cliPath: activeCliPath,
+            states: ['RUNNING'],
+            relations: ['CREATED_BY_ME'],
+            size: 10,
+            source: 'my-running',
+            ccloudOrigin,
+            apps: parsed.apps,
+            signal: controller.signal,
+            timeoutMs: pipelineTimeoutMs,
+            execFileRunner
+          }),
+          fetchPipelineSearch({
+            cliPath: activeCliPath,
+            states: ['RUNNING'],
+            relations: ['PENDING_TO_ME'],
+            size: 1,
+            source: 'my-running',
+            ccloudOrigin,
+            apps: parsed.apps,
+            signal: controller.signal,
+            timeoutMs: pipelineTimeoutMs,
+            execFileRunner
+          }),
+          runWithConcurrency(
+            candidateApps,
+            concurrency,
+            async (app) => {
+              if (controller.signal.aborted || authInvalidated) return
+              const res = await fetchTestReleaseByApp({
+                cliPath: activeCliPath,
+                appId: app.appId,
+                ccloudOrigin,
+                apps: parsed.apps,
+                signal: controller.signal,
+                timeoutMs: pipelineTimeoutMs,
+                execFileRunner
+              })
+              if (res.authRequired) {
+                authInvalidated = true
+                controller.abort()
+                markUnauthenticated(activeCliPath, res.error ?? 'ccloud-cli 未登录')
+                return
+              }
+              if (res.ok && res.items.length > 0) {
+                appReleaseItems.push(...res.items)
+              }
+            },
+            controller.signal
+          )
+        ])
+
+        if (authInvalidated || myRunningRes.authRequired || pendingRes.authRequired) {
+          if (!authInvalidated) {
+            markUnauthenticated(
+              activeCliPath,
+              myRunningRes.error ?? pendingRes.error ?? 'ccloud-cli 登录已失效'
+            )
+          }
+          return {
+            ok: false,
+            pipelines: [],
+            pendingCount: null,
+            fetchedAt: now(),
+            fromCache: false,
+            authRequired: true,
+            error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+          }
+        }
+
+        // Filter `CREATED_BY_ME` running pipelines cleanly where teamId matches project apps (when teamIds exist).
+        const filteredMyRunning = myRunningRes.ok
+          ? projectTeamIds.size > 0
+            ? myRunningRes.items.filter(
+                (item) => Boolean(item.teamId) && projectTeamIds.has(item.teamId!)
+              )
+            : myRunningRes.items
+          : []
+
+        // Deduplicate by composite key `${psdcloudId}:${pipelineId}` keeping psdcloudId + pipelineId paired!
+        const byCompositeKey = new Map<string, PipelineOverviewItem>()
+        for (const item of [...appReleaseItems, ...filteredMyRunning]) {
+          const k = `${item.psdcloudId}:${item.pipelineId}`
+          if (!byCompositeKey.has(k)) {
+            byCompositeKey.set(k, item)
+          }
+        }
+
+        const pipelines = [...byCompositeKey.values()].sort((a, b) => {
+          if (a.source !== b.source) {
+            return a.source === 'app-release' ? -1 : 1
+          }
+          return (b.updateTime ?? '').localeCompare(a.updateTime ?? '')
+        })
+
+        const pendingCount = pendingRes.ok ? pendingRes.count : null
+        const fetchedAt = now()
+        const ok = myRunningRes.ok || appReleaseItems.length > 0
+
+        if (ok) {
+          pipelinesCache.set(canonical, { pipelines, pendingCount, fetchedAt })
+        }
+
+        return {
+          ok,
+          pipelines,
+          pendingCount,
+          fetchedAt,
+          fromCache: false,
+          error: ok ? null : myRunningRes.error ?? '查询运行中流水线失败'
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.getPipelineSummary', async (input, ctx) => {
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          item: null,
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchPipelineSummary({
+          cliPath: cliRes.cliPath,
+          psdcloudId: input.psdcloudId,
+          pipelineId: input.pipelineId,
+          ccloudOrigin: input.ccloudOrigin,
+          signal: controller.signal,
+          timeoutMs: pipelineTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 5: Database Change Pipeline (`sql-audit` + `database-change`) ---
+
+    orca.panels.handle('hub.auditDatabaseSql', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      if (
+        !isEligibleDatabaseChangeRow({
+          engine: input.engine,
+          clusterId: input.clusterId,
+          resourceId: input.resourceId
+        })
+      ) {
+        return {
+          ok: false,
+          passed: null,
+          summary: '不支持的数据库类型',
+          warnings: [],
+          details: [],
+          error: `仅支持 MySQL / Oceanbase / PolarDB 发起数据库变更预审，当前类型 ${input.engine} 不支持`
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          passed: null,
+          summary: 'ccloud-cli 不可用',
+          warnings: [],
+          details: [],
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runPipelineSqlAudit({
+          cliPath: cliRes.cliPath,
+          clusterId: input.clusterId,
+          resourceId: input.resourceId,
+          sql: input.sql,
+          needDbaApproval: input.needDbaApproval,
+          needVerify: input.needVerify,
+          verifyStep: input.verifyStep,
+          signal: controller.signal,
+          timeoutMs: dbChangeTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.startDatabaseChange', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      if (!input.confirmed) {
+        return {
+          ok: false,
+          outcome: 'failed' as const,
+          psdcloudId: null,
+          pipelineId: null,
+          pipelineState: null,
+          templateCode: null,
+          pipelineUrl: null,
+          currentSeq: null,
+          warning: null,
+          message: '发起数据库变更前必须完成二次确认'
+        }
+      }
+
+      if (
+        !isEligibleDatabaseChangeRow({
+          engine: input.engine,
+          clusterId: input.clusterId,
+          resourceId: input.resourceId
+        })
+      ) {
+        return {
+          ok: false,
+          outcome: 'failed' as const,
+          psdcloudId: null,
+          pipelineId: null,
+          pipelineState: null,
+          templateCode: null,
+          pipelineUrl: null,
+          currentSeq: null,
+          warning: null,
+          message: `仅支持 MySQL / Oceanbase / PolarDB 发起数据库变更，当前类型 ${input.engine} 不支持`
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          outcome: 'failed' as const,
+          psdcloudId: null,
+          pipelineId: null,
+          pipelineState: null,
+          templateCode: null,
+          pipelineUrl: null,
+          currentSeq: null,
+          warning: null,
+          authRequired: cliRes.authRequired,
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const parsed = await readProjectCCloud(canonical, catalog)
+      const ccloudOrigin = resolveCCloudBuildOrigin(parsed.apps, parsed.buildTemplates)
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runPipelineDatabaseChange({
+          cliPath: cliRes.cliPath,
+          clusterId: input.clusterId,
+          resourceId: input.resourceId,
+          sql: input.sql,
+          needDbaApproval: input.needDbaApproval,
+          needVerify: input.needVerify,
+          verifyStep: input.verifyStep,
+          ccloudOrigin,
+          apps: parsed.apps,
+          signal: controller.signal,
+          timeoutMs: dbChangeTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.outcome === 'started_confirmed' || res.outcome === 'started_unconfirmed') {
+          pipelinesCache.delete(canonical)
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.searchDatabaseChangePipelines', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          pipelines: [],
+          authRequired: cliRes.authRequired,
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const parsed = await readProjectCCloud(canonical, catalog)
+      const ccloudOrigin = resolveCCloudBuildOrigin(parsed.apps, parsed.buildTemplates)
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const cleanTeamId = input.teamId?.trim() || null
+        const res = await fetchPipelineSearch({
+          cliPath: cliRes.cliPath,
+          relations: ['CREATED_BY_ME'],
+          templateCodes: ['DATABASE_CHANGE', 'ALIYUN_DATABASE_CHANGE'],
+          teamIds: cleanTeamId ? [cleanTeamId] : undefined,
+          name:
+            !cleanTeamId && isPositiveIntId(input.resourceId)
+              ? String(input.resourceId)
+              : undefined,
+          size: 10,
+          source: 'db-change',
+          ccloudOrigin,
+          apps: parsed.apps,
+          signal: controller.signal,
+          timeoutMs: pipelineTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return {
+          ok: res.ok,
+          pipelines: res.items,
+          authRequired: res.authRequired,
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 6: Add & Jump to DB Studio (`.dbstudio` Handoff) ---
+
+    orca.panels.handle('hub.openInDbStudio', async (input) => {
+      const { catalog, focusedWorkspaceId } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      if (
+        !isEligibleDbStudioRow({
+          engine: input.engine,
+          clusterId: input.clusterId,
+          resourceId: input.resourceId
+        })
+      ) {
+        return {
+          ok: false,
+          message: `不支持打开 DB Studio：仅支持 SQL 数据库（当前类型 ${input.engine}）`
+        }
+      }
+
+      const cleanDb = input.database.trim()
+      const cleanEnv = input.env.trim() || 'default'
+      if (!cleanDb) {
+        return { ok: false, message: '缺少数据库名称，无法生成 .dbstudio 文件' }
+      }
+
+      const projectOption =
+        catalog.projectByRealPath.get(canonical) ??
+        catalog.projects.find((p) => p.path === canonical) ??
+        null
+
+      // Resolve a real local Orca workspace belonging to this project (validated against workspace.list).
+      const candidateWsIds = [
+        ...(input.workspaceId ? [input.workspaceId] : []),
+        ...(focusedWorkspaceId ? [focusedWorkspaceId] : []),
+        ...(projectOption?.workspaceIds ?? [])
+      ]
+
+      let targetWorkspace = candidateWsIds
+        .map((id) => catalog.workspacesById.get(id))
+        .find((ws) => {
+          if (!ws) return false
+          if (ws.realPath === canonical) return true
+          if (projectOption?.projectId && ws.projectId === projectOption.projectId) return true
+          if (projectOption?.workspaceIds.includes(ws.id)) return true
+          return false
+        })
+
+      if (!targetWorkspace) {
+        targetWorkspace = [...catalog.workspacesById.values()].find(
+          (ws) =>
+            ws.realPath === canonical ||
+            (projectOption?.projectId !== null &&
+              projectOption?.projectId !== undefined &&
+              ws.projectId === projectOption.projectId)
+        )
+      }
+
+      if (!targetWorkspace) {
+        return {
+          ok: false,
+          message: '未找到对应的本地 Orca 工作区，请先在 Orca 中打开该工作区'
+        }
+      }
+
+      // Double-check realpath boundary on target workspace path.
+      const workspaceRealPath = await validateAllowedProjectPath(
+        targetWorkspace.realPath,
+        catalog,
+        realpathFn
+      )
+
+      const dbStudioDir = path.join(workspaceRealPath, '.orca', 'db-studio')
+      await mkdir(dbStudioDir, { recursive: true })
+      const gitignorePath = path.join(dbStudioDir, '.gitignore')
+      try {
+        await access(gitignorePath)
+      } catch {
+        await writeFile(gitignorePath, '*\n', 'utf8')
+      }
+
+      const fileName = buildDbStudioFileName(cleanDb, cleanEnv, input.resourceId)
+      const relativePath = path.posix.join('.orca', 'db-studio', fileName)
+      const filePath = path.join(dbStudioDir, fileName)
+
+      // Merge into existing non-secret workbench document if present (never persisting secrets).
+      let existingDoc: Record<string, unknown> = {}
+      try {
+        const raw = await readFile(filePath, 'utf8')
+        const parsedDoc = JSON.parse(raw)
+        if (parsedDoc && typeof parsedDoc === 'object' && !Array.isArray(parsedDoc)) {
+          const safeAllowedKeys = [
+            'workbenchKey',
+            'connectionId',
+            'schema',
+            'label',
+            'engine',
+            'tabs',
+            'activeTabId',
+            'rowLimit'
+          ]
+          for (const key of safeAllowedKeys) {
+            if (key in parsedDoc) {
+              existingDoc[key] = (parsedDoc as Record<string, unknown>)[key]
+            }
+          }
+        }
+      } catch {
+        existingDoc = {}
+      }
+
+      const validPort = parseValidPort(input.port)
+      const cleanHost = input.host?.trim() ?? ''
+      const cleanAppName = input.appName?.trim() ?? ''
+      const cleanInstanceId =
+        typeof input.instanceId === 'number' && Number.isInteger(input.instanceId) && input.instanceId > 0
+          ? String(input.instanceId)
+          : ''
+
+      const handoffDoc = {
+        ...existingDoc,
+        version: 2,
+        dbKey: `ccloud:${input.clusterId}:${input.resourceId}:${cleanDb}`,
+        ccloudHandoff: {
+          version: 1,
+          source: 'ccloud-hub',
+          clusterId: input.clusterId,
+          resourceId: input.resourceId,
+          resourceType: input.engine,
+          database: cleanDb,
+          name: `${cleanDb} (${cleanEnv})`,
+          env: cleanEnv,
+          host: cleanHost,
+          port: validPort,
+          appName: cleanAppName,
+          instanceId: cleanInstanceId,
+          requestedAt: now()
+        }
+      }
+
+      await writeFile(filePath, `${JSON.stringify(handoffDoc, null, 2)}\n`, 'utf8')
+
+      if (!orca.host.has('editor.open')) {
+        return {
+          ok: false,
+          filePath,
+          relativePath,
+          message: '当前 Orca 宿主不支持 editor.open，无法自动跳转到 DB Studio'
+        }
+      }
+
+      await orca.host.call('editor.open', {
+        workspaceId: targetWorkspace.id,
+        path: relativePath
+      })
+
+      return {
+        ok: true,
+        filePath,
+        relativePath,
+        message: `已在 DB Studio 打开 ${cleanDb}`
+      }
     })
   ]
 

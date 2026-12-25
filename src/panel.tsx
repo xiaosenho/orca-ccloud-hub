@@ -9,6 +9,7 @@ import {
   Box,
   Button,
   Callout,
+  Checkbox,
   Code,
   Collapsible,
   EmptyState,
@@ -26,14 +27,26 @@ import {
   Spinner,
   Stack,
   Text,
+  Textarea,
   update,
   type PanelContext,
   type Tone
 } from 'orca'
-import { formatDatabaseAddress, formatDatabaseCopyTarget } from './url.ts'
+import {
+  containsCreateIndexStatement,
+  formatDatabaseAddress,
+  formatDatabaseCopyTarget,
+  isEligibleDatabaseChangeRow,
+  isEligibleDbStudioRow,
+  isInternalCloudApp,
+  isProEnvironment
+} from './url.ts'
 import type {
   AppComprehensiveSummary,
   AppDatabaseInfo,
+  AppRoutesSummary,
+  AppRuntimeHealth,
+  AuditDatabaseSqlResult,
   BuildTaskPhase,
   BuildTaskSummary,
   BuildTemplateDetailSummary,
@@ -42,14 +55,19 @@ import type {
   CliEnvironmentStatus,
   GitBuildHint,
   LoadProjectInput,
+  LocalDebugRule,
+  PipelineOverviewItem,
   ProjectOption,
-  ProjectSnapshot
+  ProjectSnapshot,
+  StartDatabaseChangeResult
 } from './protocol.ts'
 
 const AUTO_VALUE = '__auto__'
 const WORKSPACE_DEBOUNCE_MS = 90
 const NOTICE_AUTO_DISMISS_MS = 5_000
 const BUILD_POLL_INTERVAL_MS = 3_000
+const DEPLOY_POLL_INTERVAL_MS = 3_000
+const MAX_DEPLOY_POLL_ATTEMPTS = 24
 const MAX_TRANSIENT_POLL_ERRORS = 12
 const MAX_LOG_DISPLAY_CHARS = 12_000
 
@@ -101,6 +119,71 @@ type ActiveBuildState = {
   logError: string | null
 }
 
+type SessionBuiltTag = {
+  imageTag: string
+  imageName: string | null
+  appId: string | null
+  builtAt: number
+}
+
+type DeployDrawerState = {
+  appKey: string
+  appId: string
+  clusterId: number
+  appVersionId: string
+  selectedTag: string
+  submitting: boolean
+  polling: boolean
+  pollAttempts: number
+  statusText: string | null
+  statusTone: Tone
+}
+
+type LocalDebugDrawerState = {
+  appKey: string
+  appId: string
+  clusterId: number
+  loading: boolean
+  mutating: boolean
+  unsupported: boolean
+  error: string | null
+  rules: LocalDebugRule[]
+  suggestedLocalIp: string | null
+  matchExpression: string
+  localAddr: string
+}
+
+type PipelinesPanelState = {
+  loading: boolean
+  loaded: boolean
+  items: PipelineOverviewItem[]
+  pendingCount: number | null
+  error: string | null
+}
+
+type DbChangeDrawerState = {
+  dbRowKey: string
+  appId: string
+  appClusterId: number
+  appTeamId: string | null
+  isPro: boolean
+  envLabel: string
+  db: AppDatabaseInfo
+  sql: string
+  needDbaApproval: boolean
+  needVerify: boolean
+  verifyStep: string
+  auditing: boolean
+  auditResult: AuditDatabaseSqlResult | null
+  confirming: boolean
+  submitting: boolean
+  submitResult: StartDatabaseChangeResult | null
+  checkingStatus: boolean
+  statusCheckItem: PipelineOverviewItem | null
+  statusCheckCandidates: PipelineOverviewItem[]
+  statusCheckError: string | null
+}
+
 const selectedProjectValue = atom<string>(AUTO_VALUE)
 const envFilter = atom<EnvFilter>('ccloud-hub:env-filter', 'all', { persist: 'plugin' })
 const searchQuery = atom<string>('')
@@ -122,11 +205,32 @@ const templateSearchKeyword = atom<string>('')
 const searchingTemplates = atom<boolean>(false)
 const buildConfirmDraft = atom<BuildConfirmDraft | null>(null)
 const activeBuildsByTemplate = atom<Record<string, ActiveBuildState>>({})
+const sessionBuiltTags = atom<SessionBuiltTag[]>([])
+
+// Runtime health, deploy, local-debug, routes, pipelines, DB change & DB Studio UI state
+const runtimeByApp = atom<Record<string, AppRuntimeHealth>>({})
+const loadingRuntimeByApp = atom<Record<string, boolean>>({})
+const deployDrawer = atom<DeployDrawerState | null>(null)
+const localDebugDrawer = atom<LocalDebugDrawerState | null>(null)
+const routesByApp = atom<Record<string, AppRoutesSummary>>({})
+const loadingRoutesByApp = atom<Record<string, boolean>>({})
+const routesOpenByApp = atom<Record<string, boolean>>({})
+const pipelinesSectionOpen = atom<boolean>(false)
+const pipelinesState = atom<PipelinesPanelState>({
+  loading: false,
+  loaded: false,
+  items: [],
+  pendingCount: null,
+  error: null
+})
+const dbChangeDrawer = atom<DbChangeDrawerState | null>(null)
+const openingDbStudioKey = atom<string | null>(null)
 
 let panelSignal: AbortSignal | null = null
 let panelVisibleAtom: PanelContext['visible'] | null = null
 let workspaceDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let noticeDismissTimer: ReturnType<typeof setTimeout> | null = null
+let deployPollTimer: ReturnType<typeof setTimeout> | null = null
 let lastWorkspaceKey: string | null = null
 let lastKnownWorkspaceId: string | null = null
 let lastLoadedAutoKey: string | null = null
@@ -141,6 +245,8 @@ let activeDetailAbort: AbortController | null = null
 let activeTemplateToken: string | null = null
 let activeTemplateAbort: AbortController | null = null
 const buildPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const runtimeInFlightKeys = new Set<string>()
+const routesInFlightKeys = new Set<string>()
 
 function detailKey(clusterId: number, appId: string): string {
   return `${clusterId}:${appId}`
@@ -478,8 +584,21 @@ async function loadSelectedProject(options?: {
     }
     const prevProjectPath = read(snapshot)?.project?.path
     if (prevProjectPath !== snap.project?.path) {
+      clearDeployPollTimer()
       set(selectedEnvByGroup, {})
       set(buildConfirmDraft, null)
+      set(deployDrawer, null)
+      set(localDebugDrawer, null)
+      set(dbChangeDrawer, null)
+      set(routesOpenByApp, {})
+      set(pipelinesSectionOpen, false)
+      set(pipelinesState, {
+        loading: false,
+        loaded: false,
+        items: [],
+        pendingCount: null,
+        error: null
+      })
       set(templateSearchKeyword, snap.project?.name ?? '')
     }
     set(snapshot, snap)
@@ -490,6 +609,7 @@ async function loadSelectedProject(options?: {
       ? (read(searchedTemplatesByProject)[snap.project.path] ?? []).map((t) => t.templateId)
       : []
     void triggerBuildTemplatesFetch(snap, { forceRefresh: false, extraTemplateIds: searchedIds })
+    void ensureActiveEnvsRuntime(snap, read(selectedEnvByGroup), false)
   } catch (err) {
     if (panelSignal?.aborted || seq !== projectLoadSeq) return
     set(loadingProject, false)
@@ -516,6 +636,7 @@ async function runEnvCheck(force: boolean): Promise<void> {
       const snap = read(snapshot)
       void triggerDetailsFetch(snap, false)
       void triggerBuildTemplatesFetch(snap, { forceRefresh: false })
+      void ensureActiveEnvsRuntime(snap, read(selectedEnvByGroup), false)
     }
   } catch {
     if (panelSignal?.aborted) return
@@ -823,6 +944,14 @@ async function pollBuildStatusOnce(tplKey: string): Promise<void> {
         }
       }
       if (nextTask.phase === 'succeeded') {
+        if (nextTask.image?.imageTag) {
+          recordSessionBuiltTag({
+            imageTag: nextTask.image.imageTag,
+            imageName: nextTask.image.imageName ?? latest.imageName,
+            appId: nextTask.appId ?? latest.appId,
+            builtAt: Date.now()
+          })
+        }
         const tagHint = nextTask.image?.imageTag ? ` (${nextTask.image.imageTag})` : ''
         showNotice('success', `构建 #${nextTask.taskId} 成功${tagHint}`)
       } else if (nextTask.phase === 'failed') {
@@ -926,6 +1055,13 @@ async function handleConfirmTriggerBuild(
 
     if (!res.task.terminal) {
       scheduleBuildStatusPoll(tplKey)
+    } else if (res.task.phase === 'succeeded' && res.task.image?.imageTag) {
+      recordSessionBuiltTag({
+        imageTag: res.task.image.imageTag,
+        imageName: res.task.image.imageName ?? activeState.imageName,
+        appId: res.task.appId ?? activeState.appId,
+        builtAt: Date.now()
+      })
     }
   } catch (err) {
     if (panelSignal?.aborted) return
@@ -996,6 +1132,919 @@ function handleDismissActiveBuild(tplKey: string): void {
   })
 }
 
+function clearDeployPollTimer(): void {
+  if (deployPollTimer) {
+    clearTimeout(deployPollTimer)
+    deployPollTimer = null
+  }
+}
+
+function recordSessionBuiltTag(entry: SessionBuiltTag): void {
+  update(sessionBuiltTags, (prev) => {
+    const filtered = prev.filter((item) => item.imageTag !== entry.imageTag)
+    return [entry, ...filtered].slice(0, 16)
+  })
+}
+
+function pickSessionBuiltTagForApp(
+  app: Pick<CCloudApp, 'appId'>,
+  runtime: AppRuntimeHealth | undefined
+): SessionBuiltTag | null {
+  const built = read(sessionBuiltTags)
+  if (built.length === 0) return null
+  const byApp = built.find((t) => t.appId && t.appId === app.appId)
+  if (byApp) return byApp
+  const primaryImageName = runtime?.primaryVersion?.imageName?.toLowerCase()
+  if (primaryImageName) {
+    const byImage = built.find((t) => t.imageName?.toLowerCase() === primaryImageName)
+    if (byImage) return byImage
+  }
+  return built[0] ?? null
+}
+
+async function fetchRuntimeForApp(
+  projectPath: string,
+  app: Pick<CCloudApp, 'appId' | 'clusterId'>,
+  forceRefresh = false
+): Promise<AppRuntimeHealth | null> {
+  const env = read(cliStatus)
+  if (!env || env.state !== 'ready') return null
+  const key = detailKey(app.clusterId, app.appId)
+  if (!forceRefresh && read(runtimeByApp)[key] && !read(runtimeByApp)[key].error) {
+    return read(runtimeByApp)[key]
+  }
+  if (runtimeInFlightKeys.has(key)) return null
+  runtimeInFlightKeys.add(key)
+  update(loadingRuntimeByApp, (prev) => ({ ...prev, [key]: true }))
+
+  try {
+    const res = await plugin.request(
+      'hub.getAppRuntime',
+      {
+        projectPath,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        forceRefresh
+      },
+      { timeoutMs: 25_000 }
+    )
+    if (panelSignal?.aborted) return null
+    if (res.runtime) {
+      update(runtimeByApp, (prev) => ({ ...prev, [key]: res.runtime! }))
+      return res.runtime
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    runtimeInFlightKeys.delete(key)
+    if (!panelSignal?.aborted) {
+      update(loadingRuntimeByApp, (prev) => ({ ...prev, [key]: false }))
+    }
+  }
+}
+
+async function fetchRoutesForApp(
+  projectPath: string,
+  app: Pick<CCloudApp, 'appId' | 'clusterId'>,
+  forceRefresh = false
+): Promise<AppRoutesSummary | null> {
+  const env = read(cliStatus)
+  if (!env || env.state !== 'ready') return null
+  const key = detailKey(app.clusterId, app.appId)
+  if (!forceRefresh && read(routesByApp)[key] && !read(routesByApp)[key].error) {
+    return read(routesByApp)[key]
+  }
+  if (routesInFlightKeys.has(key)) return null
+  routesInFlightKeys.add(key)
+  update(loadingRoutesByApp, (prev) => ({ ...prev, [key]: true }))
+
+  try {
+    const res = await plugin.request(
+      'hub.getAppRoutes',
+      {
+        projectPath,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        forceRefresh
+      },
+      { timeoutMs: 25_000 }
+    )
+    if (panelSignal?.aborted) return null
+    if (res.routes) {
+      update(routesByApp, (prev) => ({ ...prev, [key]: res.routes! }))
+      return res.routes
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    routesInFlightKeys.delete(key)
+    if (!panelSignal?.aborted) {
+      update(loadingRoutesByApp, (prev) => ({ ...prev, [key]: false }))
+    }
+  }
+}
+
+async function ensureActiveEnvsRuntime(
+  snap: ProjectSnapshot | null,
+  selections: Record<string, string>,
+  forceRefresh = false
+): Promise<void> {
+  if (!snap?.project || snap.apps.length === 0) return
+  const env = read(cliStatus)
+  if (!env || env.state !== 'ready') return
+  if (!forceRefresh && panelVisibleAtom && !read(panelVisibleAtom)) return
+
+  const groups = groupAppsByLogicalService(snap.apps, snap.details)
+  const activeApps = groups
+    .map((g) => {
+      const selKey = selections[g.key]
+      return g.apps.find((a) => detailKey(a.clusterId, a.appId) === selKey) ?? g.apps[0]
+    })
+    .filter((a): a is CCloudApp => Boolean(a))
+
+  for (let i = 0; i < activeApps.length; i += 2) {
+    if (panelSignal?.aborted) return
+    const chunk = activeApps.slice(i, i + 2)
+    await Promise.all(
+      chunk.map((app) => fetchRuntimeForApp(snap.project!.path, app, forceRefresh))
+    )
+  }
+}
+
+function handleToggleDeployDrawer(app: CCloudApp): void {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止一键部署')
+    return
+  }
+  const currentSnap = read(snapshot)
+  if (!currentSnap?.project) return
+  const appKey = detailKey(app.clusterId, app.appId)
+  const existing = read(deployDrawer)
+  if (existing && existing.appKey === appKey) {
+    clearDeployPollTimer()
+    set(deployDrawer, null)
+    return
+  }
+
+  clearDeployPollTimer()
+  set(localDebugDrawer, null)
+  const rt = read(runtimeByApp)[appKey]
+  const primary = rt?.primaryVersion ?? rt?.versions[0] ?? null
+  const freshTag = pickSessionBuiltTagForApp(app, rt)?.imageTag
+  const initialTag = freshTag ?? rt?.images[0]?.tag ?? primary?.imageTag ?? ''
+
+  set(deployDrawer, {
+    appKey,
+    appId: app.appId,
+    clusterId: app.clusterId,
+    appVersionId: primary?.appVersionId ?? '',
+    selectedTag: initialTag,
+    submitting: false,
+    polling: false,
+    pollAttempts: 0,
+    statusText: null,
+    statusTone: 'neutral'
+  })
+
+  if (!rt || rt.error) {
+    void fetchRuntimeForApp(currentSnap.project.path, app, true).then((loaded) => {
+      if (panelSignal?.aborted || !loaded) return
+      update(deployDrawer, (cur) => {
+        if (!cur || cur.appKey !== appKey) return cur
+        const pv = loaded.primaryVersion ?? loaded.versions[0] ?? null
+        const built = pickSessionBuiltTagForApp(app, loaded)?.imageTag
+        return {
+          ...cur,
+          appVersionId: cur.appVersionId || pv?.appVersionId || '',
+          selectedTag: cur.selectedTag || built || loaded.images[0]?.tag || pv?.imageTag || ''
+        }
+      })
+    })
+  }
+}
+
+function scheduleDeployStatusPoll(projectPath: string, appKey: string): void {
+  clearDeployPollTimer()
+  if (panelSignal?.aborted) return
+  deployPollTimer = setTimeout(() => {
+    deployPollTimer = null
+    void pollDeployStatusOnce(projectPath, appKey)
+  }, DEPLOY_POLL_INTERVAL_MS)
+}
+
+async function pollDeployStatusOnce(projectPath: string, appKey: string): Promise<void> {
+  if (panelSignal?.aborted) return
+  const drawer = read(deployDrawer)
+  if (!drawer || drawer.appKey !== appKey || !drawer.polling) {
+    clearDeployPollTimer()
+    return
+  }
+
+  const nextAttempts = drawer.pollAttempts + 1
+  const rt = await fetchRuntimeForApp(
+    projectPath,
+    { appId: drawer.appId, clusterId: drawer.clusterId },
+    true
+  )
+  if (panelSignal?.aborted) return
+  const latest = read(deployDrawer)
+  if (!latest || latest.appKey !== appKey || !latest.polling) return
+
+  if (!rt) {
+    if (nextAttempts >= MAX_DEPLOY_POLL_ATTEMPTS) {
+      set(deployDrawer, {
+        ...latest,
+        polling: false,
+        pollAttempts: nextAttempts,
+        statusText: '部署状态轮询超时，请手动刷新运行状态核验',
+        statusTone: 'warning'
+      })
+      return
+    }
+    set(deployDrawer, { ...latest, pollAttempts: nextAttempts })
+    scheduleDeployStatusPoll(projectPath, appKey)
+    return
+  }
+
+  const targetVer =
+    rt.versions.find((v) => v.appVersionId === latest.appVersionId) ?? rt.primaryVersion
+  const targetPods = rt.pods.filter(
+    (p) => !latest.appVersionId || p.appVersionId === latest.appVersionId
+  )
+  const failedPod = targetPods.find((p) => {
+    const phase = p.phase.toLowerCase()
+    return phase === 'failed' || phase.includes('error') || phase.includes('crash')
+  })
+
+  if (failedPod) {
+    clearDeployPollTimer()
+    set(deployDrawer, {
+      ...latest,
+      polling: false,
+      pollAttempts: nextAttempts,
+      statusText: `部署异常：Pod ${failedPod.podName} 状态为 ${failedPod.phase}`,
+      statusTone: 'danger'
+    })
+    showNotice('danger', `部署失败：${failedPod.phase}`)
+    return
+  }
+
+  if (
+    targetVer &&
+    targetVer.imageTag === latest.selectedTag &&
+    targetVer.replicaNum > 0 &&
+    targetVer.availableReplicas >= targetVer.replicaNum &&
+    targetVer.unavailableReplicas === 0
+  ) {
+    clearDeployPollTimer()
+    set(deployDrawer, {
+      ...latest,
+      polling: false,
+      pollAttempts: nextAttempts,
+      statusText: `部署就绪 (${targetVer.availableReplicas}/${targetVer.replicaNum} Ready · ${targetVer.imageTag})`,
+      statusTone: 'success'
+    })
+    showNotice('success', `部署就绪：${targetVer.imageTag}`)
+    return
+  }
+
+  if (nextAttempts >= MAX_DEPLOY_POLL_ATTEMPTS) {
+    clearDeployPollTimer()
+    const readyHint = targetVer
+      ? `${targetVer.availableReplicas}/${targetVer.replicaNum} Ready`
+      : '等待中'
+    set(deployDrawer, {
+      ...latest,
+      polling: false,
+      pollAttempts: nextAttempts,
+      statusText: `仍在滚动更新（${readyHint}），已停止自动轮询，可手动刷新`,
+      statusTone: 'warning'
+    })
+    return
+  }
+
+  const progressHint = targetVer
+    ? `滚动更新中 (${targetVer.availableReplicas}/${targetVer.replicaNum} Ready)…`
+    : '正在等待版本就绪…'
+  set(deployDrawer, {
+    ...latest,
+    pollAttempts: nextAttempts,
+    statusText: progressHint,
+    statusTone: 'accent'
+  })
+  scheduleDeployStatusPoll(projectPath, appKey)
+}
+
+async function handleConfirmDeploy(app: CCloudApp): Promise<void> {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止一键部署')
+    return
+  }
+  const currentSnap = read(snapshot)
+  const drawer = read(deployDrawer)
+  const appKey = detailKey(app.clusterId, app.appId)
+  if (!currentSnap?.project || !drawer || drawer.appKey !== appKey || drawer.submitting) return
+  if (!drawer.appVersionId || !drawer.selectedTag.trim()) {
+    showNotice('warning', '请选择要部署的版本与镜像 Tag')
+    return
+  }
+
+  set(deployDrawer, {
+    ...drawer,
+    submitting: true,
+    statusText: '正在提交部署…',
+    statusTone: 'accent'
+  })
+
+  try {
+    const res = await plugin.request(
+      'hub.deployApp',
+      {
+        projectPath: currentSnap.project.path,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        appVersionId: drawer.appVersionId,
+        imageTag: drawer.selectedTag.trim(),
+        envCategory: app.envCategory,
+        envType: app.envType,
+        envName: app.envName
+      },
+      { timeoutMs: 35_000 }
+    )
+    if (panelSignal?.aborted) return
+
+    if (!res.ok) {
+      update(deployDrawer, (cur) =>
+        cur && cur.appKey === appKey
+          ? { ...cur, submitting: false, statusText: res.message, statusTone: 'danger' as const }
+          : cur
+      )
+      showNotice(res.authRequired ? 'warning' : 'danger', res.message)
+      return
+    }
+
+    update(deployDrawer, (cur) =>
+      cur && cur.appKey === appKey
+        ? {
+            ...cur,
+            submitting: false,
+            polling: true,
+            pollAttempts: 0,
+            statusText: res.message,
+            statusTone: 'accent' as const
+          }
+        : cur
+    )
+    showNotice('success', res.message)
+    scheduleDeployStatusPoll(currentSnap.project.path, appKey)
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = `部署请求失败: ${err instanceof Error ? err.message : String(err)}`
+    update(deployDrawer, (cur) =>
+      cur && cur.appKey === appKey
+        ? { ...cur, submitting: false, statusText: msg, statusTone: 'danger' as const }
+        : cur
+    )
+    showNotice('danger', msg)
+  }
+}
+
+function handleStopDeployPoll(): void {
+  clearDeployPollTimer()
+  update(deployDrawer, (cur) =>
+    cur
+      ? {
+          ...cur,
+          polling: false,
+          statusText: '已停止状态轮询，可手动刷新',
+          statusTone: 'neutral' as const
+        }
+      : cur
+  )
+}
+
+async function handleToggleLocalDebugDrawer(app: CCloudApp): Promise<void> {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止本地联调')
+    return
+  }
+  const currentSnap = read(snapshot)
+  if (!currentSnap?.project) return
+  const appKey = detailKey(app.clusterId, app.appId)
+  const existing = read(localDebugDrawer)
+  if (existing && existing.appKey === appKey) {
+    set(localDebugDrawer, null)
+    return
+  }
+
+  clearDeployPollTimer()
+  set(deployDrawer, null)
+  set(localDebugDrawer, {
+    appKey,
+    appId: app.appId,
+    clusterId: app.clusterId,
+    loading: true,
+    mutating: false,
+    unsupported: false,
+    error: null,
+    rules: [],
+    suggestedLocalIp: null,
+    matchExpression: '',
+    localAddr: ''
+  })
+
+  try {
+    const res = await plugin.request(
+      'hub.getLocalDebugConfig',
+      {
+        projectPath: currentSnap.project.path,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        envCategory: app.envCategory,
+        envType: app.envType,
+        envName: app.envName
+      },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(localDebugDrawer, (cur) => {
+      if (!cur || cur.appKey !== appKey) return cur
+      const defaultAddr =
+        cur.localAddr || (res.suggestedLocalIp ? `${res.suggestedLocalIp}:8080` : '')
+      return {
+        ...cur,
+        loading: false,
+        unsupported: Boolean(res.unsupported),
+        error: res.ok ? null : res.error ?? '获取联调配置失败',
+        rules: res.rules,
+        suggestedLocalIp: res.suggestedLocalIp,
+        localAddr: defaultAddr
+      }
+    })
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    update(localDebugDrawer, (cur) =>
+      cur && cur.appKey === appKey
+        ? {
+            ...cur,
+            loading: false,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        : cur
+    )
+  }
+}
+
+async function handleSaveLocalDebugRule(
+  app: CCloudApp,
+  override?: { matchExpression: string; localAddr: string }
+): Promise<void> {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止本地联调')
+    return
+  }
+  const currentSnap = read(snapshot)
+  const drawer = read(localDebugDrawer)
+  const appKey = detailKey(app.clusterId, app.appId)
+  if (!currentSnap?.project || !drawer || drawer.appKey !== appKey || drawer.mutating) return
+
+  const matchExpression = (override?.matchExpression ?? drawer.matchExpression).trim()
+  const localAddr = (override?.localAddr ?? drawer.localAddr).trim()
+  if (!matchExpression || !localAddr) {
+    showNotice('warning', '请填写匹配表达式与本机地址（如 10.0.0.8:8080）')
+    return
+  }
+
+  update(localDebugDrawer, (cur) =>
+    cur && cur.appKey === appKey ? { ...cur, mutating: true, error: null } : cur
+  )
+
+  try {
+    const res = await plugin.request(
+      'hub.addLocalDebugConfig',
+      {
+        projectPath: currentSnap.project.path,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        envCategory: app.envCategory,
+        envType: app.envType,
+        envName: app.envName,
+        matchExpression,
+        localAddr
+      },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(localDebugDrawer, (cur) => {
+      if (!cur || cur.appKey !== appKey) return cur
+      return {
+        ...cur,
+        mutating: false,
+        rules: res.ok ? res.rules : cur.rules,
+        error: res.ok ? null : res.message
+      }
+    })
+    showNotice(res.ok ? 'success' : res.authRequired ? 'warning' : 'danger', res.message)
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = err instanceof Error ? err.message : String(err)
+    update(localDebugDrawer, (cur) =>
+      cur && cur.appKey === appKey ? { ...cur, mutating: false, error: msg } : cur
+    )
+    showNotice('danger', `保存联调规则失败: ${msg}`)
+  }
+}
+
+async function handleDisableLocalDebugRule(app: CCloudApp, matchExpression: string): Promise<void> {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止本地联调')
+    return
+  }
+  const currentSnap = read(snapshot)
+  const drawer = read(localDebugDrawer)
+  const appKey = detailKey(app.clusterId, app.appId)
+  if (!currentSnap?.project || !drawer || drawer.appKey !== appKey || drawer.mutating) return
+
+  update(localDebugDrawer, (cur) =>
+    cur && cur.appKey === appKey ? { ...cur, mutating: true, error: null } : cur
+  )
+
+  try {
+    const res = await plugin.request(
+      'hub.disableLocalDebugConfig',
+      {
+        projectPath: currentSnap.project.path,
+        appId: app.appId,
+        clusterId: app.clusterId,
+        envCategory: app.envCategory,
+        envType: app.envType,
+        envName: app.envName,
+        matchExpression
+      },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(localDebugDrawer, (cur) => {
+      if (!cur || cur.appKey !== appKey) return cur
+      return {
+        ...cur,
+        mutating: false,
+        rules: res.ok ? res.rules : cur.rules,
+        error: res.ok ? null : res.message
+      }
+    })
+    showNotice(res.ok ? 'success' : res.authRequired ? 'warning' : 'danger', res.message)
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = err instanceof Error ? err.message : String(err)
+    update(localDebugDrawer, (cur) =>
+      cur && cur.appKey === appKey ? { ...cur, mutating: false, error: msg } : cur
+    )
+    showNotice('danger', `停用联调规则失败: ${msg}`)
+  }
+}
+
+function handleToggleRoutesOpen(app: CCloudApp, open: boolean): void {
+  const key = detailKey(app.clusterId, app.appId)
+  update(routesOpenByApp, (prev) => ({ ...prev, [key]: open }))
+  if (open) {
+    const currentSnap = read(snapshot)
+    if (currentSnap?.project) {
+      void fetchRoutesForApp(currentSnap.project.path, app, false)
+    }
+  }
+}
+
+async function handleLoadPipelines(forceRefresh = false): Promise<void> {
+  const currentSnap = read(snapshot)
+  if (!currentSnap?.project) return
+  const env = read(cliStatus)
+  if (!env || env.state !== 'ready') return
+
+  update(pipelinesState, (prev) => ({ ...prev, loading: true, error: null }))
+  try {
+    const res = await plugin.request(
+      'hub.loadPipelines',
+      {
+        projectPath: currentSnap.project.path,
+        forceRefresh
+      },
+      { timeoutMs: 30_000 }
+    )
+    if (panelSignal?.aborted) return
+    set(pipelinesState, {
+      loading: false,
+      loaded: true,
+      items: res.pipelines,
+      pendingCount: res.pendingCount,
+      error: res.ok ? null : res.error ?? '查询流水线失败'
+    })
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    update(pipelinesState, (prev) => ({
+      ...prev,
+      loading: false,
+      loaded: true,
+      error: err instanceof Error ? err.message : String(err)
+    }))
+  }
+}
+
+function handleTogglePipelinesSection(open: boolean): void {
+  set(pipelinesSectionOpen, open)
+  if (open && !read(pipelinesState).loaded && !read(pipelinesState).loading) {
+    void handleLoadPipelines(false)
+  }
+}
+
+function makeDbRowKey(app: CCloudApp, db: AppDatabaseInfo): string {
+  return `${app.clusterId}:${app.appId}:${db.engine}:${db.identity}:${db.resourceId ?? ''}:${db.host ?? ''}`
+}
+
+function handleToggleDbChangeDrawer(app: CCloudApp, envLabel: string, db: AppDatabaseInfo): void {
+  if (!isEligibleDatabaseChangeRow(db)) {
+    showNotice('warning', `当前数据库类型 ${db.engine} 不支持数据库变更流水线`)
+    return
+  }
+  const dbRowKey = makeDbRowKey(app, db)
+  const existing = read(dbChangeDrawer)
+  if (existing && existing.dbRowKey === dbRowKey) {
+    set(dbChangeDrawer, null)
+    return
+  }
+  set(dbChangeDrawer, {
+    dbRowKey,
+    appId: app.appId,
+    appClusterId: app.clusterId,
+    appTeamId: app.teamId,
+    isPro: isProEnvironment(app),
+    envLabel,
+    db,
+    sql: '',
+    needDbaApproval: false,
+    needVerify: false,
+    verifyStep: '',
+    auditing: false,
+    auditResult: null,
+    confirming: false,
+    submitting: false,
+    submitResult: null,
+    checkingStatus: false,
+    statusCheckItem: null,
+    statusCheckCandidates: [],
+    statusCheckError: null
+  })
+}
+
+async function handleAuditDatabaseSql(): Promise<void> {
+  const currentSnap = read(snapshot)
+  const drawer = read(dbChangeDrawer)
+  if (!currentSnap?.project || !drawer || drawer.auditing || !drawer.db.resourceId) return
+  if (!drawer.sql.trim()) {
+    showNotice('warning', '请先输入要预审的 SQL 语句')
+    return
+  }
+
+  set(dbChangeDrawer, { ...drawer, auditing: true, auditResult: null })
+  try {
+    const res = await plugin.request(
+      'hub.auditDatabaseSql',
+      {
+        projectPath: currentSnap.project.path,
+        clusterId: drawer.db.clusterId,
+        resourceId: drawer.db.resourceId,
+        engine: drawer.db.engine,
+        sql: drawer.sql,
+        ...(drawer.needDbaApproval ? { needDbaApproval: true } : {}),
+        ...(drawer.needVerify ? { needVerify: true } : {}),
+        ...(drawer.needVerify && drawer.verifyStep.trim()
+          ? { verifyStep: drawer.verifyStep.trim() }
+          : {})
+      },
+      { timeoutMs: 50_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey ? { ...cur, auditing: false, auditResult: res } : cur
+    )
+    if (res.authRequired) {
+      showNotice('warning', res.error ?? 'ccloud-cli 登录已失效')
+    }
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = err instanceof Error ? err.message : String(err)
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey
+        ? {
+            ...cur,
+            auditing: false,
+            auditResult: {
+              ok: false,
+              passed: false,
+              summary: 'SQL 预审请求异常',
+              warnings: [msg],
+              details: [],
+              error: msg
+            }
+          }
+        : cur
+    )
+  }
+}
+
+async function handleConfirmStartDbChange(): Promise<void> {
+  const currentSnap = read(snapshot)
+  const drawer = read(dbChangeDrawer)
+  if (
+    !currentSnap?.project ||
+    !drawer ||
+    !drawer.confirming ||
+    drawer.submitting ||
+    !drawer.db.resourceId
+  ) {
+    return
+  }
+  if (!drawer.sql.trim()) {
+    showNotice('warning', 'SQL 不能为空')
+    return
+  }
+
+  set(dbChangeDrawer, { ...drawer, submitting: true })
+  try {
+    const res = await plugin.request(
+      'hub.startDatabaseChange',
+      {
+        projectPath: currentSnap.project.path,
+        clusterId: drawer.db.clusterId,
+        resourceId: drawer.db.resourceId,
+        engine: drawer.db.engine,
+        sql: drawer.sql,
+        ...(drawer.needDbaApproval ? { needDbaApproval: true } : {}),
+        ...(drawer.needVerify ? { needVerify: true } : {}),
+        ...(drawer.needVerify && drawer.verifyStep.trim()
+          ? { verifyStep: drawer.verifyStep.trim() }
+          : {}),
+        confirmed: true
+      },
+      { timeoutMs: 50_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey
+        ? {
+            ...cur,
+            confirming: false,
+            submitting: false,
+            submitResult: res,
+            statusCheckItem: null,
+            statusCheckCandidates: [],
+            statusCheckError: null
+          }
+        : cur
+    )
+    if (res.outcome === 'started_confirmed') {
+      showNotice('success', res.message)
+    } else if (res.outcome === 'started_unconfirmed' || res.outcome === 'outcome_unknown') {
+      showNotice('warning', res.message)
+    } else {
+      showNotice(res.authRequired ? 'warning' : 'danger', res.message)
+    }
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = err instanceof Error ? err.message : String(err)
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey
+        ? {
+            ...cur,
+            confirming: false,
+            submitting: false,
+            submitResult: {
+              ok: false,
+              outcome: 'outcome_unknown' as const,
+              psdcloudId: null,
+              pipelineId: null,
+              pipelineState: null,
+              templateCode: null,
+              pipelineUrl: null,
+              currentSeq: null,
+              warning: '请求过程出现异常，后端可能已受理，严禁自动重试，请点击「查流水线状态」只读确认',
+              message: `状态未知（请勿重试）: ${msg}`
+            }
+          }
+        : cur
+    )
+  }
+}
+
+async function handleCheckDbChangePipelineStatus(): Promise<void> {
+  const currentSnap = read(snapshot)
+  const drawer = read(dbChangeDrawer)
+  if (!currentSnap?.project || !drawer || !drawer.submitResult || drawer.checkingStatus) return
+
+  update(dbChangeDrawer, (cur) =>
+    cur && cur.dbRowKey === drawer.dbRowKey
+      ? { ...cur, checkingStatus: true, statusCheckError: null }
+      : cur
+  )
+
+  try {
+    const sr = drawer.submitResult
+    if (sr.psdcloudId && sr.pipelineId) {
+      const res = await plugin.request(
+        'hub.getPipelineSummary',
+        {
+          psdcloudId: sr.psdcloudId,
+          pipelineId: sr.pipelineId
+        },
+        { timeoutMs: 20_000 }
+      )
+      if (panelSignal?.aborted) return
+      update(dbChangeDrawer, (cur) =>
+        cur && cur.dbRowKey === drawer.dbRowKey
+          ? {
+              ...cur,
+              checkingStatus: false,
+              statusCheckItem: res.item,
+              statusCheckError: res.ok ? null : res.error ?? '查询流水线摘要失败'
+            }
+          : cur
+      )
+      return
+    }
+
+    const res = await plugin.request(
+      'hub.searchDatabaseChangePipelines',
+      {
+        projectPath: currentSnap.project.path,
+        teamId: drawer.appTeamId,
+        resourceId: drawer.db.resourceId
+      },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey
+        ? {
+            ...cur,
+            checkingStatus: false,
+            statusCheckCandidates: res.pipelines,
+            statusCheckError: res.ok ? null : res.error ?? '查询数据库变更流水线失败'
+          }
+        : cur
+    )
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    update(dbChangeDrawer, (cur) =>
+      cur && cur.dbRowKey === drawer.dbRowKey
+        ? {
+            ...cur,
+            checkingStatus: false,
+            statusCheckError: err instanceof Error ? err.message : String(err)
+          }
+        : cur
+    )
+  }
+}
+
+async function handleOpenInDbStudio(app: CCloudApp, db: AppDatabaseInfo): Promise<void> {
+  const currentSnap = read(snapshot)
+  if (!currentSnap?.project || !isEligibleDbStudioRow(db) || !db.resourceId) return
+  const dbKey = makeDbRowKey(app, db)
+  if (read(openingDbStudioKey) === dbKey) return
+  set(openingDbStudioKey, dbKey)
+
+  try {
+    const res = await plugin.request(
+      'hub.openInDbStudio',
+      {
+        projectPath: currentSnap.project.path,
+        workspaceId: currentSnap.focusedWorkspaceId,
+        clusterId: db.clusterId,
+        resourceId: db.resourceId,
+        engine: db.engine,
+        database: db.identity,
+        env: app.displayName || app.envName,
+        host: db.host,
+        port: db.port,
+        appName: app.appName,
+        instanceId: db.instanceId
+      },
+      { timeoutMs: 15_000 }
+    )
+    if (panelSignal?.aborted) return
+    showNotice(res.ok ? 'success' : 'warning', res.message)
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    showNotice('danger', `打开 DB Studio 失败: ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    if (!panelSignal?.aborted && read(openingDbStudioKey) === dbKey) {
+      set(openingDbStudioKey, null)
+    }
+  }
+}
+
 function handleProjectSelect(nextValue: string): void {
   set(selectedProjectValue, nextValue)
   set(statusNotice, null)
@@ -1013,10 +2062,15 @@ async function handleRefreshAll(): Promise<void> {
     const searchedIds = current.project
       ? (read(searchedTemplatesByProject)[current.project.path] ?? []).map((t) => t.templateId)
       : []
-    await Promise.all([
+    const tasks: Promise<unknown>[] = [
       triggerDetailsFetch(current, true),
-      triggerBuildTemplatesFetch(current, { forceRefresh: true, extraTemplateIds: searchedIds })
-    ])
+      triggerBuildTemplatesFetch(current, { forceRefresh: true, extraTemplateIds: searchedIds }),
+      ensureActiveEnvsRuntime(current, read(selectedEnvByGroup), true)
+    ]
+    if (read(pipelinesSectionOpen)) {
+      tasks.push(handleLoadPipelines(true))
+    }
+    await Promise.all(tasks)
   } else {
     await loadSelectedProject({ refreshList: true })
   }
@@ -1029,6 +2083,27 @@ export function setup(ctx: PanelContext): () => void {
   set(buildConfirmDraft, null)
   set(activeBuildsByTemplate, {})
   set(searchedTemplatesByProject, {})
+  set(sessionBuiltTags, [])
+  set(runtimeByApp, {})
+  set(loadingRuntimeByApp, {})
+  set(deployDrawer, null)
+  set(localDebugDrawer, null)
+  set(routesByApp, {})
+  set(loadingRoutesByApp, {})
+  set(routesOpenByApp, {})
+  set(pipelinesSectionOpen, false)
+  set(pipelinesState, {
+    loading: false,
+    loaded: false,
+    items: [],
+    pendingCount: null,
+    error: null
+  })
+  set(dbChangeDrawer, null)
+  set(openingDbStudioKey, null)
+  runtimeInFlightKeys.clear()
+  routesInFlightKeys.clear()
+  clearDeployPollTimer()
   lastWorkspaceKey = null
   lastKnownWorkspaceId = null
   lastLoadedAutoKey = null
@@ -1171,6 +2246,7 @@ export function setup(ctx: PanelContext): () => void {
       noticeDismissTimer = null
     }
     clearAllBuildPollTimers()
+    clearDeployPollTimer()
     abortInFlightDetails()
     abortInFlightTemplates()
     panelSignal = null
@@ -1552,23 +2628,426 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
   )
 }
 
-/**
- * Overflow-proof 2-line DB/cache row (no quick-query jump button):
- * - Line 1: Engine badge + truncated DB name (and copy button if no address line)
- * - Line 2: Truncated `host:port` address + one-click Copy button copying full
- *   `<host>:<port>/<database>` (SQL) or `<host>:<port>` (Redis).
- */
-function renderDatabaseRow(db: AppDatabaseInfo) {
-  const address = formatDatabaseAddress(db)
-  const copyTarget = formatDatabaseCopyTarget(db)
-  const copyTooltip = `复制完整地址: ${copyTarget}`
+function getPipelineStateTone(state: string): Tone {
+  const s = state.trim().toUpperCase()
+  if (s === 'RUNNING' || s === 'INIT') return 'accent'
+  if (s === 'SUCCESS') return 'success'
+  if (s === 'FAILED') return 'danger'
+  return 'neutral'
+}
+
+function summarizeSqlPreview(sql: string): string {
+  const lines = sql
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const first = lines[0] ?? ''
+  const clipped = first.length > 68 ? `${first.slice(0, 65)}…` : first
+  return `${clipped}（共 ${lines.length} 行 / ${sql.trim().length} 字符）`
+}
+
+function renderDbChangeDrawer(drawer: DbChangeDrawerState, cliReady: boolean) {
+  const hasCreateIndex = containsCreateIndexStatement(drawer.sql)
+  const submitRes = drawer.submitResult
+  const isUnknownOrUnconfirmed =
+    submitRes?.outcome === 'started_unconfirmed' || submitRes?.outcome === 'outcome_unknown'
+
+  const selectedFlagsSummary = [
+    drawer.needDbaApproval ? '需要 DBA 审批' : null,
+    drawer.needVerify
+      ? drawer.verifyStep.trim()
+        ? `执行后验收（${drawer.verifyStep.trim()}）`
+        : '执行后验收'
+      : null
+  ]
+    .filter((x): x is string => Boolean(x))
+    .join(' · ')
 
   return (
     <Box
-      key={`${db.engine}:${db.identity}:${db.host ?? ''}:${db.port ?? ''}:${db.instanceId ?? ''}`}
-      gap="none"
+      border={drawer.isPro ? 'danger' : 'accent'}
+      background="card"
+      radius="sm"
+      padding="xs"
+      gap="xs"
       minWidth={0}
     >
+      <Box direction="row" align="center" gap="xs" minWidth={0}>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {`库变更 · ${drawer.db.engine} / ${drawer.db.identity}`}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <IconButton
+            icon="close"
+            label="关闭库变更抽屉"
+            variant="ghost"
+            size="xs"
+            onPress={() => set(dbChangeDrawer, null)}
+          />
+        </Box>
+      </Box>
+
+      <Box minWidth={0}>
+        <Text muted size="xs" truncate>
+          {`环境: ${drawer.envLabel} · Cluster ${drawer.db.clusterId} · Resource #${drawer.db.resourceId}`}
+        </Text>
+      </Box>
+
+      {drawer.isPro ? (
+        <Callout tone="danger" icon="warning" title="生产环境（PRO）高风险提示">
+          <Text size="xs">
+            当前目标是生产库，请先执行 SQL 预审并仔细核对表名与影响范围后再二次确认发起。
+          </Text>
+        </Callout>
+      ) : null}
+
+      <Textarea
+        label="变更 SQL"
+        rows={4}
+        placeholder="输入要预审/执行的 DDL 或 DML 语句…"
+        value={drawer.sql}
+        disabled={drawer.submitting || drawer.confirming}
+        onChange={(val) =>
+          update(dbChangeDrawer, (cur) =>
+            cur && cur.dbRowKey === drawer.dbRowKey
+              ? { ...cur, sql: val, auditResult: null, confirming: false }
+              : cur
+          )
+        }
+      />
+
+      {hasCreateIndex ? (
+        <Callout tone="warning" icon="warning">
+          <Text size="xs">
+            检测到 CREATE INDEX 语法：鲸云数据库变更禁止 CREATE INDEX，请改用 ALTER TABLE ... ADD
+            INDEX。
+          </Text>
+        </Callout>
+      ) : null}
+
+      <Checkbox
+        label="需要 DBA 审批"
+        checked={drawer.needDbaApproval}
+        disabled={drawer.submitting || drawer.confirming}
+        onChange={(checked) =>
+          update(dbChangeDrawer, (cur) =>
+            cur && cur.dbRowKey === drawer.dbRowKey
+              ? { ...cur, needDbaApproval: checked, confirming: false }
+              : cur
+          )
+        }
+      />
+
+      <Checkbox
+        label="执行后验收"
+        checked={drawer.needVerify}
+        disabled={drawer.submitting || drawer.confirming}
+        onChange={(checked) =>
+          update(dbChangeDrawer, (cur) =>
+            cur && cur.dbRowKey === drawer.dbRowKey
+              ? { ...cur, needVerify: checked, confirming: false }
+              : cur
+          )
+        }
+      />
+
+      {drawer.needVerify ? (
+        <Input
+          label="验收步骤"
+          placeholder="填写执行后验收方式…"
+          value={drawer.verifyStep}
+          disabled={drawer.submitting || drawer.confirming}
+          onChange={(val) =>
+            update(dbChangeDrawer, (cur) =>
+              cur && cur.dbRowKey === drawer.dbRowKey
+                ? { ...cur, verifyStep: val, confirming: false }
+                : cur
+            )
+          }
+        />
+      ) : null}
+
+      {/* Step A & Step B trigger buttons */}
+      {!drawer.confirming ? (
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="xs"
+            variant="outline"
+            tone="accent"
+            icon="search"
+            disabled={!cliReady || drawer.auditing || drawer.submitting || !drawer.sql.trim()}
+            onPress={handleAuditDatabaseSql}
+          >
+            {drawer.auditing ? '预审中…' : 'SQL 预审'}
+          </Button>
+          <Button
+            size="xs"
+            variant="solid"
+            tone={drawer.isPro ? 'danger' : 'accent'}
+            icon="rocket"
+            disabled={
+              !cliReady ||
+              drawer.auditing ||
+              drawer.submitting ||
+              !drawer.sql.trim() ||
+              isUnknownOrUnconfirmed
+            }
+            tooltip={
+              isUnknownOrUnconfirmed
+                ? '上次发起状态未确认，禁止重复发起，请先只读查询流水线状态'
+                : '进入二次确认并提交数据库变更流水线'
+            }
+            onPress={() =>
+              update(dbChangeDrawer, (cur) =>
+                cur && cur.dbRowKey === drawer.dbRowKey ? { ...cur, confirming: true } : cur
+              )
+            }
+          >
+            发起变更流水线
+          </Button>
+        </Row>
+      ) : (
+        /* Explicit Secondary Confirmation Box */
+        <Box
+          border={drawer.isPro ? 'danger' : 'warning'}
+          background="muted"
+          radius="sm"
+          padding="xs"
+          gap="xs"
+          minWidth={0}
+        >
+          <Text size="xs" weight="semibold" tone={drawer.isPro ? 'danger' : 'warning'}>
+            二次确认：发起数据库变更流水线
+          </Text>
+          <Text size="xs">
+            {`目标: ${drawer.db.engine} · ${drawer.db.identity} (${drawer.envLabel}, C${drawer.db.clusterId}/R${drawer.db.resourceId})`}
+          </Text>
+          <Text muted size="xs">
+            {`SQL 摘要: ${summarizeSqlPreview(drawer.sql)}`}
+          </Text>
+          <Text muted size="xs">
+            {`已选控制项: ${selectedFlagsSummary || '默认（不附加可选风控参数）'}`}
+          </Text>
+          <Row gap="xs" wrap align="center">
+            <Button
+              size="xs"
+              variant="solid"
+              tone={drawer.isPro ? 'danger' : 'accent'}
+              icon="check"
+              disabled={drawer.submitting}
+              onPress={handleConfirmStartDbChange}
+            >
+              {drawer.submitting ? '发起中…' : '确认发起变更'}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={drawer.submitting}
+              onPress={() =>
+                update(dbChangeDrawer, (cur) =>
+                  cur && cur.dbRowKey === drawer.dbRowKey ? { ...cur, confirming: false } : cur
+                )
+              }
+            >
+              返回修改
+            </Button>
+          </Row>
+        </Box>
+      )}
+
+      {/* Step A Audit Result */}
+      {drawer.auditResult ? (
+        <Callout
+          tone={
+            !drawer.auditResult.ok || drawer.auditResult.passed === false
+              ? 'danger'
+              : drawer.auditResult.warnings.length > 0
+                ? 'warning'
+                : 'success'
+          }
+          title={drawer.auditResult.summary}
+          icon={
+            !drawer.auditResult.ok || drawer.auditResult.passed === false
+              ? 'error'
+              : drawer.auditResult.warnings.length > 0
+                ? 'warning'
+                : 'check'
+          }
+        >
+          <Stack gap="xs">
+            {drawer.auditResult.warnings.map((w, idx) => (
+              <Text key={`w-${idx}`} size="xs" tone="warning">
+                {`• ${w}`}
+              </Text>
+            ))}
+            {drawer.auditResult.details.map((d, idx) => (
+              <Text key={`d-${idx}`} size="xs" muted>
+                {`• ${d}`}
+              </Text>
+            ))}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {/* Step B Submit Outcome (strictly NO auto-retry on STARTED_UNCONFIRMED / UNKNOWN) */}
+      {submitRes ? (
+        <Callout
+          tone={
+            submitRes.outcome === 'started_confirmed'
+              ? 'success'
+              : submitRes.outcome === 'started_unconfirmed' ||
+                  submitRes.outcome === 'outcome_unknown'
+                ? 'warning'
+                : 'danger'
+          }
+          title={submitRes.message}
+          icon={
+            submitRes.outcome === 'started_confirmed'
+              ? 'check'
+              : submitRes.outcome === 'failed'
+                ? 'error'
+                : 'warning'
+          }
+        >
+          <Stack gap="xs">
+            {submitRes.warning ? <Text size="xs">{submitRes.warning}</Text> : null}
+            {submitRes.psdcloudId && submitRes.pipelineId ? (
+              <Text muted size="xs">
+                {`定位 ID: psdcloud=${submitRes.psdcloudId}, pipeline=${submitRes.pipelineId}${submitRes.templateCode ? ` (${submitRes.templateCode})` : ''}`}
+              </Text>
+            ) : null}
+            <Row gap="xs" wrap align="center">
+              {submitRes.pipelineUrl ? (
+                <Button
+                  size="xs"
+                  variant="solid"
+                  tone="accent"
+                  icon="open-external"
+                  onPress={() => openUrl(submitRes.pipelineUrl, '数据库变更流水线')}
+                >
+                  打开流水线
+                </Button>
+              ) : null}
+              {isUnknownOrUnconfirmed || (submitRes.psdcloudId && submitRes.pipelineId) ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  icon="search"
+                  disabled={drawer.checkingStatus}
+                  onPress={handleCheckDbChangePipelineStatus}
+                >
+                  {drawer.checkingStatus ? '查询中…' : '查流水线状态'}
+                </Button>
+              ) : null}
+            </Row>
+
+            {drawer.statusCheckError ? (
+              <Text tone="danger" size="xs">
+                {drawer.statusCheckError}
+              </Text>
+            ) : null}
+
+            {drawer.statusCheckItem ? (
+              <Box background="muted" radius="sm" padding="xs" gap="xs" minWidth={0}>
+                <Row gap="xs" wrap align="center">
+                  <Badge tone={getPipelineStateTone(drawer.statusCheckItem.state)}>
+                    {drawer.statusCheckItem.state}
+                  </Badge>
+                  <Text size="xs" weight="medium" truncate>
+                    {drawer.statusCheckItem.name}
+                  </Text>
+                </Row>
+                {drawer.statusCheckItem.currentNode ? (
+                  <Text muted size="xs">
+                    {`当前节点: ${drawer.statusCheckItem.currentNode.title}${drawer.statusCheckItem.currentNode.processorName ? ` (${drawer.statusCheckItem.currentNode.processorName})` : ''}`}
+                  </Text>
+                ) : null}
+                {drawer.statusCheckItem.pipelineUrl ? (
+                  <Row gap="xs" wrap>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      icon="open-external"
+                      onPress={() => openUrl(drawer.statusCheckItem?.pipelineUrl, '变更流水线')}
+                    >
+                      打开确认链接
+                    </Button>
+                  </Row>
+                ) : null}
+              </Box>
+            ) : null}
+
+            {drawer.statusCheckCandidates.length > 0 ? (
+              <Stack gap="xs">
+                <Text muted size="xs">
+                  {`只读查询到 ${drawer.statusCheckCandidates.length} 条近期数据库变更流水线（请人工核对）：`}
+                </Text>
+                {drawer.statusCheckCandidates.slice(0, 4).map((cand) => (
+                  <Box
+                    key={`${cand.psdcloudId}:${cand.pipelineId}`}
+                    background="muted"
+                    radius="sm"
+                    padding="xs"
+                    gap="xs"
+                    minWidth={0}
+                  >
+                    <Row gap="xs" wrap align="center">
+                      <Badge tone={getPipelineStateTone(cand.state)}>{cand.state}</Badge>
+                      <Text size="xs" truncate>
+                        {`#${cand.pipelineId} ${cand.name}`}
+                      </Text>
+                    </Row>
+                    {cand.pipelineUrl ? (
+                      <Row gap="xs" wrap>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          icon="open-external"
+                          onPress={() => openUrl(cand.pipelineUrl, `流水线 #${cand.pipelineId}`)}
+                        >
+                          打开
+                        </Button>
+                      </Row>
+                    ) : null}
+                  </Box>
+                ))}
+              </Stack>
+            ) : null}
+          </Stack>
+        </Callout>
+      ) : null}
+    </Box>
+  )
+}
+
+/**
+ * Overflow-proof DB/cache row:
+ * - Line 1: Engine badge + truncated DB name
+ * - Line 2: Truncated `host:port` address (when known)
+ * - Line 3: Compact wrapping action buttons (`复制` / `DB Studio` / `库变更`) with zero 300px clipping.
+ */
+function renderDatabaseRow(params: {
+  app: CCloudApp
+  envLabel: string
+  db: AppDatabaseInfo
+  cliReady: boolean
+  activeDbChangeDrawer: DbChangeDrawerState | null
+  openingStudioKey: string | null
+}) {
+  const { app, envLabel, db, cliReady, activeDbChangeDrawer, openingStudioKey } = params
+  const address = formatDatabaseAddress(db)
+  const copyTarget = formatDatabaseCopyTarget(db)
+  const copyTooltip = `复制完整地址: ${copyTarget}`
+  const rowKey = makeDbRowKey(app, db)
+  const canOpenDbStudio = isEligibleDbStudioRow(db)
+  const canDbChange = isEligibleDatabaseChangeRow(db)
+  const isChangeOpen = activeDbChangeDrawer?.dbRowKey === rowKey
+  const isOpeningStudio = openingStudioKey === rowKey
+
+  return (
+    <Box key={rowKey} gap="xs" minWidth={0}>
       <Box direction="row" align="center" gap="xs" minWidth={0}>
         <Box shrink={false}>
           <Badge tone="neutral">{db.engine}</Badge>
@@ -1578,41 +3057,377 @@ function renderDatabaseRow(db: AppDatabaseInfo) {
             {db.identity}
           </Text>
         </Box>
-        {!address && copyTarget ? (
-          <Box shrink={false}>
-            <IconButton
-              icon="copy"
-              label={`复制 ${db.identity}`}
-              tooltip={copyTooltip}
-              variant="ghost"
-              size="xs"
-              onPress={() => copyText(copyTarget, copyTarget)}
-            />
-          </Box>
-        ) : null}
       </Box>
 
       {address ? (
-        <Box direction="row" align="center" gap="xs" minWidth={0}>
-          <Box grow minWidth={0}>
-            <Text muted size="xs" truncate>
-              {address}
-            </Text>
-          </Box>
-          {copyTarget ? (
-            <Box shrink={false}>
-              <IconButton
-                icon="copy"
-                label={`复制 ${db.identity} 连接地址`}
-                tooltip={copyTooltip}
-                variant="ghost"
-                size="xs"
-                onPress={() => copyText(copyTarget, copyTarget)}
-              />
-            </Box>
-          ) : null}
+        <Box minWidth={0}>
+          <Text muted size="xs" truncate>
+            {address}
+          </Text>
         </Box>
       ) : null}
+
+      <Row gap="xs" wrap align="center">
+        {copyTarget ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="copy"
+            tooltip={copyTooltip}
+            onPress={() => copyText(copyTarget, copyTarget)}
+          >
+            复制
+          </Button>
+        ) : null}
+        {canOpenDbStudio ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            tone="accent"
+            icon="database"
+            disabled={isOpeningStudio}
+            tooltip={`生成 .dbstudio 并在 DB Studio 打开 ${db.identity}`}
+            onPress={() => handleOpenInDbStudio(app, db)}
+          >
+            {isOpeningStudio ? '打开中…' : 'DB Studio'}
+          </Button>
+        ) : null}
+        {canDbChange ? (
+          <Button
+            size="xs"
+            variant={isChangeOpen ? 'solid' : 'ghost'}
+            tone={isProEnvironment(app) ? 'warning' : 'neutral'}
+            icon="edit"
+            disabled={!cliReady}
+            tooltip={
+              cliReady
+                ? `SQL 预审与数据库变更流水线 (${db.engine} #${db.resourceId})`
+                : '请先安装并登录 ccloud-cli'
+            }
+            onPress={() => handleToggleDbChangeDrawer(app, envLabel, db)}
+          >
+            库变更
+          </Button>
+        ) : null}
+      </Row>
+
+      {isChangeOpen && activeDbChangeDrawer
+        ? renderDbChangeDrawer(activeDbChangeDrawer, cliReady)
+        : null}
+    </Box>
+  )
+}
+
+function renderDeployDrawer(params: {
+  app: CCloudApp
+  envLabel: string
+  runtime: AppRuntimeHealth | undefined
+  drawer: DeployDrawerState
+  builtTags: readonly SessionBuiltTag[]
+  cliReady: boolean
+}) {
+  const { app, envLabel, runtime, drawer, builtTags, cliReady } = params
+  const versions = runtime?.versions ?? []
+  const selectedVer =
+    versions.find((v) => v.appVersionId === drawer.appVersionId) ?? runtime?.primaryVersion ?? null
+
+  const builtTagSet = new Set(builtTags.map((t) => t.imageTag))
+  const tagOptions: Array<{ value: string; label: string }> = []
+  const seenTags = new Set<string>()
+
+  // Prepend freshly built tags from this session first so they are highlighted & immediately selectable.
+  for (const b of builtTags) {
+    if (seenTags.has(b.imageTag)) continue
+    seenTags.add(b.imageTag)
+    tagOptions.push({ value: b.imageTag, label: `★ ${b.imageTag} (本次构建)` })
+  }
+  for (const img of runtime?.images ?? []) {
+    if (seenTags.has(img.tag)) continue
+    seenTags.add(img.tag)
+    tagOptions.push({
+      value: img.tag,
+      label: builtTagSet.has(img.tag) ? `★ ${img.tag} (本次构建)` : img.tag
+    })
+  }
+  if (selectedVer?.imageTag && !seenTags.has(selectedVer.imageTag)) {
+    seenTags.add(selectedVer.imageTag)
+    tagOptions.push({ value: selectedVer.imageTag, label: `${selectedVer.imageTag} (当前运行)` })
+  }
+
+  return (
+    <Box border="accent" background="muted" radius="sm" padding="xs" gap="xs" minWidth={0}>
+      <Box direction="row" align="center" gap="xs" minWidth={0}>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {`部署 · ${envLabel}`}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <IconButton
+            icon="close"
+            label="关闭部署抽屉"
+            variant="ghost"
+            size="xs"
+            onPress={() => {
+              clearDeployPollTimer()
+              set(deployDrawer, null)
+            }}
+          />
+        </Box>
+      </Box>
+
+      {versions.length > 1 ? (
+        <Select
+          label="目标版本"
+          value={drawer.appVersionId}
+          options={versions.map((v) => ({
+            value: v.appVersionId,
+            label: `${v.versionName ?? v.appVersionId.slice(0, 8)} (${v.trafficWeight ?? 0}% · ${v.availableReplicas}/${v.replicaNum})`
+          }))}
+          disabled={drawer.submitting || drawer.polling}
+          onChange={(val) =>
+            update(deployDrawer, (cur) =>
+              cur && cur.appKey === drawer.appKey ? { ...cur, appVersionId: val } : cur
+            )
+          }
+        />
+      ) : (
+        <Box minWidth={0}>
+          <Text muted size="xs" truncate>
+            {selectedVer
+              ? `版本 ${selectedVer.versionName ?? selectedVer.appVersionId.slice(0, 8)} · 当前 ${selectedVer.imageTag ?? '未知'}`
+              : '正在加载目标版本信息…'}
+          </Text>
+        </Box>
+      )}
+
+      {tagOptions.length > 0 ? (
+        <Select
+          label="选择镜像 Tag"
+          value={drawer.selectedTag}
+          options={tagOptions}
+          disabled={drawer.submitting || drawer.polling}
+          onChange={(val) =>
+            update(deployDrawer, (cur) =>
+              cur && cur.appKey === drawer.appKey ? { ...cur, selectedTag: val } : cur
+            )
+          }
+        />
+      ) : (
+        <Input
+          label="镜像 Tag"
+          placeholder="输入要部署的镜像 Tag…"
+          value={drawer.selectedTag}
+          disabled={drawer.submitting || drawer.polling}
+          onChange={(val) =>
+            update(deployDrawer, (cur) =>
+              cur && cur.appKey === drawer.appKey ? { ...cur, selectedTag: val } : cur
+            )
+          }
+        />
+      )}
+
+      {drawer.statusText ? (
+        <Text size="xs" tone={drawer.statusTone}>
+          {drawer.statusText}
+        </Text>
+      ) : null}
+
+      <Row gap="xs" wrap align="center">
+        <Button
+          size="xs"
+          variant="solid"
+          tone="accent"
+          icon="rocket"
+          disabled={
+            !cliReady ||
+            drawer.submitting ||
+            drawer.polling ||
+            !drawer.appVersionId ||
+            !drawer.selectedTag.trim()
+          }
+          onPress={() => handleConfirmDeploy(app)}
+        >
+          {drawer.submitting ? '部署中…' : '确认部署'}
+        </Button>
+        {drawer.polling ? (
+          <Button size="xs" variant="outline" icon="stop" onPress={handleStopDeployPoll}>
+            停止轮询
+          </Button>
+        ) : null}
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={drawer.submitting}
+          onPress={() => {
+            clearDeployPollTimer()
+            set(deployDrawer, null)
+          }}
+        >
+          取消
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
+function renderLocalDebugDrawer(params: {
+  app: CCloudApp
+  envLabel: string
+  drawer: LocalDebugDrawerState
+  cliReady: boolean
+}) {
+  const { app, envLabel, drawer, cliReady } = params
+  return (
+    <Box border="accent" background="muted" radius="sm" padding="xs" gap="xs" minWidth={0}>
+      <Box direction="row" align="center" gap="xs" minWidth={0}>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {`本地联调路由 · ${envLabel}`}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <IconButton
+            icon="close"
+            label="关闭联调抽屉"
+            variant="ghost"
+            size="xs"
+            onPress={() => set(localDebugDrawer, null)}
+          />
+        </Box>
+      </Box>
+
+      {drawer.loading ? (
+        <Row gap="xs" align="center">
+          <Spinner label="加载联调规则" />
+          <Text muted size="xs">
+            正在读取联调规则…
+          </Text>
+        </Row>
+      ) : drawer.unsupported ? (
+        <Callout tone="warning" icon="info">
+          <Text size="xs">{drawer.error ?? '当前应用不支持本地联调（跨云或非内网应用）'}</Text>
+        </Callout>
+      ) : (
+        <Stack gap="xs">
+          {drawer.error ? (
+            <Text tone="danger" size="xs">
+              {drawer.error}
+            </Text>
+          ) : null}
+
+          {drawer.rules.length > 0 ? (
+            <Stack gap="xs">
+              {drawer.rules.map((rule) => (
+                <Box
+                  key={rule.matchExpression}
+                  background="card"
+                  radius="sm"
+                  padding="xs"
+                  gap="xs"
+                  minWidth={0}
+                >
+                  <Box direction="row" align="center" gap="xs" minWidth={0}>
+                    <Box shrink={false}>
+                      <Badge tone={rule.enabled ? 'success' : 'neutral'}>
+                        {rule.enabled ? '启用' : '停用'}
+                      </Badge>
+                    </Box>
+                    <Box grow minWidth={0}>
+                      <Text size="xs" weight="medium" truncate>
+                        {rule.matchExpression}
+                      </Text>
+                    </Box>
+                  </Box>
+                  <Box direction="row" align="center" gap="xs" minWidth={0}>
+                    <Box grow minWidth={0}>
+                      <Text muted size="xs" truncate>
+                        {rule.localIp || '未设置地址'}
+                      </Text>
+                    </Box>
+                    <Box shrink={false}>
+                      {rule.enabled ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          tone="warning"
+                          disabled={!cliReady || drawer.mutating}
+                          onPress={() => handleDisableLocalDebugRule(app, rule.matchExpression)}
+                        >
+                          停用
+                        </Button>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          tone="success"
+                          disabled={!cliReady || drawer.mutating || !rule.localIp}
+                          onPress={() =>
+                            handleSaveLocalDebugRule(app, {
+                              matchExpression: rule.matchExpression,
+                              localAddr: rule.localIp
+                            })
+                          }
+                        >
+                          启用
+                        </Button>
+                      )}
+                    </Box>
+                  </Box>
+                </Box>
+              ))}
+            </Stack>
+          ) : (
+            <Text muted size="xs">
+              当前暂无本地联调规则。
+            </Text>
+          )}
+
+          <Separator />
+
+          <Input
+            label="匹配表达式"
+            placeholder="例如 http_x_debug==yourname"
+            value={drawer.matchExpression}
+            disabled={drawer.mutating}
+            onChange={(val) =>
+              update(localDebugDrawer, (cur) =>
+                cur && cur.appKey === drawer.appKey ? { ...cur, matchExpression: val } : cur
+              )
+            }
+          />
+          <Input
+            label="本机地址（IP:端口）"
+            placeholder={
+              drawer.suggestedLocalIp ? `${drawer.suggestedLocalIp}:8080` : '例如 10.0.0.8:8080'
+            }
+            value={drawer.localAddr}
+            disabled={drawer.mutating}
+            onChange={(val) =>
+              update(localDebugDrawer, (cur) =>
+                cur && cur.appKey === drawer.appKey ? { ...cur, localAddr: val } : cur
+              )
+            }
+          />
+          <Row gap="xs" wrap align="center">
+            <Button
+              size="xs"
+              variant="solid"
+              tone="accent"
+              icon="check"
+              disabled={
+                !cliReady ||
+                drawer.mutating ||
+                !drawer.matchExpression.trim() ||
+                !drawer.localAddr.trim()
+              }
+              onPress={() => handleSaveLocalDebugRule(app)}
+            >
+              {drawer.mutating ? '保存中…' : '保存并启用'}
+            </Button>
+          </Row>
+        </Stack>
+      )}
     </Box>
   )
 }
@@ -1620,20 +3435,68 @@ function renderDatabaseRow(db: AppDatabaseInfo) {
 function renderEnvironmentDetail(params: {
   app: CCloudApp
   envLabel: string
+  projectPath: string | null
   detail: AppComprehensiveSummary | undefined
+  runtime: AppRuntimeHealth | undefined
+  isLoadingRuntime: boolean
+  routes: AppRoutesSummary | undefined
+  isLoadingRoutes: boolean
+  isRoutesOpen: boolean
+  activeDeployDrawer: DeployDrawerState | null
+  activeLocalDebugDrawer: LocalDebugDrawerState | null
+  activeDbChangeDrawer: DbChangeDrawerState | null
+  openingStudioKey: string | null
+  builtTags: readonly SessionBuiltTag[]
   isFetchingDetails: boolean
   cliReady: boolean
   distinctApolloId: string | null
 }) {
-  const { app, envLabel, detail, isFetchingDetails, cliReady, distinctApolloId } = params
+  const {
+    app,
+    envLabel,
+    projectPath,
+    detail,
+    runtime,
+    isLoadingRuntime,
+    routes,
+    isLoadingRoutes,
+    isRoutesOpen,
+    activeDeployDrawer,
+    activeLocalDebugDrawer,
+    activeDbChangeDrawer,
+    openingStudioKey,
+    builtTags,
+    isFetchingDetails,
+    cliReady,
+    distinctApolloId
+  } = params
   const envTone = getEnvTone(app)
+  const appKey = detailKey(app.clusterId, app.appId)
   const clusterSubtitle = formatCleanClusterSubtitle(app, detail)
+  const isPro = isProEnvironment(app)
+  const canLocalDebug = !isPro && isInternalCloudApp(app)
+  const isDeployOpen = activeDeployDrawer?.appKey === appKey
+  const isDebugOpen = activeLocalDebugDrawer?.appKey === appKey
+
+  const primaryVer = runtime?.primaryVersion ?? null
+  const readyTone: Tone = primaryVer
+    ? primaryVer.replicaNum > 0 &&
+      primaryVer.availableReplicas >= primaryVer.replicaNum &&
+      runtime!.unreadyPods === 0
+      ? 'success'
+      : primaryVer.availableReplicas > 0
+        ? 'warning'
+        : 'danger'
+    : 'neutral'
 
   const databases = getEffectiveDatabases(app, detail)
   const sqlDbs = databases.filter((d) => d.engine !== 'Redis')
   const cacheDbs = databases.filter((d) => d.engine === 'Redis')
   const primaryDb = sqlDbs[0] ?? null
   const collapsedDbs = primaryDb ? [...sqlDbs.slice(1), ...cacheDbs] : cacheDbs
+
+  const totalRoutes = (routes?.l5.length ?? 0) + (routes?.l4.length ?? 0)
+  const routesTitle = routes ? `域名 / 路由 (${totalRoutes})` : '域名 / 路由'
 
   const secondaryLinks = [
     detail?.containerMonitorUrl
@@ -1656,6 +3519,46 @@ function renderEnvironmentDetail(params: {
             {clusterSubtitle}
           </Text>
         </Box>
+
+        {/* Feature 1: Compact Runtime Health Pill */}
+        {primaryVer ? (
+          <Box direction="row" align="center" gap="xs" minWidth={0}>
+            <Box shrink={false}>
+              <Badge tone={readyTone}>
+                {`${primaryVer.availableReplicas}/${primaryVer.replicaNum} Ready`}
+              </Badge>
+            </Box>
+            {runtime && runtime.totalRestarts > 0 ? (
+              <Box shrink={false}>
+                <Badge tone="warning">{`重启 ${runtime.totalRestarts}`}</Badge>
+              </Box>
+            ) : null}
+            {primaryVer.imageTag ? (
+              <Box grow minWidth={0}>
+                <Text muted size="xs" truncate>
+                  {primaryVer.imageTag}
+                </Text>
+              </Box>
+            ) : null}
+            {projectPath && cliReady ? (
+              <Box shrink={false}>
+                <IconButton
+                  icon="refresh"
+                  label="刷新运行状态"
+                  tooltip="刷新副本状态、Pod 与镜像列表"
+                  variant="ghost"
+                  size="xs"
+                  disabled={isLoadingRuntime}
+                  onPress={() => fetchRuntimeForApp(projectPath, app, true)}
+                />
+              </Box>
+            ) : null}
+          </Box>
+        ) : isLoadingRuntime && cliReady ? (
+          <Text muted size="xs">
+            正在拉取副本与镜像状态…
+          </Text>
+        ) : null}
 
         {distinctApolloId ? (
           <Row gap="xs" wrap align="center">
@@ -1718,6 +3621,36 @@ function renderEnvironmentDetail(params: {
             </Button>
           ) : null}
 
+          {/* Feature 1: Non-PRO One-Click Deploy Toggle (strictly hidden on PRO) */}
+          {!isPro ? (
+            <Button
+              size="xs"
+              variant={isDeployOpen ? 'solid' : 'outline'}
+              tone="accent"
+              icon="rocket"
+              disabled={!cliReady}
+              tooltip={cliReady ? '展开镜像选择并一键部署非生产环境' : '请先安装并登录 ccloud-cli'}
+              onPress={() => handleToggleDeployDrawer(app)}
+            >
+              部署
+            </Button>
+          ) : null}
+
+          {/* Feature 2: Local Debug Routing Toggle (internal-cloud non-PRO ONLY) */}
+          {canLocalDebug ? (
+            <Button
+              size="xs"
+              variant={isDebugOpen ? 'solid' : 'outline'}
+              tone="neutral"
+              icon="plug"
+              disabled={!cliReady}
+              tooltip={cliReady ? '管理内网本地联调转发规则' : '请先安装并登录 ccloud-cli'}
+              onPress={() => handleToggleLocalDebugDrawer(app)}
+            >
+              联调
+            </Button>
+          ) : null}
+
           {app.appUrl ? (
             <IconButton
               icon="copy"
@@ -1729,6 +3662,28 @@ function renderEnvironmentDetail(params: {
             />
           ) : null}
         </Row>
+
+        {/* Inline Deploy Drawer (collapsed by default) */}
+        {!isPro && isDeployOpen && activeDeployDrawer
+          ? renderDeployDrawer({
+              app,
+              envLabel,
+              runtime,
+              drawer: activeDeployDrawer,
+              builtTags,
+              cliReady
+            })
+          : null}
+
+        {/* Inline Local Debug Drawer (collapsed by default) */}
+        {canLocalDebug && isDebugOpen && activeLocalDebugDrawer
+          ? renderLocalDebugDrawer({
+              app,
+              envLabel,
+              drawer: activeLocalDebugDrawer,
+              cliReady
+            })
+          : null}
 
         {!detail && isFetchingDetails && cliReady ? (
           <Text muted size="xs">
@@ -1742,22 +3697,155 @@ function renderEnvironmentDetail(params: {
           </Text>
         ) : null}
 
-        {/* Compact DB Section — Copyable host:port/database, zero quick-query jumps */}
+        {/* Compact DB Section — Copyable host:port/database + DB Studio + DB Change */}
         {primaryDb ? (
           <Box background="muted" radius="sm" paddingX="xs" paddingY="xs" gap="xs" minWidth={0}>
-            {renderDatabaseRow(primaryDb)}
+            {renderDatabaseRow({
+              app,
+              envLabel,
+              db: primaryDb,
+              cliReady,
+              activeDbChangeDrawer,
+              openingStudioKey
+            })}
             {collapsedDbs.length > 0 ? (
               <Collapsible title={`更多数据库 / 缓存 (${collapsedDbs.length})`}>
-                <Stack gap="xs">{collapsedDbs.map((db) => renderDatabaseRow(db))}</Stack>
+                <Stack gap="xs">
+                  {collapsedDbs.map((db) =>
+                    renderDatabaseRow({
+                      app,
+                      envLabel,
+                      db,
+                      cliReady,
+                      activeDbChangeDrawer,
+                      openingStudioKey
+                    })
+                  )}
+                </Stack>
               </Collapsible>
             ) : null}
           </Box>
         ) : collapsedDbs.length > 0 ? (
           <Box background="muted" radius="sm" paddingX="xs" paddingY="xs" gap="xs" minWidth={0}>
             <Collapsible title={`缓存 / Redis (${collapsedDbs.length})`}>
-              <Stack gap="xs">{collapsedDbs.map((db) => renderDatabaseRow(db))}</Stack>
+              <Stack gap="xs">
+                {collapsedDbs.map((db) =>
+                  renderDatabaseRow({
+                    app,
+                    envLabel,
+                    db,
+                    cliReady,
+                    activeDbChangeDrawer,
+                    openingStudioKey
+                  })
+                )}
+              </Stack>
             </Collapsible>
           </Box>
+        ) : null}
+
+        {/* Feature 3: Compact Collapsible Domains & Routes Row (collapsed by default) */}
+        {cliReady ? (
+          <Collapsible
+            title={routesTitle}
+            open={isRoutesOpen}
+            onChange={(open) => handleToggleRoutesOpen(app, open)}
+          >
+            <Stack gap="xs">
+              {isLoadingRoutes ? (
+                <Text muted size="xs">
+                  正在拉取 L5/L4 域名与路由…
+                </Text>
+              ) : routes?.error ? (
+                <Text tone="warning" size="xs">
+                  {routes.error}
+                </Text>
+              ) : !routes || (routes.l5.length === 0 && routes.l4.length === 0) ? (
+                <Text muted size="xs">
+                  暂无绑定的 L5/L4 域名或端口路由。
+                </Text>
+              ) : (
+                <Stack gap="xs">
+                  {routes.l5.map((r) => {
+                    const display = `${r.hostName}${r.requestPath}`
+                    return (
+                      <Box
+                        key={`l5:${r.ssl ? 's' : 'h'}:${display}`}
+                        background="muted"
+                        radius="sm"
+                        padding="xs"
+                        gap="xs"
+                        minWidth={0}
+                      >
+                        <Box direction="row" align="center" gap="xs" minWidth={0}>
+                          <Box shrink={false}>
+                            <Badge tone={r.ssl ? 'success' : 'neutral'}>
+                              {r.ssl ? 'HTTPS' : 'HTTP'}
+                            </Badge>
+                          </Box>
+                          <Box grow minWidth={0}>
+                            <Text size="xs" truncate>
+                              {display}
+                            </Text>
+                          </Box>
+                        </Box>
+                        {r.url ? (
+                          <Row gap="xs" wrap align="center">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              icon="open-external"
+                              onPress={() => openUrl(r.url, display)}
+                            >
+                              打开
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              icon="copy"
+                              onPress={() => copyText(r.url, display)}
+                            >
+                              复制
+                            </Button>
+                          </Row>
+                        ) : null}
+                      </Box>
+                    )
+                  })}
+                  {routes.l4.map((r) => (
+                    <Box
+                      key={`l4:${r.endpoint}`}
+                      background="muted"
+                      radius="sm"
+                      padding="xs"
+                      gap="xs"
+                      minWidth={0}
+                    >
+                      <Box direction="row" align="center" gap="xs" minWidth={0}>
+                        <Box shrink={false}>
+                          <Badge tone="neutral">{r.protocol}</Badge>
+                        </Box>
+                        <Box grow minWidth={0}>
+                          <Text size="xs" truncate>
+                            {r.endpoint}
+                          </Text>
+                        </Box>
+                        <Box shrink={false}>
+                          <IconButton
+                            icon="copy"
+                            label={`复制 ${r.endpoint}`}
+                            variant="ghost"
+                            size="xs"
+                            onPress={() => copyText(r.endpoint, r.endpoint)}
+                          />
+                        </Box>
+                      </Box>
+                    </Box>
+                  ))}
+                </Stack>
+              )}
+            </Stack>
+          </Collapsible>
         ) : null}
 
         {secondaryLinks.length > 0 ? (
@@ -1784,13 +3872,42 @@ function renderEnvironmentDetail(params: {
 
 function renderAppGroupBar(params: {
   group: AppGroup
+  projectPath: string | null
   selectedKey: string | undefined
   detailsMap: Record<string, AppComprehensiveSummary>
+  runtimeMap: Record<string, AppRuntimeHealth>
+  loadingRuntimeMap: Record<string, boolean>
+  routesMap: Record<string, AppRoutesSummary>
+  loadingRoutesMap: Record<string, boolean>
+  routesOpenMap: Record<string, boolean>
+  activeDeployDrawer: DeployDrawerState | null
+  activeLocalDebugDrawer: LocalDebugDrawerState | null
+  activeDbChangeDrawer: DbChangeDrawerState | null
+  openingStudioKey: string | null
+  builtTags: readonly SessionBuiltTag[]
   repoSharedApolloId: string | null
   isFetchingDetails: boolean
   cliReady: boolean
 }) {
-  const { group, selectedKey, detailsMap, repoSharedApolloId, isFetchingDetails, cliReady } = params
+  const {
+    group,
+    projectPath,
+    selectedKey,
+    detailsMap,
+    runtimeMap,
+    loadingRuntimeMap,
+    routesMap,
+    loadingRoutesMap,
+    routesOpenMap,
+    activeDeployDrawer,
+    activeLocalDebugDrawer,
+    activeDbChangeDrawer,
+    openingStudioKey,
+    builtTags,
+    repoSharedApolloId,
+    isFetchingDetails,
+    cliReady
+  } = params
   const activeApp =
     group.apps.find((a) => detailKey(a.clusterId, a.appId) === selectedKey) ?? group.apps[0]
   if (!activeApp) return null
@@ -1809,6 +3926,9 @@ function renderAppGroupBar(params: {
   const selectEnv = (app: CCloudApp) => {
     const nextKey = detailKey(app.clusterId, app.appId)
     update(selectedEnvByGroup, (prev) => ({ ...prev, [group.key]: nextKey }))
+    if (projectPath && cliReady) {
+      void fetchRuntimeForApp(projectPath, app, false)
+    }
   }
 
   const renderEnvPill = (app: CCloudApp) => {
@@ -1883,7 +4003,18 @@ function renderAppGroupBar(params: {
       {renderEnvironmentDetail({
         app: activeApp,
         envLabel: activeEnvLabel,
+        projectPath,
         detail: activeDetail,
+        runtime: runtimeMap[activeKey],
+        isLoadingRuntime: Boolean(loadingRuntimeMap[activeKey]),
+        routes: routesMap[activeKey],
+        isLoadingRoutes: Boolean(loadingRoutesMap[activeKey]),
+        isRoutesOpen: Boolean(routesOpenMap[activeKey]),
+        activeDeployDrawer,
+        activeLocalDebugDrawer,
+        activeDbChangeDrawer,
+        openingStudioKey,
+        builtTags,
         isFetchingDetails,
         cliReady,
         distinctApolloId
@@ -2412,6 +4543,124 @@ function renderBuildTemplatesSection(params: {
   )
 }
 
+function renderPipelinesSection(params: {
+  sectionOpen: boolean
+  state: PipelinesPanelState
+  cliReady: boolean
+}) {
+  const { sectionOpen, state, cliReady } = params
+  const countPart = state.loaded ? ` (${state.items.length})` : ''
+  const pendingPart =
+    state.pendingCount && state.pendingCount > 0 ? ` · 待办 ${state.pendingCount}` : ''
+  const title = `流水线${countPart}${pendingPart}`
+
+  return (
+    <Box border radius="md" paddingX="sm" paddingY="xs" background="card" gap="xs" minWidth={0}>
+      <Collapsible
+        title={title}
+        open={sectionOpen}
+        onChange={handleTogglePipelinesSection}
+      >
+        <Stack gap="xs">
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Text muted size="xs">
+              {state.pendingCount && state.pendingCount > 0
+                ? `待我审批/处理: ${state.pendingCount}`
+                : '运行中的送测 / 发布 / 变更流水线'}
+            </Text>
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="refresh"
+              disabled={!cliReady || state.loading}
+              onPress={() => handleLoadPipelines(true)}
+            >
+              刷新
+            </Button>
+          </Row>
+
+          {!cliReady ? (
+            <Text muted size="xs">
+              请先安装并登录 ccloud-cli 后查看运行中流水线。
+            </Text>
+          ) : state.loading ? (
+            <Row gap="xs" align="center">
+              <Spinner label="加载运行中流水线" />
+              <Text muted size="xs">
+                正在查询运行中流水线…
+              </Text>
+            </Row>
+          ) : state.error ? (
+            <Text tone="warning" size="xs">
+              {state.error}
+            </Text>
+          ) : state.items.length === 0 ? (
+            <Text muted size="xs">
+              当前项目暂无运行中的发布或变更流水线。
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {state.items.map((item) => {
+                const nodeLabel = item.currentNode
+                  ? `${item.currentNode.title}${item.currentNode.processorName ? ` · ${item.currentNode.processorName}` : ''}`
+                  : null
+                return (
+                  <Box
+                    key={`${item.psdcloudId}:${item.pipelineId}`}
+                    background="muted"
+                    radius="sm"
+                    padding="xs"
+                    gap="xs"
+                    minWidth={0}
+                  >
+                    <Box direction="row" align="center" gap="xs" minWidth={0}>
+                      <Box shrink={false}>
+                        <Badge tone={getPipelineStateTone(item.state)}>{item.state}</Badge>
+                      </Box>
+                      <Box grow minWidth={0}>
+                        <Text size="xs" weight="medium" truncate>
+                          {item.name}
+                        </Text>
+                      </Box>
+                    </Box>
+                    <Box minWidth={0}>
+                      <Text muted size="xs" truncate>
+                        {`${nodeLabel ? `${nodeLabel} · ` : ''}#${item.pipelineId} (P${item.psdcloudId})`}
+                      </Text>
+                    </Box>
+                    <Row gap="xs" wrap align="center">
+                      {item.pipelineUrl ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          icon="open-external"
+                          tooltip={`打开流水线 #${item.pipelineId} (psdcloudId=${item.psdcloudId})`}
+                          onPress={() => openUrl(item.pipelineUrl, item.name)}
+                        >
+                          打开流水线
+                        </Button>
+                      ) : null}
+                      {item.pipelineUrl ? (
+                        <IconButton
+                          icon="copy"
+                          label={`复制流水线 #${item.pipelineId} 链接`}
+                          variant="ghost"
+                          size="xs"
+                          onPress={() => copyText(item.pipelineUrl, `流水线 #${item.pipelineId}`)}
+                        />
+                      ) : null}
+                    </Row>
+                  </Box>
+                )
+              })}
+            </Stack>
+          )}
+        </Stack>
+      </Collapsible>
+    </Box>
+  )
+}
+
 export default function Panel() {
   const projectList = read(projects)
   const selected = read(selectedProjectValue)
@@ -2432,6 +4681,19 @@ export default function Panel() {
   const searchKw = read(templateSearchKeyword)
   const confirmDraft = read(buildConfirmDraft)
   const activeBuilds = read(activeBuildsByTemplate)
+  const builtTags = read(sessionBuiltTags)
+
+  const runtimeMap = read(runtimeByApp)
+  const loadingRuntimeMap = read(loadingRuntimeByApp)
+  const routesMap = read(routesByApp)
+  const loadingRoutesMap = read(loadingRoutesByApp)
+  const routesOpenMap = read(routesOpenByApp)
+  const activeDeployDrawer = read(deployDrawer)
+  const activeLocalDebugDrawer = read(localDebugDrawer)
+  const activeDbChangeDrawer = read(dbChangeDrawer)
+  const openingStudioKey = read(openingDbStudioKey)
+  const pipeSectionOpen = read(pipelinesSectionOpen)
+  const pipeState = read(pipelinesState)
 
   const cliReady = env?.state === 'ready'
   const detailsMap = snap?.details ?? {}
@@ -2771,8 +5033,19 @@ export default function Panel() {
                       {appGroups.map((group) =>
                         renderAppGroupBar({
                           group,
+                          projectPath: snap.project?.path ?? null,
                           selectedKey: envSelections[group.key],
                           detailsMap,
+                          runtimeMap,
+                          loadingRuntimeMap,
+                          routesMap,
+                          loadingRoutesMap,
+                          routesOpenMap,
+                          activeDeployDrawer,
+                          activeLocalDebugDrawer,
+                          activeDbChangeDrawer,
+                          openingStudioKey,
+                          builtTags,
                           repoSharedApolloId: repoSharedApollo?.appId ?? null,
                           isFetchingDetails: isLoadingDet,
                           cliReady
@@ -2782,6 +5055,13 @@ export default function Panel() {
                   )}
                 </Stack>
               ) : null}
+
+              {/* Feature 4: Active Release Pipelines Section (collapsed by default) */}
+              {renderPipelinesSection({
+                sectionOpen: pipeSectionOpen,
+                state: pipeState,
+                cliReady
+              })}
 
               {/* Build Templates Section */}
               {renderBuildTemplatesSection({

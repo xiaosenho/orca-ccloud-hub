@@ -871,3 +871,553 @@ test('worker broadcasts deduplicated hub.workspaceChanged and resolves project:<
     await rm(tmp, { recursive: true, force: true })
   }
 })
+
+test('Features 1-5: runtime/deploy PRO hard guard, local-debug PRO guard, routes, pipelines, and sql-audit/db-change safety', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-ops-'))
+  try {
+    const repoDir = await createTempRepo(tmp, 'ops-demo', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/ops-demo.git\n`,
+      ccloudYml: `version: 1
+apps:
+  - appId: app-dev-1
+    appName: ops-demo-server-test
+    teamId: team-inner
+    teamName: EN-CLOUD
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1
+  - appId: app-pro-1
+    appName: ops-demo-server
+    teamId: team-pro
+    teamName: EN-Web
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+    appUrl: http://ccloud.cvte.com/project/apps?appid=app-pro-1
+`
+    })
+
+    const invokedArgs: string[][] = []
+    let nowMs = 1_700_000_000_000
+    const execFileRunner: ExecFileRunner = async (_file, args) => {
+      invokedArgs.push([...args])
+      if (args[0] === '--version') return { stdout: '2.2.1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'team' && args[1] === 'list') return { stdout: '{"data":[]}', stderr: '', exitCode: 0 }
+      if (args[0] === 'app' && args[1] === 'detail') {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              versions: [
+                {
+                  appVersionId: 'ver-1',
+                  versionNum: 1,
+                  versionName: 'v1',
+                  scenario: 'RELEASE',
+                  trafficState: 'ENABLE',
+                  trafficWeight: 100,
+                  replicaNum: 2,
+                  availableReplicas: 2,
+                  unavailableReplicas: 0,
+                  imageName: 'ops-demo',
+                  imageTag: 'dev-aaa-1225'
+                }
+              ]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'pods') {
+        return {
+          stdout: JSON.stringify({
+            data: [
+              { podName: 'p1', appVersionId: 'ver-1', phase: 'Running', ready: true, restartCount: 1 }
+            ]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'images') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ tag: 'dev-bbb-1225', buildTime: 1700000001000 }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'deploy') {
+        return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'app' && args[1] === 'get-local-debug-config') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ matchExpression: 'http_x_debug==dev', localIp: '10.1.2.3:8080', enabled: false }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'add-local-debug-config') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ matchExpression: 'http_x_debug==dev', localIp: '10.1.2.3:8080', enabled: true }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'disable-local-debug-config') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ matchExpression: 'http_x_debug==dev', localIp: '10.1.2.3:8080', enabled: false }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'lb' && args[1] === 'list-l5') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ hostName: 'ops.test.cvte.cn', requestPath: '/api', ssl: true, containerPort: 8080 }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'lb' && args[1] === 'list-l4') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ lbType: 'tcp', hostName: 'tcp.test.cvte.cn', lbPort: 9001, containerPort: 8080 }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'pipeline' && args[1] === 'test-release-by-app') {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              psdcloudId: 50,
+              appId: 'app-dev-1',
+              contexts: [
+                {
+                  summary: {
+                    psdcloudId: 50,
+                    pipelineId: 70608,
+                    name: '送测单-ops',
+                    teamId: 'team-inner',
+                    state: 'RUNNING',
+                    currentNode: { title: '开发', state: 'RUNNING', processorName: 'alice', nodeId: 1 }
+                  }
+                }
+              ]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'pipeline' && args[1] === 'search') {
+        if (args.includes('PENDING_TO_ME')) {
+          return { stdout: JSON.stringify({ data: { count: 3, data: [] } }), stderr: '', exitCode: 0 }
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              count: 2,
+              data: [
+                {
+                  psdcloudId: 50,
+                  pipelineId: 70609,
+                  name: '同团队流水线',
+                  teamId: 'team-inner',
+                  state: 'RUNNING',
+                  currentNode: { title: '审批', state: 'RUNNING', processorName: 'bob', nodeId: 2 }
+                },
+                {
+                  psdcloudId: 50,
+                  pipelineId: 70610,
+                  name: '其他团队流水线',
+                  teamId: 'team-other',
+                  state: 'RUNNING',
+                  currentNode: { title: '开发', state: 'RUNNING', processorName: null, nodeId: 3 }
+                }
+              ]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'pipeline' && args[1] === 'sql-audit') {
+        return {
+          stdout: JSON.stringify({
+            data: { passed: true, summary: 'SQL 预审通过', warnings: [] }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'pipeline' && args[1] === 'database-change') {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              psdcloudId: 50,
+              pipelineId: 9901,
+              pipelineState: 'RUNNING',
+              templateCode: 'DATABASE_CHANGE',
+              pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/9901',
+              resultState: 'STARTED_UNCONFIRMED',
+              warning: '后置摘要读取失败'
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '{}', stderr: '', exitCode: 0 }
+    }
+
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [{ id: 'p1', name: 'ops-demo', kind: 'git', hostId: 'local', path: repoDir }],
+          truncated: false
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-1',
+              kind: 'worktree',
+              name: 'main',
+              project: 'ops-demo',
+              projectId: 'p1',
+              path: repoDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'main',
+          terminals: []
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => '/usr/local/bin/ccloud-cli',
+            execFileRunner,
+            networkInterfacesFn: () => ({
+              en0: [
+                {
+                  address: '10.88.1.25',
+                  netmask: '255.255.255.0',
+                  family: 'IPv4',
+                  mac: '00:00:00:00:00:00',
+                  internal: false,
+                  cidr: '10.88.1.25/24'
+                }
+              ]
+            }),
+            now: () => nowMs
+          })
+        }
+      },
+      { host }
+    )
+
+    // Feature 1: Runtime health + 60s cache + non-PRO deploy + PRO hard guard
+    const rt1 = await worker.request('hub.getAppRuntime', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50
+    })
+    assert.equal(rt1.ok, true)
+    assert.equal(rt1.runtime?.primaryVersion?.availableReplicas, 2)
+    assert.equal(rt1.runtime?.totalRestarts, 1)
+    assert.equal(rt1.runtime?.images[0].tag, 'dev-bbb-1225')
+
+    const countBeforeCache = invokedArgs.length
+    const rtCached = await worker.request('hub.getAppRuntime', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50
+    })
+    assert.equal(rtCached.runtime?.fromCache, true)
+    assert.equal(invokedArgs.length, countBeforeCache)
+
+    // PRO hard guard MUST block even if caller spoofs envCategory: 'test'!
+    const proDeployBlocked = await worker.request('hub.deployApp', {
+      projectPath: repoDir,
+      appId: 'app-pro-1',
+      clusterId: 101,
+      appVersionId: 'ver-1',
+      imageTag: 'dev-bbb-1225',
+      envCategory: 'test',
+      envType: 'dev',
+      envName: 'dev'
+    })
+    assert.equal(proDeployBlocked.ok, false)
+    assert.equal(proDeployBlocked.blocked, true)
+    assert.equal(invokedArgs.filter((a) => a[1] === 'deploy').length, 0)
+
+    // Non-PRO deploy succeeds and invalidates runtime cache
+    const devDeploy = await worker.request('hub.deployApp', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50,
+      appVersionId: 'ver-1',
+      imageTag: 'dev-bbb-1225'
+    })
+    assert.equal(devDeploy.ok, true)
+    assert.equal(invokedArgs.filter((a) => a[1] === 'deploy').length, 1)
+
+    // Feature 2: Local debug PRO hard guard + LAN IPv4 + add/disable
+    const proDebugBlocked = await worker.request('hub.getLocalDebugConfig', {
+      projectPath: repoDir,
+      appId: 'app-pro-1',
+      clusterId: 101
+    })
+    assert.equal(proDebugBlocked.blocked, true)
+    assert.equal(invokedArgs.filter((a) => a[1] === 'get-local-debug-config').length, 0)
+
+    const dbgGet = await worker.request('hub.getLocalDebugConfig', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50
+    })
+    assert.equal(dbgGet.ok, true)
+    assert.equal(dbgGet.suggestedLocalIp, '10.88.1.25')
+    assert.equal(dbgGet.rules.length, 1)
+
+    const dbgAdd = await worker.request('hub.addLocalDebugConfig', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50,
+      matchExpression: 'http_x_debug==dev',
+      localAddr: '10.1.2.3:8080'
+    })
+    assert.equal(dbgAdd.ok, true)
+    assert.equal(dbgAdd.rules[0].enabled, true)
+
+    const dbgDisable = await worker.request('hub.disableLocalDebugConfig', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50,
+      matchExpression: 'http_x_debug==dev'
+    })
+    assert.equal(dbgDisable.ok, true)
+    assert.equal(dbgDisable.rules[0].enabled, false)
+
+    // Feature 3: L5 + L4 routes
+    const routesRes = await worker.request('hub.getAppRoutes', {
+      projectPath: repoDir,
+      appId: 'app-dev-1',
+      clusterId: 50
+    })
+    assert.equal(routesRes.ok, true)
+    assert.equal(routesRes.routes?.l5[0].url, 'https://ops.test.cvte.cn/api')
+    assert.equal(routesRes.routes?.l4[0].endpoint, 'TCP tcp.test.cvte.cn:9001 → :8080')
+
+    // Feature 4: Pipelines filtered by project teamIds + pendingCount + paired psdcloudId+pipelineId
+    const pipes = await worker.request('hub.loadPipelines', { projectPath: repoDir })
+    assert.equal(pipes.ok, true)
+    assert.equal(pipes.pendingCount, 3)
+    assert.equal(pipes.pipelines.length, 2, 'Should filter out unrelated teamId=team-other')
+    assert.equal(pipes.pipelines[0].psdcloudId, 50)
+    assert.equal(pipes.pipelines[0].pipelineId, 70608)
+
+    // Feature 5: SQL audit & DB change (refuse EdgeMySQL/Redis, refuse confirmed:false, no retry on STARTED_UNCONFIRMED)
+    const edgeRefused = await worker.request('hub.auditDatabaseSql', {
+      projectPath: repoDir,
+      clusterId: 50,
+      resourceId: 201,
+      engine: 'EdgeMySQL',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;'
+    })
+    assert.equal(edgeRefused.ok, false)
+
+    const unconfirmedReq = await worker.request('hub.startDatabaseChange', {
+      projectPath: repoDir,
+      clusterId: 50,
+      resourceId: 201,
+      engine: 'MySQL',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;',
+      confirmed: false
+    })
+    assert.equal(unconfirmedReq.ok, false)
+
+    const auditOk = await worker.request('hub.auditDatabaseSql', {
+      projectPath: repoDir,
+      clusterId: 50,
+      resourceId: 201,
+      engine: 'MySQL',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;'
+    })
+    assert.equal(auditOk.ok, true)
+
+    const dbChangeCallsBefore = invokedArgs.filter((a) => a[1] === 'database-change').length
+    const dbChangeRes = await worker.request('hub.startDatabaseChange', {
+      projectPath: repoDir,
+      clusterId: 50,
+      resourceId: 201,
+      engine: 'MySQL',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;',
+      confirmed: true
+    })
+    assert.equal(dbChangeRes.outcome, 'started_unconfirmed')
+    assert.equal(dbChangeRes.pipelineUrl, 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/9901')
+    assert.equal(
+      invokedArgs.filter((a) => a[1] === 'database-change').length - dbChangeCallsBefore,
+      1,
+      'Must NEVER auto-retry database-change on STARTED_UNCONFIRMED'
+    )
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Feature 6: hub.openInDbStudio creates .gitignore, writes exact v2 .dbstudio handoff without secrets, and calls editor.open', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-dbstudio-'))
+  try {
+    const repoDir = await createTempRepo(tmp, 'handoff-repo', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/handoff-repo.git\n`
+    })
+
+    const editorOpenCalls: Array<{ workspaceId: string; path: string }> = []
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [{ id: 'p1', name: 'handoff-repo', kind: 'git', hostId: 'local', path: repoDir }],
+          truncated: false
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-handoff',
+              kind: 'worktree',
+              name: 'main',
+              project: 'handoff-repo',
+              projectId: 'p1',
+              path: repoDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-handoff',
+          branch: 'main',
+          displayName: 'main',
+          terminals: []
+        },
+        'editor.open': (params: { workspaceId: string; path: string }) => {
+          editorOpenCalls.push(params)
+          return { opened: true as const }
+        }
+      }
+    })
+
+    const fixedNow = 1_798_200_000_000
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => null,
+            now: () => fixedNow
+          })
+        }
+      },
+      { host }
+    )
+
+    // Redis must be rejected
+    const redisRes = await worker.request('hub.openInDbStudio', {
+      projectPath: repoDir,
+      workspaceId: 'ws-handoff',
+      clusterId: 50,
+      resourceId: 4157,
+      engine: 'Redis',
+      database: 'cache:',
+      env: 'fat',
+      host: 'redis.local',
+      port: 6379,
+      appName: 'demo-app',
+      instanceId: 100
+    })
+    assert.equal(redisRes.ok, false)
+    assert.equal(editorOpenCalls.length, 0)
+
+    // SQL DB creates .gitignore + v2 .dbstudio handoff and opens in DB Studio
+    const res = await worker.request('hub.openInDbStudio', {
+      projectPath: repoDir,
+      workspaceId: 'ws-handoff',
+      clusterId: 50,
+      resourceId: 4156,
+      engine: 'MySQL',
+      database: 'class_pro_server_test',
+      env: 'fat',
+      host: 'mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com',
+      port: 3476,
+      appName: 'bytello-class-mars-server',
+      instanceId: 51150
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.relativePath, '.orca/db-studio/class_pro_server_test-fat-r4156.dbstudio')
+    assert.equal(res.message, '已在 DB Studio 打开 class_pro_server_test')
+    assert.equal(editorOpenCalls.length, 1)
+    assert.deepEqual(editorOpenCalls[0], {
+      workspaceId: 'ws-handoff',
+      path: '.orca/db-studio/class_pro_server_test-fat-r4156.dbstudio'
+    })
+
+    const gitignore = await readFile(path.join(repoDir, '.orca', 'db-studio', '.gitignore'), 'utf8')
+    assert.equal(gitignore, '*\n')
+
+    const rawFile = await readFile(
+      path.join(repoDir, '.orca', 'db-studio', 'class_pro_server_test-fat-r4156.dbstudio'),
+      'utf8'
+    )
+    const parsed = JSON.parse(rawFile)
+    assert.deepEqual(parsed, {
+      version: 2,
+      dbKey: 'ccloud:50:4156:class_pro_server_test',
+      ccloudHandoff: {
+        version: 1,
+        source: 'ccloud-hub',
+        clusterId: 50,
+        resourceId: 4156,
+        resourceType: 'MySQL',
+        database: 'class_pro_server_test',
+        name: 'class_pro_server_test (fat)',
+        env: 'fat',
+        host: 'mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com',
+        port: 3476,
+        appName: 'bytello-class-mars-server',
+        instanceId: '51150',
+        requestedAt: fixedNow
+      }
+    })
+    assert.ok(!/password|secret|token/i.test(rawFile), 'Zero secrets persisted in .dbstudio file')
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})

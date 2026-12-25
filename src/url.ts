@@ -1,7 +1,13 @@
 // URL safety validation, relative URL resolution, Git remote normalization,
-// Apollo portal URL synthesis, verified CCloud Build Template / Task / Artifact URL builders,
-// and browser-safe DB endpoint formatting helpers (ZERO node:* imports).
-import type { AppDatabaseInfo, BuildArtifactKind } from './protocol.ts'
+// Apollo portal URL synthesis, verified CCloud Build Template / Task / Artifact / Pipeline URL builders,
+// environment & SQL guards, and browser-safe DB endpoint formatting helpers (ZERO node:* imports).
+import type {
+  AppDatabaseInfo,
+  BuildArtifactKind,
+  CCloudApp,
+  DatabaseEngine,
+  EnvCategory
+} from './protocol.ts'
 
 export function parseValidPort(raw: unknown): number | null {
   if (typeof raw === 'number') {
@@ -442,4 +448,189 @@ export function buildSuggestedCcloudRemoteCommand(host: string, repoPath: string
   const cleanHost = host.trim()
   const cleanPath = cleanRepoPath(repoPath) ?? repoPath.trim()
   return `git remote add ccloud git@${cleanHost}:${cleanPath}.git`
+}
+
+const PRO_ENV_EXACT = new Set(['pro', 'prod', 'production'])
+const PRO_ENV_PREFIX_RE = /^(?:pro|prod|production)(?:[-_.\s]|$)/i
+const CREATE_INDEX_RE = /\bcreate\s+(?:unique\s+|fulltext\s+|spatial\s+)?index\b/i
+const DB_CHANGE_ELIGIBLE_ENGINES = new Set<DatabaseEngine>(['MySQL', 'Oceanbase', 'PolarDB'])
+const DB_STUDIO_ELIGIBLE_ENGINES = new Set<DatabaseEngine>([
+  'MySQL',
+  'PolarDB',
+  'Oceanbase',
+  'EdgeMySQL',
+  'PostgreSQL'
+])
+const INTERNAL_CCLOUD_HOSTS = new Set(['ccloud.gz.cvte.cn'])
+const DEFAULT_CCLOUD_PROD_ORIGIN = 'http://ccloud.cvte.com'
+
+/**
+ * Strict PRO environment guard shared between UI and worker.
+ * Treats `envCategory === 'prod'` or any `pro`/`prod`/`production` envType/envName/displayName as PRO.
+ */
+export function isProEnvironment(app: {
+  envCategory?: EnvCategory | null
+  envType?: string | null
+  envName?: string | null
+  displayName?: string | null
+}): boolean {
+  if (app.envCategory === 'prod') return true
+  for (const candidate of [app.envType, app.envName, app.displayName]) {
+    const clean = candidate?.trim().toLowerCase() ?? ''
+    if (!clean) continue
+    if (PRO_ENV_EXACT.has(clean) || PRO_ENV_PREFIX_RE.test(clean)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Checks whether an app belongs to the internal cloud (e.g. cluster 50 / ccloud.gz.cvte.cn)
+ * where `local-debug-config` is supported for non-PRO environments.
+ */
+export function isInternalCloudApp(
+  app: Pick<CCloudApp, 'clusterId' | 'envCategory' | 'envType' | 'envName' | 'displayName' | 'appUrl'>
+): boolean {
+  if (isProEnvironment(app)) return false
+  if (app.appUrl) {
+    try {
+      const host = new URL(app.appUrl).hostname.toLowerCase()
+      return INTERNAL_CCLOUD_HOSTS.has(host)
+    } catch {
+      return false
+    }
+  }
+  return app.clusterId === 50
+}
+
+/**
+ * Eligible for `pipeline sql-audit` & `pipeline database-change`:
+ * ONLY MySQL, Oceanbase, PolarDB with valid positive clusterId and resourceId.
+ * Strictly excludes EdgeMySQL, Redis, PostgreSQL, RocketMQ.
+ */
+export function isEligibleDatabaseChangeRow(
+  db: Pick<AppDatabaseInfo, 'engine' | 'clusterId' | 'resourceId'>
+): boolean {
+  return (
+    DB_CHANGE_ELIGIBLE_ENGINES.has(db.engine) &&
+    Number.isInteger(db.clusterId) &&
+    db.clusterId > 0 &&
+    typeof db.resourceId === 'number' &&
+    Number.isInteger(db.resourceId) &&
+    db.resourceId > 0
+  )
+}
+
+/**
+ * Eligible for DB Studio `.dbstudio` handoff:
+ * SQL engines (`MySQL`, `PolarDB`, `Oceanbase`, `EdgeMySQL`, `PostgreSQL`)
+ * with valid positive clusterId and resourceId.
+ */
+export function isEligibleDbStudioRow(
+  db: Pick<AppDatabaseInfo, 'engine' | 'clusterId' | 'resourceId'>
+): boolean {
+  return (
+    DB_STUDIO_ELIGIBLE_ENGINES.has(db.engine) &&
+    Number.isInteger(db.clusterId) &&
+    db.clusterId > 0 &&
+    typeof db.resourceId === 'number' &&
+    Number.isInteger(db.resourceId) &&
+    db.resourceId > 0
+  )
+}
+
+/**
+ * Detects `CREATE [UNIQUE|FULLTEXT|SPATIAL] INDEX` in SQL text (ignoring line/block comments),
+ * which CCloud database-change rejects in favor of `ALTER TABLE ... ADD INDEX`.
+ */
+export function containsCreateIndexStatement(sql: string): boolean {
+  if (!sql) return false
+  const stripped = sql
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\r\n]*/g, ' ')
+    .replace(/#[^\r\n]*/g, ' ')
+  return CREATE_INDEX_RE.test(stripped)
+}
+
+/**
+ * Builds a validated http(s) URL for an L5 HTTP route from `hostName`, `requestPath`, and `ssl`.
+ */
+export function buildL5RouteUrl(
+  hostName: string | null | undefined,
+  requestPath: string | null | undefined,
+  ssl = false
+): string | null {
+  const cleanHost = hostName?.trim() || ''
+  if (!cleanHost || /[\s/\\:?&#]/.test(cleanHost) || CONTROL_CHARS_RE.test(cleanHost)) {
+    return null
+  }
+  const rawPath = requestPath?.trim() || '/'
+  if (CONTROL_CHARS_RE.test(rawPath)) return null
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const scheme = ssl ? 'https' : 'http'
+  return sanitizeExternalUrl(`${scheme}://${cleanHost}${normalizedPath}`)
+}
+
+/**
+ * Builds a verified CCloud Pipeline detail URL.
+ * Prefers server-returned `pipelineUrl` when valid http(s); otherwise uses verified SPA route
+ * `${origin}/coop/pipeline/detail/${pipelineId}` derived from `psdcloudId`.
+ */
+export function buildCCloudPipelineUrl(params: {
+  psdcloudId?: number | null
+  pipelineId: number
+  pipelineUrl?: string | null
+  ccloudOrigin?: string | null
+  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
+}): string | null {
+  const explicit = sanitizeExternalUrl(params.pipelineUrl)
+  if (explicit) return explicit
+
+  if (!Number.isInteger(params.pipelineId) || params.pipelineId <= 0) return null
+
+  let origin: string | null = null
+  if (params.psdcloudId && params.apps) {
+    const matched = params.apps.find((a) => a.clusterId === params.psdcloudId && a.appUrl)
+    if (matched?.appUrl) {
+      origin = extractUrlOrigin(matched.appUrl)
+    }
+  }
+  if (!origin) {
+    if (params.psdcloudId === 50) {
+      origin = DEFAULT_CCLOUD_BUILD_ORIGIN
+    } else if (params.psdcloudId && params.psdcloudId > 0) {
+      origin = extractUrlOrigin(params.ccloudOrigin) ?? DEFAULT_CCLOUD_PROD_ORIGIN
+    } else {
+      origin = extractUrlOrigin(params.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+    }
+  }
+
+  return sanitizeExternalUrl(`${origin}/coop/pipeline/detail/${params.pipelineId}`)
+}
+
+/**
+ * Sanitizes a single filename component for `.dbstudio` handoff files (no traversal, no control chars).
+ */
+export function sanitizeDbStudioFileSegment(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\.{2,}/g, '-')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 48)
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback
+  return cleaned
+}
+
+/**
+ * Builds the deterministic `.dbstudio` handoff filename:
+ * `<sanitized-db>-<env>-r<resourceId>.dbstudio`
+ */
+export function buildDbStudioFileName(database: string, env: string, resourceId: number): string {
+  const dbPart = sanitizeDbStudioFileSegment(database, 'db')
+  const envPart = sanitizeDbStudioFileSegment(env, 'env')
+  return `${dbPart}-${envPart}-r${resourceId}.dbstudio`
 }

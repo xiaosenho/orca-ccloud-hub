@@ -32,6 +32,9 @@
     },
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }
