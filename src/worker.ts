@@ -42,6 +42,7 @@ import {
   isPositiveIntId,
   mergeAppDatabases,
   probeCCloudCliEnvironment,
+  reconcileProjectDatabases,
   runCancelBuild,
   runCCloudConfigInit,
   runTriggerBuild,
@@ -671,7 +672,40 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           toFetch.push(app)
         }
 
+        const applyReconciliation = async (broadcast: boolean) => {
+          const reconciled = reconcileProjectDatabases({
+            apps: enrichedApps,
+            detailsByKey: resultDetails,
+            yamlResources: parsed.resources
+          })
+          const reconciledEntries = Object.entries(reconciled)
+          if (reconciledEntries.length === 0) return
+          for (const [k, updatedSummary] of reconciledEntries) {
+            resultDetails[k] = updatedSummary
+            if (!updatedSummary.error) {
+              detailsCache.set(updatedSummary)
+            }
+          }
+          await detailsCache.persist()
+          if (
+            broadcast &&
+            activeDetailsToken === input.requestToken &&
+            !batchAbort.signal.aborted
+          ) {
+            orca.panels.post(
+              'hub.detailsUpdated',
+              {
+                projectPath: canonical,
+                requestToken: input.requestToken,
+                details: reconciled
+              },
+              { panel: ctx.panel.id }
+            )
+          }
+        }
+
         if (toFetch.length === 0) {
+          await applyReconciliation(false)
           return {
             projectPath: canonical,
             requestToken: input.requestToken,
@@ -784,6 +818,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
         if (dirtyCache) {
           await detailsCache.persist()
+        }
+
+        if (!batchAbort.signal.aborted && !authInvalidated) {
+          await applyReconciliation(true)
         }
 
         const cancelled = batchAbort.signal.aborted && !authInvalidated
@@ -2048,7 +2086,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         !isEligibleDbStudioRow({
           engine: input.engine,
           clusterId: input.clusterId,
-          resourceId: input.resourceId
+          resourceId: input.resourceId,
+          identity: input.database
         })
       ) {
         return {
@@ -2169,10 +2208,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           database: cleanDb,
           name: `${cleanDb} (${cleanEnv})`,
           env: cleanEnv,
-          host: cleanHost,
-          port: validPort,
-          appName: cleanAppName,
-          instanceId: cleanInstanceId,
+          ...(cleanHost ? { host: cleanHost } : {}),
+          ...(validPort !== null ? { port: validPort } : {}),
+          ...(cleanAppName ? { appName: cleanAppName } : {}),
+          ...(cleanInstanceId ? { instanceId: cleanInstanceId } : {}),
           requestedAt: now()
         }
       }
@@ -2186,6 +2225,18 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           relativePath,
           message: '当前 Orca 宿主不支持 editor.open，无法自动跳转到 DB Studio'
         }
+      }
+
+      // Per Host API (`editor.open`): `workspace.open` focuses the target workspace when jumping
+      // from a manually selected project whose workspace is not currently focused.
+      if (
+        focusedWorkspaceId &&
+        targetWorkspace.id !== focusedWorkspaceId &&
+        orca.host.has('workspace.open')
+      ) {
+        await orca.host.call('workspace.open', {
+          workspaceId: targetWorkspace.id
+        })
       }
 
       await orca.host.call('editor.open', {

@@ -225,6 +225,7 @@ const pipelinesState = atom<PipelinesPanelState>({
 })
 const dbChangeDrawer = atom<DbChangeDrawerState | null>(null)
 const openingDbStudioKey = atom<string | null>(null)
+const dbStudioErrorByRow = atom<Record<string, string>>({})
 
 let panelSignal: AbortSignal | null = null
 let panelVisibleAtom: PanelContext['visible'] | null = null
@@ -590,6 +591,7 @@ async function loadSelectedProject(options?: {
       set(deployDrawer, null)
       set(localDebugDrawer, null)
       set(dbChangeDrawer, null)
+      set(dbStudioErrorByRow, {})
       set(routesOpenByApp, {})
       set(pipelinesSectionOpen, false)
       set(pipelinesState, {
@@ -2014,13 +2016,24 @@ async function handleOpenInDbStudio(app: CCloudApp, db: AppDatabaseInfo): Promis
   const dbKey = makeDbRowKey(app, db)
   if (read(openingDbStudioKey) === dbKey) return
   set(openingDbStudioKey, dbKey)
+  update(dbStudioErrorByRow, (prev) => {
+    if (!(dbKey in prev)) return prev
+    const next = { ...prev }
+    delete next[dbKey]
+    return next
+  })
+
+  const targetWorkspaceHint =
+    currentSnap.mode === 'manual'
+      ? (currentSnap.project.workspaceIds[0] ?? currentSnap.focusedWorkspaceId)
+      : currentSnap.focusedWorkspaceId
 
   try {
     const res = await plugin.request(
       'hub.openInDbStudio',
       {
         projectPath: currentSnap.project.path,
-        workspaceId: currentSnap.focusedWorkspaceId,
+        workspaceId: targetWorkspaceHint,
         clusterId: db.clusterId,
         resourceId: db.resourceId,
         engine: db.engine,
@@ -2034,10 +2047,15 @@ async function handleOpenInDbStudio(app: CCloudApp, db: AppDatabaseInfo): Promis
       { timeoutMs: 15_000 }
     )
     if (panelSignal?.aborted) return
+    if (!res.ok) {
+      update(dbStudioErrorByRow, (prev) => ({ ...prev, [dbKey]: res.message }))
+    }
     showNotice(res.ok ? 'success' : 'warning', res.message)
   } catch (err) {
     if (panelSignal?.aborted) return
-    showNotice('danger', `打开 DB Studio 失败: ${err instanceof Error ? err.message : String(err)}`)
+    const msg = `打开 DB Studio 失败: ${err instanceof Error ? err.message : String(err)}`
+    update(dbStudioErrorByRow, (prev) => ({ ...prev, [dbKey]: msg }))
+    showNotice('danger', msg)
   } finally {
     if (!panelSignal?.aborted && read(openingDbStudioKey) === dbKey) {
       set(openingDbStudioKey, null)
@@ -2101,6 +2119,7 @@ export function setup(ctx: PanelContext): () => void {
   })
   set(dbChangeDrawer, null)
   set(openingDbStudioKey, null)
+  set(dbStudioErrorByRow, {})
   runtimeInFlightKeys.clear()
   routesInFlightKeys.clear()
   clearDeployPollTimer()
@@ -3035,8 +3054,17 @@ function renderDatabaseRow(params: {
   cliReady: boolean
   activeDbChangeDrawer: DbChangeDrawerState | null
   openingStudioKey: string | null
+  dbStudioErrors: Record<string, string>
 }) {
-  const { app, envLabel, db, cliReady, activeDbChangeDrawer, openingStudioKey } = params
+  const {
+    app,
+    envLabel,
+    db,
+    cliReady,
+    activeDbChangeDrawer,
+    openingStudioKey,
+    dbStudioErrors
+  } = params
   const address = formatDatabaseAddress(db)
   const copyTarget = formatDatabaseCopyTarget(db)
   const copyTooltip = `复制完整地址: ${copyTarget}`
@@ -3045,6 +3073,7 @@ function renderDatabaseRow(params: {
   const canDbChange = isEligibleDatabaseChangeRow(db)
   const isChangeOpen = activeDbChangeDrawer?.dbRowKey === rowKey
   const isOpeningStudio = openingStudioKey === rowKey
+  const dbStudioErr = dbStudioErrors[rowKey] ?? null
 
   return (
     <Box key={rowKey} gap="xs" minWidth={0}>
@@ -3110,6 +3139,12 @@ function renderDatabaseRow(params: {
           </Button>
         ) : null}
       </Row>
+
+      {dbStudioErr ? (
+        <Text tone="danger" size="xs">
+          {dbStudioErr}
+        </Text>
+      ) : null}
 
       {isChangeOpen && activeDbChangeDrawer
         ? renderDbChangeDrawer(activeDbChangeDrawer, cliReady)
@@ -3446,6 +3481,7 @@ function renderEnvironmentDetail(params: {
   activeLocalDebugDrawer: LocalDebugDrawerState | null
   activeDbChangeDrawer: DbChangeDrawerState | null
   openingStudioKey: string | null
+  dbStudioErrors: Record<string, string>
   builtTags: readonly SessionBuiltTag[]
   isFetchingDetails: boolean
   cliReady: boolean
@@ -3465,6 +3501,7 @@ function renderEnvironmentDetail(params: {
     activeLocalDebugDrawer,
     activeDbChangeDrawer,
     openingStudioKey,
+    dbStudioErrors,
     builtTags,
     isFetchingDetails,
     cliReady,
@@ -3514,10 +3551,24 @@ function renderEnvironmentDetail(params: {
     <Box direction="row" gap="none" radius="sm" background="none" minWidth={0}>
       <Box width={3} background={envTone} radius="full" shrink={false} />
       <Box grow minWidth={0} paddingX="sm" paddingY="xs" gap="xs">
-        <Box minWidth={0}>
-          <Text muted size="xs" truncate>
-            {clusterSubtitle}
-          </Text>
+        <Box direction="row" align="center" gap="xs" minWidth={0}>
+          <Box grow minWidth={0}>
+            <Text muted size="xs" truncate>
+              {clusterSubtitle}
+            </Text>
+          </Box>
+          {app.appUrl ? (
+            <Box shrink={false}>
+              <IconButton
+                icon="copy"
+                label={`复制 ${app.appName} ${envLabel} 控制台链接`}
+                tooltip="复制控制台链接"
+                variant="ghost"
+                size="xs"
+                onPress={() => copyText(app.appUrl, `${envLabel} 控制台链接`)}
+              />
+            </Box>
+          ) : null}
         </Box>
 
         {/* Feature 1: Compact Runtime Health Pill */}
@@ -3566,6 +3617,7 @@ function renderEnvironmentDetail(params: {
           </Row>
         ) : null}
 
+        {/* Row 1: Primary external links (max 4 compact buttons, fits 300px–360px with zero right-edge clipping) */}
         <Row gap="xs" wrap align="center">
           {app.appUrl ? (
             <Button
@@ -3620,9 +3672,11 @@ function renderEnvironmentDetail(params: {
               APM
             </Button>
           ) : null}
+        </Row>
 
-          {/* Feature 1: Non-PRO One-Click Deploy Toggle (strictly hidden on PRO) */}
-          {!isPro ? (
+        {/* Row 2: Non-PRO operational actions (strictly hidden on PRO) */}
+        {!isPro ? (
+          <Row gap="xs" wrap align="center">
             <Button
               size="xs"
               variant={isDeployOpen ? 'solid' : 'outline'}
@@ -3634,34 +3688,22 @@ function renderEnvironmentDetail(params: {
             >
               部署
             </Button>
-          ) : null}
 
-          {/* Feature 2: Local Debug Routing Toggle (internal-cloud non-PRO ONLY) */}
-          {canLocalDebug ? (
-            <Button
-              size="xs"
-              variant={isDebugOpen ? 'solid' : 'outline'}
-              tone="neutral"
-              icon="plug"
-              disabled={!cliReady}
-              tooltip={cliReady ? '管理内网本地联调转发规则' : '请先安装并登录 ccloud-cli'}
-              onPress={() => handleToggleLocalDebugDrawer(app)}
-            >
-              联调
-            </Button>
-          ) : null}
-
-          {app.appUrl ? (
-            <IconButton
-              icon="copy"
-              label={`复制 ${app.appName} ${envLabel} 控制台链接`}
-              tooltip="复制控制台链接"
-              variant="ghost"
-              size="xs"
-              onPress={() => copyText(app.appUrl, `${envLabel} 控制台链接`)}
-            />
-          ) : null}
-        </Row>
+            {canLocalDebug ? (
+              <Button
+                size="xs"
+                variant={isDebugOpen ? 'solid' : 'outline'}
+                tone="neutral"
+                icon="plug"
+                disabled={!cliReady}
+                tooltip={cliReady ? '管理内网本地联调转发规则' : '请先安装并登录 ccloud-cli'}
+                onPress={() => handleToggleLocalDebugDrawer(app)}
+              >
+                联调
+              </Button>
+            ) : null}
+          </Row>
+        ) : null}
 
         {/* Inline Deploy Drawer (collapsed by default) */}
         {!isPro && isDeployOpen && activeDeployDrawer
@@ -3706,7 +3748,8 @@ function renderEnvironmentDetail(params: {
               db: primaryDb,
               cliReady,
               activeDbChangeDrawer,
-              openingStudioKey
+              openingStudioKey,
+              dbStudioErrors
             })}
             {collapsedDbs.length > 0 ? (
               <Collapsible title={`更多数据库 / 缓存 (${collapsedDbs.length})`}>
@@ -3718,7 +3761,8 @@ function renderEnvironmentDetail(params: {
                       db,
                       cliReady,
                       activeDbChangeDrawer,
-                      openingStudioKey
+                      openingStudioKey,
+                      dbStudioErrors
                     })
                   )}
                 </Stack>
@@ -3736,7 +3780,8 @@ function renderEnvironmentDetail(params: {
                     db,
                     cliReady,
                     activeDbChangeDrawer,
-                    openingStudioKey
+                    openingStudioKey,
+                    dbStudioErrors
                   })
                 )}
               </Stack>
@@ -3884,6 +3929,7 @@ function renderAppGroupBar(params: {
   activeLocalDebugDrawer: LocalDebugDrawerState | null
   activeDbChangeDrawer: DbChangeDrawerState | null
   openingStudioKey: string | null
+  dbStudioErrors: Record<string, string>
   builtTags: readonly SessionBuiltTag[]
   repoSharedApolloId: string | null
   isFetchingDetails: boolean
@@ -3903,6 +3949,7 @@ function renderAppGroupBar(params: {
     activeLocalDebugDrawer,
     activeDbChangeDrawer,
     openingStudioKey,
+    dbStudioErrors,
     builtTags,
     repoSharedApolloId,
     isFetchingDetails,
@@ -3928,6 +3975,13 @@ function renderAppGroupBar(params: {
     update(selectedEnvByGroup, (prev) => ({ ...prev, [group.key]: nextKey }))
     if (projectPath && cliReady) {
       void fetchRuntimeForApp(projectPath, app, false)
+      const existingDetail = detailsMap[nextKey]
+      if ((!existingDetail || existingDetail.error) && !read(loadingDetails)) {
+        const currentSnap = read(snapshot)
+        if (currentSnap && currentSnap.project?.path === projectPath) {
+          void triggerDetailsFetch(currentSnap, false)
+        }
+      }
     }
   }
 
@@ -3936,6 +3990,28 @@ function renderAppGroupBar(params: {
     const isActive = k === activeKey
     const label = group.envLabels.get(k) ?? formatBaseEnvLabel(app)
     const envTone = getEnvTone(app)
+    // Orca's Button component maps `accent`/`danger` to coloured styles while `success` renders neutral gray;
+    // wrap `success` (`dev`) pills in a green-tinted Box frame so `dev` stays unmistakably green in both states.
+    if (envTone === 'success') {
+      return (
+        <Box
+          key={k}
+          border="success"
+          background={isActive ? 'success' : 'none'}
+          radius="sm"
+          shrink={false}
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            tone="success"
+            onPress={() => selectEnv(app)}
+          >
+            {label}
+          </Button>
+        </Box>
+      )
+    }
     return (
       <Button
         key={k}
@@ -4014,6 +4090,7 @@ function renderAppGroupBar(params: {
         activeLocalDebugDrawer,
         activeDbChangeDrawer,
         openingStudioKey,
+        dbStudioErrors,
         builtTags,
         isFetchingDetails,
         cliReady,
@@ -4692,6 +4769,7 @@ export default function Panel() {
   const activeLocalDebugDrawer = read(localDebugDrawer)
   const activeDbChangeDrawer = read(dbChangeDrawer)
   const openingStudioKey = read(openingDbStudioKey)
+  const dbStudioErrors = read(dbStudioErrorByRow)
   const pipeSectionOpen = read(pipelinesSectionOpen)
   const pipeState = read(pipelinesState)
 
@@ -5045,6 +5123,7 @@ export default function Panel() {
                           activeLocalDebugDrawer,
                           activeDbChangeDrawer,
                           openingStudioKey,
+                          dbStudioErrors,
                           builtTags,
                           repoSharedApolloId: repoSharedApollo?.appId ?? null,
                           isFetchingDetails: isLoadingDet,

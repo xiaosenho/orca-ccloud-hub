@@ -7,6 +7,7 @@ import {
   CCLOUD_CLI_LOGIN_CMD,
   CCLOUD_CLI_NPM_CMD,
   CCLOUD_CLI_PNPM_CMD,
+  type CCloudApp,
   type CliEnvironmentStatus,
   type ProjectOption,
   type ProjectSnapshot
@@ -1143,6 +1144,135 @@ test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag d
   await view.press({ role: 'button', text: 'PRO · eur' })
   assert.equal(view.find({ role: 'button', text: '部署' }), null)
   assert.equal(view.find({ role: 'button', text: '联调' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('DB Studio handoff failure surfaces inline error under DB row and dev pill renders green Box border/background', async () => {
+  const devApp: CCloudApp = {
+    appId: 'app-dev-inline',
+    appName: 'encloud-courseware-bank-api_test',
+    clusterId: 50,
+    clusterName: '内网集群',
+    teamId: 't-inner',
+    teamName: 'EN-CLOUD',
+    projectId: 'p-1',
+    projectName: 'EN-cloud-cbank',
+    envName: 'dev',
+    envType: 'dev',
+    displayName: 'dev',
+    envCategory: 'test',
+    appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-inline',
+    databases: [
+      {
+        engine: 'MySQL',
+        name: 'resource_library',
+        identity: 'resource_library',
+        host: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com',
+        port: 3472,
+        clusterId: 50,
+        instanceId: 33624,
+        resourceId: 3142,
+        source: 'config'
+      }
+    ]
+  }
+  const fatApp: CCloudApp = {
+    ...devApp,
+    appId: 'app-fat-inline',
+    envName: 'fat',
+    envType: 'fat',
+    displayName: 'fat',
+    appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-fat-inline'
+  }
+  const snap: ProjectSnapshot = {
+    project: {
+      id: 'proj-cbank',
+      name: 'encloud-cbank',
+      path: '/tmp/encloud-cbank',
+      projectId: 'proj-cbank',
+      workspaceIds: ['ws-cbank'],
+      branch: 'main'
+    },
+    mode: 'auto',
+    focusedWorkspaceId: 'ws-cbank',
+    focusedBranch: 'main',
+    git: null,
+    ccloudStatus: 'ok',
+    ccloudError: null,
+    apps: [devApp, fatApp],
+    buildTemplates: [],
+    details: {
+      '50:app-dev-inline': {
+        appId: 'app-dev-inline',
+        clusterId: 50,
+        namespace: 'default',
+        clusterName: '内网集群',
+        appType: 'Java',
+        apolloAppId: 'en-cbank-server',
+        apolloSource: 'local',
+        apolloUrl: 'http://apollo.gz.cvte.cn/config.html?#/appid=en-cbank-server',
+        logSystemUrl: 'http://log.gz.cvte.cn/app-dev',
+        apmUrl: 'http://apm.gz.cvte.cn/app-dev',
+        containerMonitorUrl: null,
+        grafanaContainerMonitorUrl: null,
+        nginxAccessLogUrl: null,
+        databases: devApp.databases,
+        fetchedAt: 1700000000000,
+        fromCache: false,
+        error: null
+      }
+    },
+    templateDetails: {},
+    loadedAt: 1700000000000
+  }
+
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [snap.project!],
+        focusedWorkspaceId: 'ws-cbank',
+        focusedBranch: 'main',
+        cliStatus: readyEnv
+      },
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: snap.project!.path,
+        requestToken: 't',
+        cancelled: false,
+        details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: snap.project!.path,
+        requestToken: 't',
+        cancelled: false,
+        templateDetails: {},
+        cliStatus: readyEnv
+      },
+      'hub.getAppRuntime': { ok: true, runtime: null },
+      'hub.openInDbStudio': {
+        ok: false,
+        message: '当前 Orca 宿主不支持 editor.open，无法自动跳转到 DB Studio'
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  // Verify dev pill uses green (success) Box frame when active
+  const devBtn = view.find({ role: 'button', text: 'dev' })
+  assert.ok(devBtn)
+  assert.equal(devBtn.props.tone, 'success')
+  assert.equal(devBtn.props.variant, 'ghost')
+
+  // Clicking DB Studio when worker returns ok:false displays error inline under DB row AND in notice
+  await view.press({ role: 'button', text: 'DB Studio' })
+  const matches = view.findAll({
+    text: '当前 Orca 宿主不支持 editor.open，无法自动跳转到 DB Studio'
+  })
+  assert.ok(matches.length >= 2, 'Error must appear both in top Callout notice and inline under DB row')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

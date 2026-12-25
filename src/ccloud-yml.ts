@@ -94,7 +94,7 @@ const GENERIC_TOKENS = new Set([
   'offline'
 ])
 
-const KNOWN_ENV_SUFFIXES = new Set([
+export const KNOWN_ENV_SUFFIXES = new Set([
   'dev',
   'test',
   'test1',
@@ -524,7 +524,7 @@ export function matchAppForBuildTemplate(
   return best ? best.app : null
 }
 
-function expandAppEnvTokens(
+export function expandAppEnvTokens(
   app: Pick<CCloudApp, 'envName' | 'displayName' | 'envType'>
 ): Set<string> {
   const tokens = new Set<string>()
@@ -550,11 +550,43 @@ function expandAppEnvTokens(
   return tokens
 }
 
-function isLikelyFrontendAppName(appName: string): boolean {
+export function isLikelyFrontendAppName(appName: string): boolean {
   const trimmed = appName.trim()
   if (!trimmed) return false
   if (BACKEND_APP_HINT_RE.test(trimmed)) return false
   return FRONTEND_APP_SUFFIX_RE.test(trimmed)
+}
+
+/**
+ * Strips a trailing known environment suffix from a normalized DB identity slug
+ * (e.g. `class_pro_server_test` -> `class_pro_server`), keeping identities without an env suffix intact.
+ */
+export function stripDatabaseEnvSuffix(identity: string): string {
+  const norm = normalizeSlug(identity)
+  if (!norm) return ''
+  const parts = norm.split('_').filter(Boolean)
+  if (parts.length >= 2 && KNOWN_ENV_SUFFIXES.has(parts[parts.length - 1])) {
+    return parts.slice(0, -1).join('_')
+  }
+  return norm
+}
+
+/**
+ * Checks whether a database identity's trailing environment suffix (if any) is compatible
+ * with the target application's environment tokens.
+ */
+export function isDatabaseIdentityEnvCompatible(
+  identity: string,
+  appEnvTokens: ReadonlySet<string>
+): boolean {
+  const norm = normalizeSlug(identity)
+  if (!norm) return false
+  const parts = norm.split('_').filter(Boolean)
+  const trailing = parts[parts.length - 1] ?? ''
+  if (KNOWN_ENV_SUFFIXES.has(trailing) && !appEnvTokens.has(trailing)) {
+    return false
+  }
+  return true
 }
 
 function buildCandidateStems(inputs: Array<string | null | undefined>): {

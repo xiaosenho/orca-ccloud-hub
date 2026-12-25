@@ -22,6 +22,7 @@ import {
 } from './cache.ts'
 import {
   classifyBuildState,
+  DEFAULT_DEPENDENCIES_LOOKBACK_MS,
   detectImageRegistryErrorCode,
   findCCloudCliBinary,
   isValidBranchName,
@@ -35,6 +36,7 @@ import {
   parseObserveDependenciesOutput,
   parseSearchBuildTemplatesOutput,
   probeCCloudCliEnvironment,
+  reconcileProjectDatabases,
   runWithConcurrency
 } from './ccloud-cli.ts'
 import {
@@ -71,6 +73,7 @@ import {
   readLocalGitInfo
 } from './git.ts'
 import { buildLocalProjectCatalog, validateAllowedProjectPath } from './projects.ts'
+import type { AppComprehensiveSummary, AppDatabaseInfo } from './protocol.ts'
 import {
   ARTIFACTORY_HOME_URL,
   buildApolloUrlWithAppId,
@@ -1110,11 +1113,16 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     assert.equal(isEligibleDatabaseChangeRow({ engine: 'PostgreSQL', clusterId: 50, resourceId: 206 }), false)
     assert.equal(isEligibleDatabaseChangeRow({ engine: 'MySQL', clusterId: 50, resourceId: null }), false)
 
-    // Eligible for DB Studio: SQL engines (including EdgeMySQL & PostgreSQL), NOT Redis
+    // Eligible for DB Studio: SQL engines (including EdgeMySQL & PostgreSQL), NOT Redis or empty identity
     assert.equal(isEligibleDbStudioRow({ engine: 'MySQL', clusterId: 50, resourceId: 201 }), true)
     assert.equal(isEligibleDbStudioRow({ engine: 'EdgeMySQL', clusterId: 50, resourceId: 204 }), true)
     assert.equal(isEligibleDbStudioRow({ engine: 'PostgreSQL', clusterId: 50, resourceId: 206 }), true)
     assert.equal(isEligibleDbStudioRow({ engine: 'Redis', clusterId: 50, resourceId: 205 }), false)
+    assert.equal(
+      isEligibleDbStudioRow({ engine: 'MySQL', clusterId: 50, resourceId: 201, identity: '   ' }),
+      false
+    )
+    assert.equal(DEFAULT_DEPENDENCIES_LOOKBACK_MS, 7 * 24 * 60 * 60 * 1000)
 
     // CREATE INDEX warning
     assert.equal(containsCreateIndexStatement('CREATE INDEX idx_user ON t_user(uid);'), true)
@@ -1376,5 +1384,253 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     assert.equal(dbChangeCalls, 1, 'Must NEVER auto-retry on DATABASE_CHANGE_START_OUTCOME_UNKNOWN')
     assert.equal(unknownRes.outcome, 'outcome_unknown')
     await assert.rejects(() => access(dbChangeTmpFile), /ENOENT/)
+  })
+
+  test('reconcileProjectDatabases populates idle test/dev envs safely without PRO leak or env-suffix conflict', () => {
+    const mkDetail = (
+      clusterId: number,
+      appId: string,
+      databases: AppDatabaseInfo[]
+    ): AppComprehensiveSummary => ({
+      appId,
+      clusterId,
+      namespace: null,
+      clusterName: clusterId === 50 ? '内网集群' : '阿里云新集群',
+      appType: 'Java',
+      apolloAppId: 'en-cbank-server',
+      apolloSource: 'local',
+      apolloUrl: null,
+      logSystemUrl: null,
+      apmUrl: null,
+      containerMonitorUrl: null,
+      grafanaContainerMonitorUrl: null,
+      nginxAccessLogUrl: null,
+      databases,
+      fetchedAt: 1_700_000_000_000,
+      fromCache: false,
+      error: null
+    })
+
+    const yamlResources = [
+      {
+        engine: 'MySQL' as const,
+        clusterId: 50,
+        instanceId: 33624,
+        resourceId: 3142,
+        name: 'resource_library',
+        identity: 'resource_library',
+        masterHost: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com',
+        slaveHost: null,
+        port: 3472,
+        teamId: 'team-test'
+      },
+      {
+        engine: 'PolarDB' as const,
+        clusterId: 101,
+        instanceId: 57731,
+        resourceId: 4542,
+        name: 'resource_library',
+        identity: 'resource_library',
+        masterHost: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+        slaveHost: null,
+        port: 3306,
+        teamId: 'team-pro'
+      },
+      {
+        engine: 'MySQL' as const,
+        clusterId: 50,
+        instanceId: 85,
+        resourceId: 1386,
+        name: 'demo_db_dev',
+        identity: 'demo_db_dev',
+        masterHost: 'sr-dev-mysql8-master-2.sr.cvte.cn',
+        slaveHost: null,
+        port: null,
+        teamId: 'team-split'
+      },
+      {
+        engine: 'MySQL' as const,
+        clusterId: 50,
+        instanceId: 84,
+        resourceId: 1387,
+        name: 'demo_db_fat',
+        identity: 'demo_db_fat',
+        masterHost: 'sr-test-mysql8-3-master.sr.cvte.cn',
+        slaveHost: null,
+        port: null,
+        teamId: 'team-split'
+      }
+    ]
+
+    const apps = [
+      {
+        appId: 'api-dev',
+        appName: 'encloud-courseware-bank-api_test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-test',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'EN-cloud-cbank',
+        envName: 'dev',
+        envType: 'dev',
+        displayName: 'dev',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      },
+      {
+        appId: 'api-fat',
+        appName: 'encloud-courseware-bank-api_test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-test',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'EN-cloud-cbank',
+        envName: 'fat',
+        envType: 'fat',
+        displayName: 'fat',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      },
+      {
+        appId: 'sched-fatone',
+        appName: 'encloud-cbank-schedule-server-test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-test',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'EN-cloud-cbank',
+        envName: 'fatone',
+        envType: 'fat',
+        displayName: 'FATONE',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      },
+      {
+        appId: 'api-pro',
+        appName: 'encloud-cbank-api',
+        clusterId: 101,
+        clusterName: '阿里云新集群',
+        teamId: 'team-pro',
+        teamName: 'EN-Web',
+        projectId: 'p2',
+        projectName: 'EN-CBank',
+        envName: 'pro',
+        envType: 'pro',
+        displayName: 'pro',
+        envCategory: 'prod' as const,
+        appUrl: null,
+        databases: []
+      },
+      {
+        appId: 'frontend-dev',
+        appName: 'encloud-cbank-frontend',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-test',
+        teamName: 'EN-CLOUD',
+        projectId: 'p1',
+        projectName: 'EN-cloud-cbank',
+        envName: 'dev',
+        envType: 'dev',
+        displayName: 'dev',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      },
+      // Separate env-suffixed DBs on the same cluster: fat has demo_db_fat, dev MUST get demo_db_dev (never demo_db_fat)
+      {
+        appId: 'split-dev',
+        appName: 'split-service-test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-split',
+        teamName: 'SPLIT',
+        projectId: 'p3',
+        projectName: 'Split',
+        envName: 'dev',
+        envType: 'dev',
+        displayName: 'dev',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      },
+      {
+        appId: 'split-fat',
+        appName: 'split-service-test',
+        clusterId: 50,
+        clusterName: '内网集群',
+        teamId: 'team-split',
+        teamName: 'SPLIT',
+        projectId: 'p3',
+        projectName: 'Split',
+        envName: 'fat',
+        envType: 'fat',
+        displayName: 'fat',
+        envCategory: 'test' as const,
+        appUrl: null,
+        databases: []
+      }
+    ]
+
+    // Case 1: Only PRO observed resource_library (all cluster-50 test envs had 0 traffic) -> Tier 3 bridges via .ccloud.yml!
+    const reconciledFromProOnly = reconcileProjectDatabases({
+      apps: apps.slice(0, 5),
+      yamlResources,
+      detailsByKey: {
+        '50:api-dev': mkDetail(50, 'api-dev', []),
+        '50:api-fat': mkDetail(50, 'api-fat', []),
+        '50:sched-fatone': mkDetail(50, 'sched-fatone', []),
+        '101:api-pro': mkDetail(101, 'api-pro', [
+          {
+            engine: 'PolarDB',
+            name: 'resource_library',
+            identity: 'resource_library',
+            host: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+            port: 3306,
+            clusterId: 101,
+            instanceId: 57731,
+            resourceId: 4542,
+            source: 'apm'
+          }
+        ]),
+        '50:frontend-dev': mkDetail(50, 'frontend-dev', [])
+      }
+    })
+    assert.equal(reconciledFromProOnly['50:api-dev']?.databases[0]?.resourceId, 3142)
+    assert.equal(reconciledFromProOnly['50:api-dev']?.databases[0]?.clusterId, 50)
+    assert.equal(reconciledFromProOnly['50:api-dev']?.databases[0]?.engine, 'MySQL')
+    assert.equal(reconciledFromProOnly['50:sched-fatone']?.databases[0]?.resourceId, 3142)
+    assert.equal(reconciledFromProOnly['50:frontend-dev'], undefined, 'Frontend app must remain skipped')
+
+    // Case 2: Split env-suffixed DBs (`demo_db_fat` on fat -> `demo_db_dev` on dev, never copying `_fat` to `dev`)
+    const reconciledSplit = reconcileProjectDatabases({
+      apps: apps.slice(5),
+      yamlResources,
+      detailsByKey: {
+        '50:split-dev': mkDetail(50, 'split-dev', []),
+        '50:split-fat': mkDetail(50, 'split-fat', [
+          {
+            engine: 'MySQL',
+            name: 'demo_db_fat',
+            identity: 'demo_db_fat',
+            host: 'sr-test-mysql8-3-master.sr.cvte.cn',
+            port: null,
+            clusterId: 50,
+            instanceId: 84,
+            resourceId: 1387,
+            source: 'apm'
+          }
+        ])
+      }
+    })
+    assert.equal(reconciledSplit['50:split-dev']?.databases.length, 1)
+    assert.equal(reconciledSplit['50:split-dev']?.databases[0]?.identity, 'demo_db_dev')
+    assert.equal(reconciledSplit['50:split-dev']?.databases[0]?.resourceId, 1386)
   })
 })

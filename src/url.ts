@@ -525,11 +525,14 @@ export function isEligibleDatabaseChangeRow(
 /**
  * Eligible for DB Studio `.dbstudio` handoff:
  * SQL engines (`MySQL`, `PolarDB`, `Oceanbase`, `EdgeMySQL`, `PostgreSQL`)
- * with valid positive clusterId and resourceId.
+ * with valid positive clusterId, resourceId, and non-empty database identity when provided.
  */
 export function isEligibleDbStudioRow(
-  db: Pick<AppDatabaseInfo, 'engine' | 'clusterId' | 'resourceId'>
+  db: Pick<AppDatabaseInfo, 'engine' | 'clusterId' | 'resourceId'> & { identity?: string }
 ): boolean {
+  if (typeof db.identity === 'string' && !db.identity.trim()) {
+    return false
+  }
   return (
     DB_STUDIO_ELIGIBLE_ENGINES.has(db.engine) &&
     Number.isInteger(db.clusterId) &&

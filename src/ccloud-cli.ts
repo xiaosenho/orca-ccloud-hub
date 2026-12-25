@@ -9,11 +9,15 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   databaseEngineOrder,
+  expandAppEnvTokens,
   inferPortFromHost,
+  isDatabaseIdentityEnvCompatible,
+  isLikelyFrontendAppName,
   matchAppForBuildTemplate,
   normalizeDatabaseEngine,
   normalizeSlug,
   parseValidPort,
+  stripDatabaseEnvSuffix,
   type CCloudYamlResource
 } from './ccloud-yml.ts'
 import type {
@@ -48,7 +52,7 @@ export const DEFAULT_BUILD_ACTION_TIMEOUT_MS = 30_000
 export const DEFAULT_PROBE_TIMEOUT_MS = 8_000
 export const DEFAULT_CONFIG_INIT_TIMEOUT_MS = 60_000
 export const DEFAULT_CONCURRENCY = 2
-export const DEFAULT_DEPENDENCIES_LOOKBACK_MS = 6 * 60 * 60 * 1000 // 6 hours
+export const DEFAULT_DEPENDENCIES_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000 // 7 days (captures low-traffic dev/fat/test envs)
 
 export const SAFE_APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
@@ -717,6 +721,295 @@ export function mergeAppDatabases(params: {
       return a.identity.localeCompare(b.identity)
     })
     .slice(0, 8)
+}
+
+const RECONCILE_APP_ENV_SUFFIX_RE =
+  /(?:[-_](?:test|dev|fat|fatone|uat|sit|pre|pro|prod|staging))+$/i
+
+function reconcileServiceKey(appName: string): string {
+  const trimmed = appName.trim()
+  const stripped = trimmed.replace(RECONCILE_APP_ENV_SUFFIX_RE, '').trim()
+  return (stripped || trimmed).toLowerCase()
+}
+
+function makeDbReconcileKey(db: Pick<AppDatabaseInfo, 'engine' | 'identity' | 'instanceId' | 'host'>): string {
+  return `${db.engine}|${db.identity.toLowerCase()}|${db.instanceId ?? (db.host ?? '').toLowerCase()}`
+}
+
+function isSqlDb(db: Pick<AppDatabaseInfo, 'engine'>): boolean {
+  return db.engine !== 'Redis'
+}
+
+function yamlResourceToAppDatabase(resource: CCloudYamlResource): AppDatabaseInfo {
+  const host = resource.masterHost ?? resource.slaveHost
+  const port = resource.port ?? inferPortFromHost(host, resource.engine)
+  return {
+    engine: resource.engine,
+    name: resource.name,
+    identity: resource.identity,
+    host,
+    port,
+    clusterId: resource.clusterId,
+    instanceId: resource.instanceId,
+    resourceId: resource.resourceId,
+    source: 'config'
+  }
+}
+
+function resolveYamlSqlForAppByIdentities(params: {
+  app: Pick<CCloudApp, 'clusterId' | 'teamId' | 'envName' | 'displayName' | 'envType'>
+  exactIdentities: ReadonlySet<string>
+  baseIdentities: ReadonlySet<string>
+  yamlResources: readonly CCloudYamlResource[]
+}): AppDatabaseInfo[] {
+  const { app, exactIdentities, baseIdentities, yamlResources } = params
+  if (exactIdentities.size === 0 && baseIdentities.size === 0) return []
+
+  const appEnvTokens = expandAppEnvTokens(app)
+  const sameClusterSql = yamlResources.filter((r) => {
+    if (r.engine === 'Redis') return false
+    if (r.clusterId !== app.clusterId) return false
+    if (app.teamId && r.teamId && app.teamId !== r.teamId) return false
+    return isDatabaseIdentityEnvCompatible(r.identity, appEnvTokens)
+  })
+
+  // Deduplicate by normalized identity when multiple cluster entries share one DB schema
+  // (e.g. legacy MySQL + newer PolarDB), preferring exact identity match, then newer resourceId.
+  const bestByIdentity = new Map<
+    string,
+    { resource: CCloudYamlResource; exact: boolean; envMatched: boolean }
+  >()
+
+  for (const res of sameClusterSql) {
+    const idNorm = normalizeSlug(res.identity)
+    const baseNorm = stripDatabaseEnvSuffix(res.identity)
+    if (!idNorm) continue
+    const isExact = exactIdentities.has(idNorm)
+    const isBase = baseNorm ? baseIdentities.has(baseNorm) : false
+    if (!isExact && !isBase) continue
+
+    const parts = idNorm.split('_').filter(Boolean)
+    const envMatched = parts.length >= 2 && appEnvTokens.has(parts[parts.length - 1])
+    const prev = bestByIdentity.get(idNorm)
+    if (!prev) {
+      bestByIdentity.set(idNorm, { resource: res, exact: isExact, envMatched })
+      continue
+    }
+    const curScore =
+      (isExact ? 1000 : 0) +
+      (envMatched ? 100 : 0) +
+      (res.engine === 'PolarDB' ? 20 : res.engine === 'Oceanbase' ? 15 : 10) +
+      (res.resourceId ?? 0) / 1_000_000
+    const prevScore =
+      (prev.exact ? 1000 : 0) +
+      (prev.envMatched ? 100 : 0) +
+      (prev.resource.engine === 'PolarDB' ? 20 : prev.resource.engine === 'Oceanbase' ? 15 : 10) +
+      (prev.resource.resourceId ?? 0) / 1_000_000
+    if (curScore > prevScore) {
+      bestByIdentity.set(idNorm, { resource: res, exact: isExact, envMatched })
+    }
+  }
+
+  return [...bestByIdentity.values()]
+    .map((x) => yamlResourceToAppDatabase(x.resource))
+    .sort((a, b) => {
+      const engDiff = databaseEngineOrder(a.engine) - databaseEngineOrder(b.engine)
+      if (engDiff !== 0) return engDiff
+      return a.identity.localeCompare(b.identity)
+    })
+    .slice(0, 6)
+}
+
+/**
+ * Pure, read-only project-wide database reconciliation (0 CLI calls):
+ * When a low-traffic / idle environment (such as `dev` or `fatone` sharing cluster 50 with `fat`)
+ * has no APM dependencies of its own, safely resolves its databases without ever leaking PRO
+ * endpoints into non-PRO apps or conflicting environment suffixes:
+ *   1. Same logical service + same `(clusterId, teamId)` + same `envCategory` sibling DBs
+ *   2. Same repo + same `(clusterId, teamId)` + same `envCategory` sibling SQL DBs
+ *   3. Cross-environment DB identity bridge strictly resolved against `.ccloud.yml` within the
+ *      target app's OWN `(clusterId, teamId)` and environment suffix rules.
+ *
+ * Returns a map of `detailKey -> updated AppComprehensiveSummary` for entries whose `databases` changed.
+ */
+export function reconcileProjectDatabases(params: {
+  apps: readonly CCloudApp[]
+  detailsByKey: Readonly<Record<string, AppComprehensiveSummary>>
+  yamlResources: readonly CCloudYamlResource[]
+}): Record<string, AppComprehensiveSummary> {
+  const { apps, detailsByKey, yamlResources } = params
+  if (apps.length === 0) return {}
+
+  const keyFor = (app: Pick<CCloudApp, 'clusterId' | 'appId'>) => `${app.clusterId}:${app.appId}`
+  const currentDbsByKey = new Map<string, AppDatabaseInfo[]>()
+  for (const app of apps) {
+    const key = keyFor(app)
+    const detail = detailsByKey[key]
+    currentDbsByKey.set(key, detail ? [...detail.databases] : [...app.databases])
+  }
+
+  const collectCompatibleSiblingDbs = (
+    targetApp: CCloudApp,
+    siblings: readonly CCloudApp[],
+    options: { includeRedis: boolean; requireResourceIdForSql: boolean }
+  ): AppDatabaseInfo[] => {
+    const targetEnvTokens = expandAppEnvTokens(targetApp)
+    const collected = new Map<string, AppDatabaseInfo>()
+    const mismatchedBases = new Set<string>()
+
+    for (const sib of siblings) {
+      const sibDbs = currentDbsByKey.get(keyFor(sib)) ?? []
+      for (const db of sibDbs) {
+        if (!options.includeRedis && !isSqlDb(db)) continue
+        if (db.clusterId !== targetApp.clusterId) continue
+        if (isSqlDb(db) && options.requireResourceIdForSql && !db.resourceId) continue
+
+        if (isSqlDb(db)) {
+          if (!isDatabaseIdentityEnvCompatible(db.identity, targetEnvTokens)) {
+            const base = stripDatabaseEnvSuffix(db.identity)
+            if (base) mismatchedBases.add(base)
+            continue
+          }
+        }
+
+        const k = makeDbReconcileKey(db)
+        if (!collected.has(k)) {
+          collected.set(k, {
+            ...db,
+            source: db.resourceId ? 'config' : db.source
+          })
+        }
+      }
+    }
+
+    // If a sibling had an env-suffixed DB (e.g. `foo_fat`), check if `.ccloud.yml` has target's own variant (`foo_dev`).
+    if (mismatchedBases.size > 0) {
+      const envMatched = resolveYamlSqlForAppByIdentities({
+        app: targetApp,
+        exactIdentities: new Set<string>(),
+        baseIdentities: mismatchedBases,
+        yamlResources
+      })
+      for (const db of envMatched) {
+        const k = makeDbReconcileKey(db)
+        if (!collected.has(k)) {
+          collected.set(k, db)
+        }
+      }
+    }
+
+    return [...collected.values()]
+  }
+
+  // Collect all observed SQL identities across the whole repo for Tier 3 `.ccloud.yml` bridging.
+  const repoExactSqlIdentities = new Set<string>()
+  const repoBaseSqlIdentities = new Set<string>()
+  for (const app of apps) {
+    const dbs = currentDbsByKey.get(keyFor(app)) ?? []
+    for (const db of dbs) {
+      if (!isSqlDb(db)) continue
+      const norm = normalizeSlug(db.identity)
+      if (!norm) continue
+      repoExactSqlIdentities.add(norm)
+      const base = stripDatabaseEnvSuffix(db.identity)
+      if (base) repoBaseSqlIdentities.add(base)
+    }
+  }
+
+  const updated: Record<string, AppComprehensiveSummary> = {}
+
+  for (const app of apps) {
+    if (isLikelyFrontendAppName(app.appName)) continue
+    const key = keyFor(app)
+    const detail = detailsByKey[key]
+    if (!detail) continue
+
+    const existing = currentDbsByKey.get(key) ?? []
+    const existingSql = existing.filter(isSqlDb)
+    const existingRedis = existing.filter((d) => !isSqlDb(d))
+
+    if (existingSql.length > 0 && existingRedis.length > 0) continue
+
+    const svcKey = reconcileServiceKey(app.appName)
+    const sameClusterSiblings = apps.filter(
+      (other) =>
+        keyFor(other) !== key &&
+        other.clusterId === app.clusterId &&
+        other.envCategory === app.envCategory &&
+        (!app.teamId || !other.teamId || app.teamId === other.teamId)
+    )
+    const sameServiceSiblings = sameClusterSiblings.filter(
+      (other) => reconcileServiceKey(other.appName) === svcKey
+    )
+
+    const additions = new Map<string, AppDatabaseInfo>()
+    for (const db of existing) {
+      additions.set(makeDbReconcileKey(db), db)
+    }
+
+    let hasSql = existingSql.length > 0
+    let hasRedis = existingRedis.length > 0
+
+    // Tier 1: Same logical service + same (clusterId, teamId, envCategory)
+    if (sameServiceSiblings.length > 0 && (!hasSql || !hasRedis)) {
+      const tier1 = collectCompatibleSiblingDbs(app, sameServiceSiblings, {
+        includeRedis: !hasRedis,
+        requireResourceIdForSql: false
+      })
+      for (const db of tier1) {
+        if (isSqlDb(db) && hasSql) continue
+        if (!isSqlDb(db) && hasRedis) continue
+        additions.set(makeDbReconcileKey(db), db)
+      }
+      hasSql = [...additions.values()].some(isSqlDb)
+      hasRedis = [...additions.values()].some((d) => !isSqlDb(d))
+    }
+
+    // Tier 2: Same repo + same (clusterId, teamId, envCategory) SQL DBs (with valid resourceId)
+    if (!hasSql && sameClusterSiblings.length > 0) {
+      const tier2 = collectCompatibleSiblingDbs(app, sameClusterSiblings, {
+        includeRedis: false,
+        requireResourceIdForSql: true
+      })
+      for (const db of tier2) {
+        additions.set(makeDbReconcileKey(db), db)
+      }
+      hasSql = [...additions.values()].some(isSqlDb)
+    }
+
+    // Tier 3: Cross-env DB identity bridge strictly via `.ccloud.yml` under target's OWN (clusterId, teamId)
+    if (!hasSql && (repoExactSqlIdentities.size > 0 || repoBaseSqlIdentities.size > 0)) {
+      const tier3 = resolveYamlSqlForAppByIdentities({
+        app,
+        exactIdentities: repoExactSqlIdentities,
+        baseIdentities: repoBaseSqlIdentities,
+        yamlResources
+      })
+      for (const db of tier3) {
+        additions.set(makeDbReconcileKey(db), db)
+      }
+    }
+
+    const nextList = [...additions.values()]
+      .sort((a, b) => {
+        const engDiff = databaseEngineOrder(a.engine) - databaseEngineOrder(b.engine)
+        if (engDiff !== 0) return engDiff
+        const srcScore = (s: AppDatabaseInfo['source']) => (s === 'both' ? 0 : s === 'apm' ? 1 : 2)
+        const srcDiff = srcScore(a.source) - srcScore(b.source)
+        if (srcDiff !== 0) return srcDiff
+        return a.identity.localeCompare(b.identity)
+      })
+      .slice(0, 8)
+
+    if (nextList.length > existing.length) {
+      updated[key] = {
+        ...detail,
+        databases: nextList
+      }
+    }
+  }
+
+  return updated
 }
 
 /**

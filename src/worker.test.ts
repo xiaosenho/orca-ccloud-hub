@@ -1416,6 +1416,128 @@ test('Feature 6: hub.openInDbStudio creates .gitignore, writes exact v2 .dbstudi
     })
     assert.ok(!/password|secret|token/i.test(rawFile), 'Zero secrets persisted in .dbstudio file')
 
+    // Optional fields omitted cleanly when null/empty (no `port: null` or `host: ""` in ccloudHandoff)
+    const minimalRes = await worker.request('hub.openInDbStudio', {
+      projectPath: repoDir,
+      workspaceId: 'ws-handoff',
+      clusterId: 50,
+      resourceId: 4158,
+      engine: 'MySQL',
+      database: 'minimal_db',
+      env: 'dev',
+      host: null,
+      port: null,
+      appName: '',
+      instanceId: null
+    })
+    assert.equal(minimalRes.ok, true)
+    const minimalParsed = JSON.parse(
+      await readFile(path.join(repoDir, '.orca', 'db-studio', 'minimal_db-dev-r4158.dbstudio'), 'utf8')
+    )
+    assert.equal('host' in minimalParsed.ccloudHandoff, false)
+    assert.equal('port' in minimalParsed.ccloudHandoff, false)
+    assert.equal('appName' in minimalParsed.ccloudHandoff, false)
+    assert.equal('instanceId' in minimalParsed.ccloudHandoff, false)
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Feature 6b: hub.openInDbStudio focuses target workspace via workspace.open when jumping across workspaces', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-cross-ws-'))
+  try {
+    const repoA = await createTempRepo(tmp, 'repo-a', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/repo-a.git\n`
+    })
+    const repoB = await createTempRepo(tmp, 'repo-b', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/repo-b.git\n`
+    })
+
+    const callOrder: string[] = []
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [
+            { id: 'pa', name: 'repo-a', kind: 'git', hostId: 'local', path: repoA },
+            { id: 'pb', name: 'repo-b', kind: 'git', hostId: 'local', path: repoB }
+          ],
+          truncated: false
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-a',
+              kind: 'worktree',
+              name: 'main',
+              project: 'repo-a',
+              projectId: 'pa',
+              path: repoA,
+              branch: 'main',
+              hostId: 'local'
+            },
+            {
+              id: 'ws-b',
+              kind: 'worktree',
+              name: 'main',
+              project: 'repo-b',
+              projectId: 'pb',
+              path: repoB,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'repo-a',
+          terminals: []
+        },
+        'workspace.open': (params: { workspaceId: string }) => {
+          callOrder.push(`workspace.open:${params.workspaceId}`)
+          return { opened: true as const }
+        },
+        'editor.open': (params: { workspaceId: string; path: string }) => {
+          callOrder.push(`editor.open:${params.workspaceId}:${params.path}`)
+          return { opened: true as const }
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => null,
+            now: () => 1_798_200_000_000
+          })
+        }
+      },
+      { host }
+    )
+
+    const res = await worker.request('hub.openInDbStudio', {
+      projectPath: repoB,
+      workspaceId: 'ws-a', // stale focused workspace hint — worker resolves ws-b and focuses it!
+      clusterId: 50,
+      resourceId: 3142,
+      engine: 'MySQL',
+      database: 'resource_library',
+      env: 'fat',
+      host: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com',
+      port: 3472,
+      appName: 'encloud-courseware-bank-api_test',
+      instanceId: 33624
+    })
+    assert.equal(res.ok, true)
+    assert.deepEqual(callOrder, [
+      'workspace.open:ws-b',
+      'editor.open:ws-b:.orca/db-studio/resource_library-fat-r3142.dbstudio'
+    ])
+
     await worker.deactivate()
   } finally {
     await rm(tmp, { recursive: true, force: true })
