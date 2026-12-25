@@ -3,9 +3,9 @@
   "id": "ccloud-hub",
   "name": "CCloud Hub",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Quickly jump to CCloud consoles (dev/fat/pro), Apollo configs, GitLab repos, logs and APM from your Orca workspaces.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.259"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,13 +15,16 @@
       {
         "id": "ccloud-hub",
         "title": "CCloud Hub",
-        "icon": "blocks",
+        "icon": "cloud",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
     ]
   },
   "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
     {
       "kind": "storage:own"
     }
