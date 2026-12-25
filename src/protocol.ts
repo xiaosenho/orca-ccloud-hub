@@ -52,10 +52,38 @@ export type GitRepoInfo = {
 
 export type EnvCategory = 'test' | 'prod'
 
+export type DatabaseEngine =
+  | 'MySQL'
+  | 'PolarDB'
+  | 'Oceanbase'
+  | 'EdgeMySQL'
+  | 'PostgreSQL'
+  | 'Redis'
+
+export type AppDatabaseInfo = {
+  engine: DatabaseEngine
+  /** Human-readable name from .ccloud.yml or DB schema name. */
+  name: string
+  /** DB schema name or Redis key prefix identity. */
+  identity: string
+  /** Hostname only (never credentials or passwords). */
+  host: string | null
+  clusterId: number
+  instanceId: number | null
+  resourceId: number | null
+  /** Verified CCloud FastQuery console URL (strictly http: or https:). */
+  fastQueryUrl: string | null
+  /** True when fastQueryUrl pre-selects this exact DB resource in CCloud FastQuery. */
+  exactDeepLink: boolean
+  /** Discovery source: pure-fs .ccloud.yml, APM observe dependencies, or both. */
+  source: 'config' | 'apm' | 'both'
+}
+
 export type CCloudApp = {
   appId: string
   appName: string
   clusterId: number
+  clusterName: string | null
   teamId: string | null
   teamName: string | null
   projectId: string | null
@@ -65,20 +93,30 @@ export type CCloudApp = {
   displayName: string
   envCategory: EnvCategory
   appUrl: string | null
+  /** Pure-fs matched database/cache resources from .ccloud.yml (0 CLI spawns). */
+  databases: AppDatabaseInfo[]
 }
 
 export type CCloudConfigStatus = 'ok' | 'missing' | 'empty' | 'error'
 
+export type ApolloIdSource = 'env' | 'local' | 'ccloud'
+
 export type AppComprehensiveSummary = {
   appId: string
   clusterId: number
+  namespace: string | null
+  clusterName: string | null
+  appType: string | null
   apolloAppId: string | null
+  apolloSource: ApolloIdSource | null
   apolloUrl: string | null
   logSystemUrl: string | null
   apmUrl: string | null
   containerMonitorUrl: string | null
   grafanaContainerMonitorUrl: string | null
   nginxAccessLogUrl: string | null
+  /** Merged DB/cache resources (.ccloud.yml + APM observe dependencies). */
+  databases: AppDatabaseInfo[]
   fetchedAt: number
   fromCache: boolean
   error: string | null

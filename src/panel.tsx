@@ -1,4 +1,6 @@
 // CCloud Hub sidebar panel (native Orca components UI — zero DOM, zero MutationObserver).
+// Groups deployments into one clean bar per logical application, then distinguishes environments
+// (test vs prod, regions/clusters/namespaces) with per-environment DB info & verified FastQuery links.
 import {
   atom,
   Badge,
@@ -23,11 +25,13 @@ import {
   Spinner,
   Stack,
   Text,
+  update,
   type PanelContext,
   type Tone
 } from 'orca'
 import type {
   AppComprehensiveSummary,
+  AppDatabaseInfo,
   CCloudApp,
   CliEnvironmentStatus,
   LoadProjectInput,
@@ -43,6 +47,9 @@ const PNPM_INSTALL_CMD =
   'pnpm add -g @cvte/ccloud-cli@latest --@cvte:registry=https://artifactory.gz.cvte.cn/artifactory/api/npm/npm-local/'
 const AUTH_LOGIN_CMD = 'ccloud-cli auth login'
 
+const PROD_GENERIC_ENV_NAMES = new Set(['pro', 'prod', 'production'])
+const APP_ENV_SUFFIX_RE = /[-_](?:test|dev|fat|fatone|sit|uat|pre|pro|prod)$/i
+
 type EnvFilter = 'all' | 'test' | 'prod'
 type StatusNotice = { tone: Tone; text: string }
 
@@ -51,6 +58,7 @@ const selectedProjectValue = atom<string>('ccloud-hub:selected-project', AUTO_VA
 })
 const envFilter = atom<EnvFilter>('ccloud-hub:env-filter', 'all', { persist: 'plugin' })
 const searchQuery = atom<string>('')
+const selectedEnvByGroup = atom<Record<string, string>>({})
 const projects = atom<ProjectOption[]>([])
 const snapshot = atom<ProjectSnapshot | null>(null)
 const cliStatus = atom<CliEnvironmentStatus | null>(null)
@@ -135,7 +143,10 @@ function hasUncachedApps(snap: ProjectSnapshot): boolean {
   })
 }
 
-async function triggerDetailsFetch(snap: ProjectSnapshot | null, forceRefresh = false): Promise<void> {
+async function triggerDetailsFetch(
+  snap: ProjectSnapshot | null,
+  forceRefresh = false
+): Promise<void> {
   if (!snap || !snap.project || snap.apps.length === 0) {
     abortInFlightDetails()
     return
@@ -184,7 +195,7 @@ async function triggerDetailsFetch(snap: ProjectSnapshot | null, forceRefresh = 
       })
     }
     if (forceRefresh) {
-      showNotice('success', '已刷新 Apollo / 日志 / APM 入口')
+      showNotice('success', '已刷新 Apollo / 日志 / APM / 数据库入口')
     }
   } catch {
     // Aborted or failed; ignore stale abort errors.
@@ -248,10 +259,14 @@ async function loadSelectedProject(options?: {
         lastWorkspaceKey = lastLoadedAutoKey
       }
     }
+    const prevProjectPath = read(snapshot)?.project?.path
+    if (prevProjectPath !== snap.project?.path) {
+      set(selectedEnvByGroup, {})
+    }
     set(snapshot, snap)
     set(loadingProject, false)
 
-    // Asynchronously enrich with Apollo / Log / APM when CLI is ready.
+    // Asynchronously enrich with Apollo / Log / APM / DB dependencies when CLI is ready.
     void triggerDetailsFetch(snap, false)
   } catch (err) {
     if (panelSignal?.aborted || seq !== projectLoadSeq) return
@@ -433,6 +448,148 @@ function cliStatusBadge(env: CliEnvironmentStatus | null, checking: boolean): {
   return { tone: 'danger', label: 'CLI 异常' }
 }
 
+/**
+ * Formats a concise, human-readable environment label so distinct PRO deployments
+ * (e.g. `eur`, `eurInner`, `sgp`, `usa`) never collapse into identical `PRO` labels.
+ */
+export function formatBaseEnvLabel(app: CCloudApp): string {
+  const display = app.displayName?.trim() || app.envName?.trim() || app.envType
+  if (app.envCategory === 'prod') {
+    if (display && !PROD_GENERIC_ENV_NAMES.has(display.toLowerCase())) {
+      return `PRO · ${display}`
+    }
+    if (app.envName && !PROD_GENERIC_ENV_NAMES.has(app.envName.toLowerCase())) {
+      return `PRO · ${app.envName}`
+    }
+    return 'PRO'
+  }
+  return display
+}
+
+/**
+ * Builds unique environment labels across sibling deployments in the same app group,
+ * falling back to cluster name/ID, envName, namespace, or short appId when duplicates exist.
+ */
+export function buildUniqueEnvLabels(
+  apps: readonly CCloudApp[],
+  detailsMap: Record<string, AppComprehensiveSummary>
+): Map<string, string> {
+  const baseLabels = new Map<string, string>()
+  const counts = new Map<string, number>()
+
+  for (const app of apps) {
+    const key = detailKey(app.clusterId, app.appId)
+    const label = formatBaseEnvLabel(app)
+    baseLabels.set(key, label)
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+
+  const finalLabels = new Map<string, string>()
+  const used = new Map<string, number>()
+
+  for (const app of apps) {
+    const key = detailKey(app.clusterId, app.appId)
+    const base = baseLabels.get(key) ?? formatBaseEnvLabel(app)
+    let candidate = base
+
+    if ((counts.get(base) ?? 0) > 1) {
+      const detail = detailsMap[key]
+      const clusterTag = detail?.clusterName ?? app.clusterName ?? `C${app.clusterId}`
+      const nsTag = detail?.namespace?.split('-').pop()
+      candidate = `${base} · ${clusterTag}`
+      if ((used.get(candidate) ?? 0) > 0 && nsTag) {
+        candidate = `${base} · ${nsTag}`
+      }
+      if ((used.get(candidate) ?? 0) > 0) {
+        candidate = `${base} · #${app.appId.slice(0, 6)}`
+      }
+    }
+
+    used.set(candidate, (used.get(candidate) ?? 0) + 1)
+    finalLabels.set(key, candidate)
+  }
+
+  return finalLabels
+}
+
+/**
+ * Normalizes a CCloud `appName` into a logical application group key (stripping trailing
+ * `-test` / `_test` / `-dev` / `-fat` suffixes) so environments of the same service live in one bar.
+ */
+export function deriveLogicalAppKey(appName: string): string {
+  const trimmed = appName.trim()
+  const stripped = trimmed.replace(APP_ENV_SUFFIX_RE, '').trim()
+  return (stripped || trimmed).toLowerCase()
+}
+
+export type AppGroup = {
+  key: string
+  title: string
+  apps: CCloudApp[]
+  testApps: CCloudApp[]
+  prodApps: CCloudApp[]
+  sharedApolloAppId: string | null
+  envLabels: Map<string, string>
+}
+
+export function groupAppsByLogicalService(
+  apps: readonly CCloudApp[],
+  detailsMap: Record<string, AppComprehensiveSummary>
+): AppGroup[] {
+  const buckets = new Map<string, CCloudApp[]>()
+  for (const app of apps) {
+    const key = deriveLogicalAppKey(app.appName)
+    const list = buckets.get(key)
+    if (list) list.push(app)
+    else buckets.set(key, [app])
+  }
+
+  const groups: AppGroup[] = []
+  for (const [key, groupApps] of buckets.entries()) {
+    // Prefer a clean non-env-suffixed appName as the bar's display title.
+    const cleanNamed = groupApps.find((a) => !APP_ENV_SUFFIX_RE.test(a.appName))
+    const fallbackTitle = groupApps[0].appName.replace(APP_ENV_SUFFIX_RE, '').trim() || groupApps[0].appName
+    const title = cleanNamed?.appName ?? fallbackTitle
+
+    const testApps = groupApps.filter((a) => a.envCategory === 'test')
+    const prodApps = groupApps.filter((a) => a.envCategory === 'prod')
+
+    const apolloIds = new Set<string>()
+    let missingApolloCount = 0
+    for (const app of groupApps) {
+      const id = detailsMap[detailKey(app.clusterId, app.appId)]?.apolloAppId
+      if (id) apolloIds.add(id)
+      else missingApolloCount++
+    }
+    // Surface Apollo ID once at the group header when every loaded env in the bar shares it.
+    const sharedApolloAppId =
+      apolloIds.size === 1 && missingApolloCount === 0 ? [...apolloIds][0] : null
+
+    groups.push({
+      key,
+      title,
+      apps: [...testApps, ...prodApps],
+      testApps,
+      prodApps,
+      sharedApolloAppId,
+      envLabels: buildUniqueEnvLabels(groupApps, detailsMap)
+    })
+  }
+
+  groups.sort((a, b) => a.title.localeCompare(b.title))
+  return groups
+}
+
+function getEffectiveDatabases(
+  app: CCloudApp,
+  detail: AppComprehensiveSummary | undefined
+): AppDatabaseInfo[] {
+  if (detail && !detail.error && detail.databases.length > 0) {
+    return detail.databases
+  }
+  return app.databases
+}
+
 function matchesSearch(
   app: CCloudApp,
   detail: AppComprehensiveSummary | undefined,
@@ -440,15 +597,21 @@ function matchesSearch(
 ): boolean {
   const q = query.trim().toLowerCase()
   if (!q) return true
+  const dbs = getEffectiveDatabases(app, detail)
   const haystack = [
     app.appName,
     app.appId,
     app.envName,
     app.envType,
     app.displayName,
+    formatBaseEnvLabel(app),
     app.teamName ?? '',
     app.projectName ?? '',
-    detail?.apolloAppId ?? ''
+    String(app.clusterId),
+    detail?.clusterName ?? app.clusterName ?? '',
+    detail?.namespace ?? '',
+    detail?.apolloAppId ?? '',
+    ...dbs.flatMap((d) => [d.engine, d.name, d.identity, d.host ?? ''])
   ]
     .join(' ')
     .toLowerCase()
@@ -460,10 +623,14 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
 
   if (env.state === 'missing') {
     return (
-      <Callout tone="warning" title="未检测到 ccloud-cli（仅影响 Apollo/日志/APM 详情与初始化）" icon="warning">
+      <Callout
+        tone="warning"
+        title="未检测到 ccloud-cli（本地 GitLab 与 .ccloud.yml 仍可用）"
+        icon="warning"
+      >
         <Stack gap="xs">
           <Text size="xs">
-            本地 GitLab 与已有 .ccloud.yml 仍可正常使用。如需自动拉取 Apollo、日志、APM 或初始化配置，请在终端手动安装（不会自动静默安装）：
+            如需自动拉取 Apollo、日志、APM、运行态数据库依赖或初始化配置，请在终端手动安装：
           </Text>
           <Code block>{NPM_INSTALL_CMD}</Code>
           <Row gap="xs" wrap>
@@ -473,7 +640,7 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
               icon="copy"
               onPress={() => copyText(NPM_INSTALL_CMD, 'npm 安装命令')}
             >
-              复制 npm 命令
+              复制 npm
             </Button>
             <Button
               size="xs"
@@ -481,7 +648,7 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
               icon="copy"
               onPress={() => copyText(PNPM_INSTALL_CMD, 'pnpm 安装命令')}
             >
-              复制 pnpm 命令
+              复制 pnpm
             </Button>
             <Button
               size="xs"
@@ -502,9 +669,9 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
     return (
       <Callout tone="warning" title="ccloud-cli 尚未登录" icon="warning">
         <Stack gap="xs">
-            <Text size="xs">
-              {`检测到 ${env.cliPath ?? 'ccloud-cli'} 未登录或会话已过期（[AUTH_REQUIRED]），请在终端执行以下命令完成登录：`}
-            </Text>
+          <Text size="xs">
+            {`检测到 ${env.cliPath ?? 'ccloud-cli'} 未登录或会话已过期（[AUTH_REQUIRED]），请在终端执行登录：`}
+          </Text>
           <Code block>{AUTH_LOGIN_CMD}</Code>
           <Row gap="xs" wrap>
             <Button
@@ -550,13 +717,89 @@ function renderEnvOnboarding(env: CliEnvironmentStatus | null, checking: boolean
   )
 }
 
-function renderAppCard(
-  app: CCloudApp,
-  detail: AppComprehensiveSummary | undefined,
-  isFetchingDetails: boolean,
+function renderDatabaseRow(db: AppDatabaseInfo, appLabel: string) {
+  const hostSuffix = db.instanceId ? `#${db.instanceId}` : db.host ? db.host.split('.')[0] : null
+  const dbTooltip = [
+    `${db.engine}: ${db.identity}`,
+    db.host ? `Host: ${db.host}` : null,
+    db.instanceId ? `Instance: ${db.instanceId}` : null,
+    db.exactDeepLink
+      ? '直达鲸云快捷查询（自动选中该库）'
+      : '打开鲸云快捷查询控制台（需在页面内选择数据源）'
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  return (
+    <Row
+      key={`${db.engine}:${db.identity}:${db.instanceId ?? db.host ?? ''}`}
+      justify="between"
+      align="center"
+      gap="xs"
+    >
+      <Row gap="xs" align="center">
+        <Badge tone="neutral">{db.engine}</Badge>
+        <Text size="xs" weight="medium" truncate>
+          {db.identity}
+        </Text>
+        {hostSuffix ? (
+          <Text muted size="xs" truncate>
+            {hostSuffix}
+          </Text>
+        ) : null}
+      </Row>
+
+      {db.fastQueryUrl ? (
+        <Row gap="none" align="center">
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="database"
+            tooltip={dbTooltip}
+            onPress={() => openUrl(db.fastQueryUrl, `${appLabel} ${db.identity} 快捷查询`)}
+          >
+            快捷查询
+          </Button>
+          <IconButton
+            icon="copy"
+            label={`复制 ${db.identity} 快捷查询链接`}
+            tooltip={`复制 ${db.identity} 快捷查询链接`}
+            variant="ghost"
+            size="xs"
+            onPress={() => copyText(db.fastQueryUrl, `${db.identity} 快捷查询链接`)}
+          />
+        </Row>
+      ) : null}
+    </Row>
+  )
+}
+
+function renderEnvironmentDetail(params: {
+  app: CCloudApp
+  envLabel: string
+  detail: AppComprehensiveSummary | undefined
+  isFetchingDetails: boolean
   cliReady: boolean
-) {
+  showAppApolloBadge: boolean
+  showActualAppName: boolean
+}) {
+  const { app, envLabel, detail, isFetchingDetails, cliReady, showAppApolloBadge, showActualAppName } =
+    params
   const isProd = app.envCategory === 'prod'
+  const clusterName = detail?.clusterName ?? app.clusterName
+  const clusterLabel = clusterName
+    ? `${clusterName} (${app.clusterId})`
+    : `Cluster ${app.clusterId}`
+  const metaParts = [
+    clusterLabel,
+    detail?.namespace ? `ns: ${detail.namespace}` : app.envName !== app.displayName ? `env: ${app.envName}` : null,
+    app.teamName
+  ].filter(Boolean)
+
+  const databases = getEffectiveDatabases(app, detail)
+  const primaryDb = databases[0] ?? null
+  const extraDbs = databases.slice(1)
+
   const secondaryLinks = [
     detail?.containerMonitorUrl
       ? { label: '容器监控', url: detail.containerMonitorUrl }
@@ -571,134 +814,267 @@ function renderAppCard(
 
   return (
     <Box
-      key={`${app.clusterId}:${app.appId}`}
-      border={isProd ? 'danger' : true}
-      radius="md"
-      padding="sm"
-      background={isProd ? 'danger' : 'card'}
-      gap="xs"
+      direction="row"
+      gap="none"
+      radius="sm"
+      background="none"
     >
+      {isProd ? <Box width={3} background="danger" radius="full" shrink={false} /> : null}
+      <Box
+        grow
+        minWidth={0}
+        paddingX={isProd ? 'sm' : 'none'}
+        paddingY="xs"
+        gap="xs"
+      >
+        {/* Environment Location & Identity Line */}
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" align="center">
+            <Badge tone={envBadgeTone(app)}>{envLabel}</Badge>
+            {showActualAppName ? (
+              <Text size="xs" weight="medium" truncate>
+                {app.appName}
+              </Text>
+            ) : null}
+          </Row>
+          {showAppApolloBadge && detail?.apolloAppId ? (
+            <Badge tone="neutral">{`Apollo: ${detail.apolloAppId}`}</Badge>
+          ) : null}
+        </Row>
+
+        <Text muted size="xs" truncate>
+          {metaParts.join(' · ')}
+        </Text>
+
+        {/* Primary Action Row (calm & compact) */}
+        <Row gap="xs" wrap align="center">
+          {app.appUrl ? (
+            <Button
+              size="xs"
+              variant="outline"
+              tone={isProd ? 'danger' : 'accent'}
+              icon="open-external"
+              tooltip={
+                isProd
+                  ? `打开正式环境 ${envLabel} 鲸云控制台（变更前请二次确认）`
+                  : `打开 ${envLabel} 鲸云控制台`
+              }
+              onPress={() => openUrl(app.appUrl, `${app.appName} (${envLabel}) 鲸云控制台`)}
+            >
+              控制台
+            </Button>
+          ) : null}
+
+          {detail?.apolloUrl ? (
+            <Button
+              size="xs"
+              variant="outline"
+              tone="neutral"
+              icon="settings"
+              tooltip={
+                detail.apolloAppId ? `Apollo 配置 (${detail.apolloAppId})` : '打开 Apollo 配置中心'
+              }
+              onPress={() => openUrl(detail.apolloUrl, `${app.appName} (${envLabel}) Apollo`)}
+            >
+              Apollo
+            </Button>
+          ) : null}
+
+          {detail?.logSystemUrl ? (
+            <Button
+              size="xs"
+              variant="outline"
+              tone="neutral"
+              icon="file-text"
+              tooltip="打开应用日志查询"
+              onPress={() => openUrl(detail.logSystemUrl, `${app.appName} (${envLabel}) 日志`)}
+            >
+              日志
+            </Button>
+          ) : null}
+
+          {detail?.apmUrl ? (
+            <Button
+              size="xs"
+              variant="outline"
+              tone="neutral"
+              icon="activity"
+              tooltip="打开 APM 监控"
+              onPress={() => openUrl(detail.apmUrl, `${app.appName} (${envLabel}) APM`)}
+            >
+              APM
+            </Button>
+          ) : null}
+
+          {app.appUrl ? (
+            <IconButton
+              icon="copy"
+              label={`复制 ${app.appName} ${envLabel} 控制台链接`}
+              tooltip="复制控制台链接"
+              variant="ghost"
+              size="xs"
+              onPress={() => copyText(app.appUrl, `${envLabel} 控制台链接`)}
+            />
+          ) : null}
+
+          {detail?.apolloUrl ? (
+            <IconButton
+              icon="link"
+              label={`复制 ${app.appName} ${envLabel} Apollo 链接`}
+              tooltip="复制 Apollo 链接"
+              variant="ghost"
+              size="xs"
+              onPress={() => copyText(detail.apolloUrl, `${envLabel} Apollo 链接`)}
+            />
+          ) : null}
+        </Row>
+
+        {!detail && isFetchingDetails && cliReady ? (
+          <Text muted size="xs">
+            正在拉取 Apollo / 日志 / APM / 数据库依赖…
+          </Text>
+        ) : null}
+
+        {detail?.error ? (
+          <Text tone="warning" size="xs">
+            {`详情提示: ${detail.error}`}
+          </Text>
+        ) : null}
+
+        {/* Per-Environment Database Info & Verified FastQuery Jump Links */}
+        {primaryDb ? (
+          <Box background="muted" radius="sm" paddingX="xs" paddingY="xs" gap="xs">
+            {renderDatabaseRow(primaryDb, `${app.appName} ${envLabel}`)}
+            {extraDbs.length > 0 ? (
+              <Collapsible title={`更多数据库 / 缓存 (${extraDbs.length})`}>
+                <Stack gap="xs">
+                  {extraDbs.map((db) => renderDatabaseRow(db, `${app.appName} ${envLabel}`))}
+                </Stack>
+              </Collapsible>
+            ) : null}
+          </Box>
+        ) : null}
+
+        {/* Secondary Ops Links */}
+        {secondaryLinks.length > 0 ? (
+          <Collapsible title={`更多运维入口 (${secondaryLinks.length})`}>
+            <Row gap="xs" wrap>
+              {secondaryLinks.map((item) => (
+                <Button
+                  key={item.label}
+                  size="xs"
+                  variant="ghost"
+                  icon="gauge"
+                  onPress={() => openUrl(item.url, `${app.appName} ${item.label}`)}
+                >
+                  {item.label}
+                </Button>
+              ))}
+            </Row>
+          </Collapsible>
+        ) : null}
+      </Box>
+    </Box>
+  )
+}
+
+function renderAppGroupBar(params: {
+  group: AppGroup
+  selectedKey: string | undefined
+  detailsMap: Record<string, AppComprehensiveSummary>
+  isFetchingDetails: boolean
+  cliReady: boolean
+}) {
+  const { group, selectedKey, detailsMap, isFetchingDetails, cliReady } = params
+  const activeApp =
+    group.apps.find((a) => detailKey(a.clusterId, a.appId) === selectedKey) ?? group.apps[0]
+  if (!activeApp) return null
+
+  const activeKey = detailKey(activeApp.clusterId, activeApp.appId)
+  const activeDetail = detailsMap[activeKey]
+  const activeEnvLabel = group.envLabels.get(activeKey) ?? formatBaseEnvLabel(activeApp)
+  const hasMultipleEnvs = group.apps.length > 1
+  const hasBothCategories = group.testApps.length > 0 && group.prodApps.length > 0
+  const useTwoEnvRows = hasBothCategories && group.apps.length >= 5
+
+  const selectEnv = (app: CCloudApp) => {
+    const nextKey = detailKey(app.clusterId, app.appId)
+    update(selectedEnvByGroup, (prev) => ({ ...prev, [group.key]: nextKey }))
+  }
+
+  const renderEnvPill = (app: CCloudApp) => {
+    const k = detailKey(app.clusterId, app.appId)
+    const isActive = k === activeKey
+    const label = group.envLabels.get(k) ?? formatBaseEnvLabel(app)
+    const isProd = app.envCategory === 'prod'
+    return (
+      <Button
+        key={k}
+        size="xs"
+        variant={isActive ? 'solid' : 'outline'}
+        tone={isProd ? 'danger' : isActive ? 'accent' : 'neutral'}
+        onPress={() => selectEnv(app)}
+      >
+        {label}
+      </Button>
+    )
+  }
+
+  return (
+    <Box key={group.key} border radius="md" paddingX="sm" paddingY="xs" background="card" gap="xs">
+      {/* App Bar Header: Logical App Name + Shared Apollo ID */}
       <Row justify="between" align="center" gap="xs">
         <Text weight="semibold" size="sm" truncate>
-          {app.appName}
+          {group.title}
         </Text>
         <Row gap="xs" align="center">
-          {isProd ? <Badge tone="danger">PRO 正式</Badge> : <Badge tone={envBadgeTone(app)}>{app.displayName}</Badge>}
+          {group.sharedApolloAppId ? (
+            <Badge tone="neutral">{`Apollo: ${group.sharedApolloAppId}`}</Badge>
+          ) : null}
+          {!hasMultipleEnvs ? (
+            <Badge tone={envBadgeTone(activeApp)}>{activeEnvLabel}</Badge>
+          ) : null}
         </Row>
       </Row>
 
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text muted size="xs" truncate>
-          {[app.teamName, app.projectName, `Cluster ${app.clusterId}`].filter(Boolean).join(' · ')}
-        </Text>
-        {detail?.apolloAppId ? (
-          <Badge tone="neutral">{`Apollo: ${detail.apolloAppId}`}</Badge>
-        ) : null}
-      </Row>
-
-      <Row gap="xs" wrap align="center">
-        {app.appUrl ? (
-          <Button
-            size="xs"
-            variant={isProd ? 'solid' : 'outline'}
-            tone={isProd ? 'danger' : 'accent'}
-            icon="open-external"
-            tooltip={isProd ? '打开正式环境鲸云控制台（请谨慎操作）' : '打开鲸云控制台'}
-            onPress={() => openUrl(app.appUrl, `${app.appName} 鲸云控制台`)}
-          >
-            鲸云控制台
-          </Button>
-        ) : null}
-
-        {detail?.apolloUrl ? (
-          <Button
-            size="xs"
-            variant="outline"
-            tone={isProd ? 'danger' : 'neutral'}
-            icon="settings"
-            tooltip={detail.apolloAppId ? `Apollo (${detail.apolloAppId})` : '打开 Apollo 配置中心'}
-            onPress={() => openUrl(detail.apolloUrl, `${app.appName} Apollo`)}
-          >
-            Apollo
-          </Button>
-        ) : null}
-
-        {detail?.logSystemUrl ? (
-          <Button
-            size="xs"
-            variant="outline"
-            icon="file-text"
-            tooltip="打开日志查询"
-            onPress={() => openUrl(detail.logSystemUrl, `${app.appName} 日志`)}
-          >
-            日志
-          </Button>
-        ) : null}
-
-        {detail?.apmUrl ? (
-          <Button
-            size="xs"
-            variant="outline"
-            icon="activity"
-            tooltip="打开 APM 监控"
-            onPress={() => openUrl(detail.apmUrl, `${app.appName} APM`)}
-          >
-            APM
-          </Button>
-        ) : null}
-
-        {app.appUrl ? (
-          <IconButton
-            icon="copy"
-            label={`复制 ${app.appName} 控制台链接`}
-            tooltip="复制鲸云控制台链接"
-            variant="ghost"
-            size="xs"
-            onPress={() => copyText(app.appUrl, `${app.appName} 控制台链接`)}
-          />
-        ) : null}
-
-        {detail?.apolloUrl ? (
-          <IconButton
-            icon="link"
-            label={`复制 ${app.appName} Apollo 链接`}
-            tooltip="复制 Apollo 链接"
-            variant="ghost"
-            size="xs"
-            onPress={() => copyText(detail.apolloUrl, `${app.appName} Apollo 链接`)}
-          />
-        ) : null}
-      </Row>
-
-      {!detail && isFetchingDetails && cliReady ? (
-        <Text muted size="xs">
-          正在拉取 Apollo / 日志 / APM 入口…
-        </Text>
-      ) : null}
-
-      {detail?.error ? (
-        <Text tone="warning" size="xs">
-          {`详情拉取提示: ${detail.error}`}
-        </Text>
-      ) : null}
-
-      {secondaryLinks.length > 0 ? (
-        <Collapsible title={`更多运维入口 (${secondaryLinks.length})`}>
-          <Row gap="xs" wrap>
-            {secondaryLinks.map((item) => (
-              <Button
-                key={item.label}
-                size="xs"
-                variant="ghost"
-                icon="gauge"
-                onPress={() => openUrl(item.url, `${app.appName} ${item.label}`)}
-              >
-                {item.label}
-              </Button>
-            ))}
+      {/* Environment Selector Strip inside the App Bar */}
+      {hasMultipleEnvs ? (
+        useTwoEnvRows ? (
+          <Stack gap="xs">
+            <Row gap="xs" align="center" wrap>
+              <Text muted size="xs">
+                测试
+              </Text>
+              {group.testApps.map(renderEnvPill)}
+            </Row>
+            <Row gap="xs" align="center" wrap>
+              <Text tone="danger" size="xs">
+                正式
+              </Text>
+              {group.prodApps.map(renderEnvPill)}
+            </Row>
+          </Stack>
+        ) : (
+          <Row gap="xs" align="center" wrap>
+            {group.testApps.map(renderEnvPill)}
+            {hasBothCategories ? <Separator orientation="vertical" /> : null}
+            {group.prodApps.map(renderEnvPill)}
           </Row>
-        </Collapsible>
+        )
       ) : null}
+
+      {hasMultipleEnvs ? <Separator /> : null}
+
+      {/* Active Environment Detail View */}
+      {renderEnvironmentDetail({
+        app: activeApp,
+        envLabel: activeEnvLabel,
+        detail: activeDetail,
+        isFetchingDetails,
+        cliReady,
+        showAppApolloBadge: !group.sharedApolloAppId,
+        showActualAppName: activeApp.appName !== group.title
+      })}
     </Box>
   )
 }
@@ -714,13 +1090,19 @@ export default function Panel() {
   const isInitializing = read(initializingConfig)
   const filter = read(envFilter)
   const query = read(searchQuery)
+  const envSelections = read(selectedEnvByGroup)
   const notice = read(statusNotice)
 
   const badge = cliStatusBadge(env, isChecking)
   const cliReady = env?.state === 'ready'
+  const detailsMap = snap?.details ?? {}
+
+  const autoOptionLabel = snap?.project
+    ? `Auto · ${snap.project.name}`
+    : 'Auto（跟随当前工作区）'
 
   const selectOptions = [
-    { value: AUTO_VALUE, label: 'Auto（跟随当前工作区）' },
+    { value: AUTO_VALUE, label: autoOptionLabel },
     ...projectList.map((p) => ({
       value: p.path,
       label: p.name
@@ -731,26 +1113,25 @@ export default function Panel() {
   const testApps = allApps.filter((a) => a.envCategory === 'test')
   const prodApps = allApps.filter((a) => a.envCategory === 'prod')
 
-  const filteredTestApps =
-    filter === 'prod'
-      ? []
-      : testApps.filter((a) => matchesSearch(a, snap?.details[detailKey(a.clusterId, a.appId)], query))
-  const filteredProdApps =
-    filter === 'test'
-      ? []
-      : prodApps.filter((a) => matchesSearch(a, snap?.details[detailKey(a.clusterId, a.appId)], query))
+  const categoryFilteredApps =
+    filter === 'test' ? testApps : filter === 'prod' ? prodApps : allApps
+  const visibleApps = categoryFilteredApps.filter((a) =>
+    matchesSearch(a, detailsMap[detailKey(a.clusterId, a.appId)], query)
+  )
+  const appGroups = groupAppsByLogicalService(visibleApps, detailsMap)
 
-  const latestDetailTimestamp = Object.values(snap?.details ?? {}).reduce(
+  const latestDetailTimestamp = Object.values(detailsMap).reduce(
     (max, item) => (item.fetchedAt > max ? item.fetchedAt : max),
     0
   )
 
   return (
     <Stack gap="sm">
-      {/* Header */}
-      <Row justify="between" align="center" gap="xs">
+      {/* Compact Header Row 1: Title + Branch Chip + CLI Badge + Refresh */}
+      <Row justify="between" align="center" gap="xs" wrap>
         <Heading level={2}>CCloud Hub</Heading>
         <Row gap="xs" align="center">
+          {snap?.focusedBranch ? <Badge tone="neutral">{snap.focusedBranch}</Badge> : null}
           <Badge tone={badge.tone}>{badge.label}</Badge>
           <IconButton
             icon="refresh"
@@ -764,29 +1145,14 @@ export default function Panel() {
         </Row>
       </Row>
 
-      {/* Project Selector */}
-      <Box border radius="md" padding="sm" background="card" gap="xs">
-        <Select
-          label="选择项目"
-          labelHidden
-          value={selected}
-          options={selectOptions}
-          onChange={handleProjectSelect}
-        />
-        {snap?.project ? (
-          <Row justify="between" align="center" gap="xs" wrap>
-            <Row gap="xs" align="center">
-              <Text weight="semibold" size="sm" truncate>
-                {snap.project.name}
-              </Text>
-              {snap.mode === 'auto' ? <Badge tone="accent">Auto</Badge> : null}
-            </Row>
-            {snap.focusedBranch ? (
-              <Badge tone="neutral">{snap.focusedBranch}</Badge>
-            ) : null}
-          </Row>
-        ) : null}
-      </Box>
+      {/* Compact Header Row 2: Project Selector (no duplicate repo name line!) */}
+      <Select
+        label="选择项目"
+        labelHidden
+        value={selected}
+        options={selectOptions}
+        onChange={handleProjectSelect}
+      />
 
       {/* Transient Feedback Notice */}
       {notice ? (
@@ -814,12 +1180,12 @@ export default function Panel() {
         />
       ) : (
         <Stack gap="sm">
-          {/* GitLab Card (Pure Local Instant Render) */}
-          <Box border radius="md" padding="sm" background="card" gap="xs">
+          {/* Tightened GitLab Repository Card */}
+          <Box border radius="md" paddingX="sm" paddingY="xs" background="card" gap="xs">
             <Row justify="between" align="center" gap="xs">
               <Row gap="xs" align="center">
-                <Text weight="semibold" size="sm">
-                  代码仓库
+                <Text weight="semibold" size="xs">
+                  GitLab
                 </Text>
                 {snap.git?.primaryRemoteName ? (
                   <Badge tone="neutral">{snap.git.primaryRemoteName}</Badge>
@@ -847,6 +1213,7 @@ export default function Panel() {
                     size="xs"
                     variant="outline"
                     icon="code"
+                    tooltip="打开 GitLab 仓库主页"
                     onPress={() => openUrl(snap.git?.webUrl, 'GitLab 仓库主页')}
                   >
                     仓库主页
@@ -855,14 +1222,16 @@ export default function Panel() {
                     size="xs"
                     variant="outline"
                     icon="branch"
+                    tooltip="打开 GitLab Merge Requests"
                     onPress={() => openUrl(snap.git?.mergeRequestsUrl, 'Merge Requests')}
                   >
-                    Merge Requests
+                    MR
                   </Button>
                   <Button
                     size="xs"
                     variant="outline"
                     icon="play"
+                    tooltip="打开 GitLab Pipelines"
                     onPress={() => openUrl(snap.git?.pipelinesUrl, 'Pipelines')}
                   >
                     Pipelines
@@ -877,7 +1246,9 @@ export default function Panel() {
           </Box>
 
           {/* Missing or Empty .ccloud.yml Onboarding */}
-          {snap.ccloudStatus === 'missing' || snap.ccloudStatus === 'empty' || snap.ccloudStatus === 'error' ? (
+          {snap.ccloudStatus === 'missing' ||
+          snap.ccloudStatus === 'empty' ||
+          snap.ccloudStatus === 'error' ? (
             <Box border="warning" radius="md" padding="sm" background="card" gap="xs">
               <Heading level={3}>
                 {snap.ccloudStatus === 'missing'
@@ -896,7 +1267,8 @@ export default function Panel() {
                 <Callout tone="warning" title="缺少标准 SCP 风格 SSH remote" icon="warning">
                   <Stack gap="xs">
                     <Text size="xs">
-                      ccloud-cli config init 需要标准的 git@gitlab.gz.cvte.cn:&lt;path&gt;.git 形式 remote，当前仓库尚未配置：
+                      ccloud-cli config init 需要标准的 git@gitlab.gz.cvte.cn:&lt;path&gt;.git 形式
+                      remote，当前仓库尚未配置：
                     </Text>
                     {snap.git.suggestedSshRemoteCommand ? (
                       <Stack gap="xs">
@@ -930,7 +1302,9 @@ export default function Panel() {
                   tone="accent"
                   icon="rocket"
                   disabled={isInitializing || !cliReady}
-                  tooltip={cliReady ? '在当前仓库执行 ccloud-cli config init' : '请先安装并登录 ccloud-cli'}
+                  tooltip={
+                    cliReady ? '在当前仓库执行 ccloud-cli config init' : '请先安装并登录 ccloud-cli'
+                  }
                   onPress={handleInitCcloudConfig}
                 >
                   {isInitializing ? '正在初始化…' : '初始化 .ccloud.yml'}
@@ -946,65 +1320,68 @@ export default function Panel() {
               </Row>
             </Box>
           ) : (
-            /* CCloud Apps Section */
-            <Stack gap="sm">
-              {/* Filter + Search + Refresh */}
-              <Stack gap="xs">
-                <Row justify="between" align="center" gap="xs" wrap>
-                  <Row gap="xs">
-                    <Button
-                      size="xs"
-                      variant={filter === 'all' ? 'solid' : 'outline'}
-                      onPress={() => set(envFilter, 'all')}
-                    >
-                      {`全部 (${allApps.length})`}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant={filter === 'test' ? 'solid' : 'outline'}
-                      onPress={() => set(envFilter, 'test')}
-                    >
-                      {`测试 (${testApps.length})`}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant={filter === 'prod' ? 'solid' : 'outline'}
-                      tone={prodApps.length > 0 ? 'danger' : 'neutral'}
-                      onPress={() => set(envFilter, 'prod')}
-                    >
-                      {`正式 (${prodApps.length})`}
-                    </Button>
-                  </Row>
-
+            /* CCloud Apps Section — Grouped by Logical Application Bar */
+            <Stack gap="xs">
+              {/* Compact Filter + Refresh + Search Bar */}
+              <Row justify="between" align="center" gap="xs" wrap>
+                <Row gap="xs">
                   <Button
                     size="xs"
-                    variant="ghost"
-                    icon="refresh"
-                    disabled={isLoadingDet || !cliReady}
-                    tooltip="强制刷新 Apollo / 日志 / APM 详情"
-                    onPress={() => triggerDetailsFetch(snap, true)}
+                    variant={filter === 'all' ? 'solid' : 'outline'}
+                    onPress={() => set(envFilter, 'all')}
                   >
-                    {isLoadingDet ? '刷新中…' : '刷新详情'}
+                    {`全部 (${allApps.length})`}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={filter === 'test' ? 'solid' : 'outline'}
+                    onPress={() => set(envFilter, 'test')}
+                  >
+                    {`测试 (${testApps.length})`}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={filter === 'prod' ? 'solid' : 'outline'}
+                    tone={filter === 'prod' ? 'danger' : 'neutral'}
+                    onPress={() => set(envFilter, 'prod')}
+                  >
+                    {`正式 (${prodApps.length})`}
                   </Button>
                 </Row>
 
-                <Input
-                  label="筛选应用"
-                  labelHidden
-                  type="search"
-                  placeholder="按应用名 / 环境 / Apollo ID 过滤…"
-                  value={query}
-                  onChange={(val) => set(searchQuery, val)}
-                />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="refresh"
+                  disabled={isLoadingDet || !cliReady}
+                  tooltip="强制刷新 Apollo / 日志 / APM / 数据库依赖"
+                  onPress={() => triggerDetailsFetch(snap, true)}
+                >
+                  {isLoadingDet ? '刷新中…' : '刷新'}
+                </Button>
+              </Row>
 
-                {latestDetailTimestamp > 0 ? (
+              <Input
+                label="筛选应用"
+                labelHidden
+                type="search"
+                placeholder="按应用 / 环境 / 集群 / Apollo / 数据库过滤…"
+                value={query}
+                onChange={(val) => set(searchQuery, val)}
+              />
+
+              {latestDetailTimestamp > 0 ? (
+                <Row justify="between" align="center" gap="xs">
                   <Text muted size="xs">
-                    详情更新于 <RelativeTime at={latestDetailTimestamp} format="short" />
+                    {`共 ${appGroups.length} 个应用 · ${visibleApps.length} 个环境`}
                   </Text>
-                ) : null}
-              </Stack>
+                  <Text muted size="xs">
+                    更新于 <RelativeTime at={latestDetailTimestamp} format="short" />
+                  </Text>
+                </Row>
+              ) : null}
 
-              {filteredTestApps.length === 0 && filteredProdApps.length === 0 ? (
+              {appGroups.length === 0 ? (
                 <EmptyState
                   title="没有匹配的鲸云应用"
                   description="可清空关键词或切换环境筛选查看其他应用。"
@@ -1012,52 +1389,24 @@ export default function Panel() {
                 />
               ) : (
                 <Stack gap="sm">
-                  {/* Test Environments Group */}
-                  {filteredTestApps.length > 0 ? (
-                    <Stack gap="xs">
-                      <Row justify="between" align="center">
-                        <Heading level={3}>测试环境</Heading>
-                        <Badge tone="accent">{filteredTestApps.length}</Badge>
-                      </Row>
-                      {filteredTestApps.map((app) =>
-                        renderAppCard(
-                          app,
-                          snap.details[detailKey(app.clusterId, app.appId)],
-                          isLoadingDet,
-                          cliReady
-                        )
-                      )}
-                    </Stack>
-                  ) : null}
-
-                  {filteredTestApps.length > 0 && filteredProdApps.length > 0 ? <Separator /> : null}
-
-                  {/* Production Environments Group */}
-                  {filteredProdApps.length > 0 ? (
-                    <Stack gap="xs">
-                      <Row justify="between" align="center">
-                        <Heading level={3}>正式环境 (PRO)</Heading>
-                        <Badge tone="danger">{`生产警示 · ${filteredProdApps.length}`}</Badge>
-                      </Row>
-                      <Text tone="danger" size="xs">
-                        正式环境入口已用红色标记，变更配置或发布前请二次确认。
-                      </Text>
-                      {filteredProdApps.map((app) =>
-                        renderAppCard(
-                          app,
-                          snap.details[detailKey(app.clusterId, app.appId)],
-                          isLoadingDet,
-                          cliReady
-                        )
-                      )}
-                    </Stack>
-                  ) : null}
+                  {appGroups.map((group) =>
+                    renderAppGroupBar({
+                      group,
+                      selectedKey: envSelections[group.key],
+                      detailsMap,
+                      isFetchingDetails: isLoadingDet,
+                      cliReady
+                    })
+                  )}
                 </Stack>
               )}
             </Stack>
           )}
         </Stack>
       )}
+
+      {/* Bottom clearance so the last card never collides with Orca floating buttons */}
+      <Box height={36} />
     </Stack>
   )
 }

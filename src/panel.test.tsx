@@ -1,4 +1,5 @@
-// Components panel UI, interaction, onboarding, filter, security & workspace debounce tests.
+// Components panel UI, app-grouped bar, multi-PRO environment differentiation,
+// DB FastQuery open/copy, onboarding, filter, security & workspace debounce tests.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel.tsx'
 import {
@@ -16,13 +17,13 @@ afterEach(async () => {
   view = undefined
 })
 
-const projCbank: ProjectOption = {
-  id: 'p-cbank',
-  name: 'encloud-cbank',
-  path: '/repos/encloud-cbank',
-  projectId: 'p-cbank',
-  workspaceIds: ['ws-cbank'],
-  branch: 'release'
+const projMars: ProjectOption = {
+  id: 'p-mars',
+  name: 'bytello-mars-server',
+  path: '/repos/bytello-mars-server',
+  projectId: 'p-mars',
+  workspaceIds: ['ws-mars'],
+  branch: 'feature/v2.8.5'
 }
 
 const readyEnv: CliEnvironmentStatus = {
@@ -33,22 +34,22 @@ const readyEnv: CliEnvironmentStatus = {
   checkedAt: 1700000000000
 }
 
-function makeReadySnapshot(): ProjectSnapshot {
+function makeMultiEnvSnapshot(): ProjectSnapshot {
   return {
-    project: projCbank,
+    project: projMars,
     mode: 'auto',
-    focusedWorkspaceId: 'ws-cbank',
-    focusedBranch: 'release',
+    focusedWorkspaceId: 'ws-mars',
+    focusedBranch: 'feature/v2.8.5',
     git: {
-      repoName: 'encloud-cbank',
-      branch: 'release',
+      repoName: 'bytello-mars-server',
+      branch: 'feature/v2.8.5',
       primaryRemoteName: 'origin',
-      primaryRemoteUrl: 'https://gitlab.gz.cvte.cn/t/encloud-cbank',
-      webUrl: 'https://gitlab.gz.cvte.cn/t/encloud-cbank',
-      mergeRequestsUrl: 'https://gitlab.gz.cvte.cn/t/encloud-cbank/-/merge_requests',
-      pipelinesUrl: 'https://gitlab.gz.cvte.cn/t/encloud-cbank/-/pipelines',
+      primaryRemoteUrl: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server',
+      webUrl: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server',
+      mergeRequestsUrl: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server/-/merge_requests',
+      pipelinesUrl: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server/-/pipelines',
       host: 'gitlab.gz.cvte.cn',
-      repoPath: 't/encloud-cbank',
+      repoPath: 't/bytello-mars-server',
       hasStandardScpSshRemote: true,
       suggestedSshRemoteCommand: null,
       remotes: []
@@ -57,45 +58,223 @@ function makeReadySnapshot(): ProjectSnapshot {
     ccloudError: null,
     apps: [
       {
-        appId: 'dev-1',
-        appName: 'cbank-api-test',
+        appId: 'mars-test',
+        appName: 'demo-service-test',
         clusterId: 50,
-        teamId: 't1',
+        clusterName: '内网集群',
+        teamId: 't-inner',
         teamName: 'EN-CLOUD',
         projectId: 'p1',
-        projectName: 'EN-cloud-cbank',
-        envName: 'dev',
-        envType: 'dev',
-        displayName: 'dev',
+        projectName: 'class-pro-server',
+        envName: 'fat',
+        envType: 'fat',
+        displayName: 'test',
         envCategory: 'test',
-        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=dev-1'
+        appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
+        databases: [
+          {
+            engine: 'MySQL',
+            name: 'class_pro_server_test',
+            identity: 'class_pro_server_test',
+            host: 'mysql8-3.ot1.gz.paas.cvtecs.com',
+            clusterId: 50,
+            instanceId: 51150,
+            resourceId: 4156,
+            fastQueryUrl:
+              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            exactDeepLink: true,
+            source: 'config'
+          }
+        ]
       },
       {
-        appId: 'pro-1',
-        appName: 'cbank-api',
-        clusterId: 101,
-        teamId: 't2',
+        appId: 'mars-eur',
+        appName: 'demo-service',
+        clusterId: 977,
+        clusterName: 'azure德国新集群',
+        teamId: 't-pro',
         teamName: 'EN-Web',
         projectId: 'p2',
-        projectName: 'EN-CBank',
-        envName: 'pro',
+        projectName: 'class-pro-server',
+        envName: 'eur',
         envType: 'pro',
-        displayName: 'pro',
+        displayName: 'eur',
         envCategory: 'prod',
-        appUrl: 'http://ccloud.cvte.com/project/apps?appid=pro-1'
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-eur',
+        databases: [
+          {
+            engine: 'MySQL',
+            name: 'class_pro_server_eur',
+            identity: 'class_pro_server_eur',
+            host: 'mysql-rds-2.azure.cvte.eus',
+            clusterId: 977,
+            instanceId: 54183,
+            resourceId: 7330,
+            fastQueryUrl:
+              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            exactDeepLink: true,
+            source: 'config'
+          },
+          {
+            engine: 'Redis',
+            name: 'classPro:',
+            identity: 'classPro:',
+            host: 'redis-master-2.azure.cvte.eus',
+            clusterId: 977,
+            instanceId: 54595,
+            resourceId: 7333,
+            fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+            exactDeepLink: false,
+            source: 'config'
+          }
+        ]
+      },
+      {
+        appId: 'mars-eur-inner',
+        appName: 'demo-service',
+        clusterId: 977,
+        clusterName: 'azure德国新集群',
+        teamId: 't-pro',
+        teamName: 'EN-Web',
+        projectId: 'p3',
+        projectName: 'class-pro-server',
+        envName: 'inner',
+        envType: 'pro',
+        displayName: 'eurInner',
+        envCategory: 'prod',
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-eur-inner',
+        databases: []
+      },
+      {
+        appId: 'mars-usa',
+        appName: 'demo-service',
+        clusterId: 720,
+        clusterName: 'Azure 美西集群',
+        teamId: 't-pro',
+        teamName: 'EN-Web',
+        projectId: 'p4',
+        projectName: 'class-pro-server',
+        envName: 'usa',
+        envType: 'pro',
+        displayName: 'usa',
+        envCategory: 'prod',
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=mars-usa',
+        databases: []
       }
     ],
     details: {
-      '101:pro-1': {
-        appId: 'pro-1',
-        clusterId: 101,
-        apolloAppId: 'en-cbank-server',
-        apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=en-cbank-server',
-        logSystemUrl: 'https://ccloud.cvte.com/coop/log-query?cluster=101',
+      '50:mars-test': {
+        appId: 'mars-test',
+        clusterId: 50,
+        namespace: '09eebf8d-fat-fat',
+        clusterName: '内网集群',
+        appType: 'Java',
+        apolloAppId: 'class-pro-server',
+        apolloSource: 'local',
+        apolloUrl: 'http://inner-portal.conf.cvte.com/config.html?appid=class-pro-server',
+        logSystemUrl: 'https://ccloud.gz.cvte.cn/coop/log-query?cluster=50',
+        apmUrl: 'http://ccloud.gz.cvte.cn/cloud/api/v1/redirect/apm',
+        containerMonitorUrl: null,
+        grafanaContainerMonitorUrl: null,
+        nginxAccessLogUrl: null,
+        databases: [
+          {
+            engine: 'MySQL',
+            name: 'class_pro_server_test',
+            identity: 'class_pro_server_test',
+            host: 'mysql8-3.ot1.gz.paas.cvtecs.com',
+            clusterId: 50,
+            instanceId: 51150,
+            resourceId: 4156,
+            fastQueryUrl:
+              'http://ccloud.gz.cvte.cn/coop/fast-query?clusterId=50&teamId=t-inner&resourceType=MySQL&instanceId=51150&identity=class_pro_server_test',
+            exactDeepLink: true,
+            source: 'both'
+          }
+        ],
+        fetchedAt: 1700000000000,
+        fromCache: true,
+        error: null
+      },
+      '977:mars-eur': {
+        appId: 'mars-eur',
+        clusterId: 977,
+        namespace: 'en-web65ce938b-pro-eur',
+        clusterName: 'Azure德国新集群',
+        appType: 'Java',
+        apolloAppId: 'class-pro-server',
+        apolloSource: 'local',
+        apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=class-pro-server',
+        logSystemUrl: 'https://ccloud.cvte.com/coop/log-query?cluster=977',
         apmUrl: 'http://ccloud.cvte.com/cloud/api/v1/redirect/apm',
         containerMonitorUrl: 'http://ccloud.cvte.com/cloud/api/v1/redirect/app-monitor',
         grafanaContainerMonitorUrl: null,
         nginxAccessLogUrl: null,
+        databases: [
+          {
+            engine: 'MySQL',
+            name: 'class_pro_server_eur',
+            identity: 'class_pro_server_eur',
+            host: 'mysql-rds-2.azure.cvte.eus',
+            clusterId: 977,
+            instanceId: 54183,
+            resourceId: 7330,
+            fastQueryUrl:
+              'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+            exactDeepLink: true,
+            source: 'config'
+          },
+          {
+            engine: 'Redis',
+            name: 'classPro:',
+            identity: 'classPro:',
+            host: 'redis-master-2.azure.cvte.eus',
+            clusterId: 977,
+            instanceId: 54595,
+            resourceId: 7333,
+            fastQueryUrl: 'http://ccloud.cvte.com/coop/fast-query',
+            exactDeepLink: false,
+            source: 'config'
+          }
+        ],
+        fetchedAt: 1700000000000,
+        fromCache: true,
+        error: null
+      },
+      '977:mars-eur-inner': {
+        appId: 'mars-eur-inner',
+        clusterId: 977,
+        namespace: 'en-web65ce938b-pro-inner',
+        clusterName: 'Azure德国新集群',
+        appType: 'Java',
+        apolloAppId: 'class-pro-server',
+        apolloSource: 'local',
+        apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=class-pro-server',
+        logSystemUrl: null,
+        apmUrl: null,
+        containerMonitorUrl: null,
+        grafanaContainerMonitorUrl: null,
+        nginxAccessLogUrl: null,
+        databases: [],
+        fetchedAt: 1700000000000,
+        fromCache: true,
+        error: null
+      },
+      '720:mars-usa': {
+        appId: 'mars-usa',
+        clusterId: 720,
+        namespace: 'en-web65ce938b-pro-usa',
+        clusterName: 'Azure 美西集群',
+        appType: 'Java',
+        apolloAppId: 'class-pro-server',
+        apolloSource: 'local',
+        apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=class-pro-server',
+        logSystemUrl: null,
+        apmUrl: null,
+        containerMonitorUrl: null,
+        grafanaContainerMonitorUrl: null,
+        nginxAccessLogUrl: null,
+        databases: [],
         fetchedAt: 1700000000000,
         fromCache: true,
         error: null
@@ -105,21 +284,21 @@ function makeReadySnapshot(): ProjectSnapshot {
   }
 }
 
-test('renders GitLab card, test/prod groups, env filter, keyword filter, and opens external URLs safely', async () => {
-  const snap = makeReadySnapshot()
+test('groups deployments into one app bar with distinct PRO env pills, DB FastQuery open/copy, and no duplicate project title', async () => {
+  const snap = makeMultiEnvSnapshot()
   const copied: string[] = []
   const host = mockHost({
     requests: {
       'hub.listProjects': {
-        projects: [projCbank],
-        focusedWorkspaceId: 'ws-cbank',
-        focusedBranch: 'release',
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
         cliStatus: readyEnv
       },
       'hub.checkEnvironment': readyEnv,
       'hub.loadProject': snap,
       'hub.loadAppDetails': {
-        projectPath: projCbank.path,
+        projectPath: projMars.path,
         requestToken: 't',
         cancelled: false,
         details: snap.details,
@@ -134,35 +313,57 @@ test('renders GitLab card, test/prod groups, env filter, keyword filter, and ope
 
   view = await mount(panelModule, { host })
 
-  assert.ok(view.find({ text: 'encloud-cbank' }))
-  assert.ok(view.find({ text: '测试环境' }))
-  assert.ok(view.find({ text: '正式环境 (PRO)' }))
-  assert.ok(view.find({ text: 'Apollo: en-cbank-server' }))
+  // Header shows branch chip cleanly without a duplicate standalone project-name line
+  assert.ok(view.find({ text: 'feature/v2.8.5' }))
+  assert.equal(view.find({ text: 'bytello-mars-server' }), null)
 
-  // Open GitLab Merge Requests via shell.openExternal
-  await view.press({ role: 'button', text: 'Merge Requests' })
+  // All 4 deployments (`demo-service-test` + `demo-service` x 3) live in ONE logical app bar `demo-service`
+  assert.ok(view.find({ text: 'demo-service' }))
+  assert.ok(view.find({ text: 'Apollo: class-pro-server' }))
+  assert.ok(view.find({ role: 'button', text: 'test' }))
+  assert.ok(view.find({ role: 'button', text: 'PRO · eur' }))
+  assert.ok(view.find({ role: 'button', text: 'PRO · eurInner' }))
+  assert.ok(view.find({ role: 'button', text: 'PRO · usa' }))
+
+  // Switch active environment pill to PRO · eur -> displays Germany cluster, eur namespace, and MySQL DB
+  await view.press({ role: 'button', text: 'PRO · eur' })
+  assert.ok(view.find({ text: /Azure德国新集群 \(977\) · ns: en-web65ce938b-pro-eur/ }))
+  assert.ok(view.find({ text: 'class_pro_server_eur' }))
+
+  // Open FastQuery URL and copy FastQuery URL
+  await view.press({ role: 'button', text: '快捷查询' })
   assert.deepEqual(host.callsOf('shell.openExternal'), [
-    { url: 'https://gitlab.gz.cvte.cn/t/encloud-cbank/-/merge_requests' }
+    {
+      url: 'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
+    }
   ])
+  await view.press({ label: '复制 class_pro_server_eur 快捷查询链接' })
+  assert.equal(
+    copied[0],
+    'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
+  )
 
-  // Filter to prod only -> test heading disappears
-  await view.press({ role: 'button', text: '正式 (1)' })
-  assert.equal(view.find({ text: '测试环境' }), null)
-  assert.ok(view.find({ text: '正式环境 (PRO)' }))
+  // Switch to PRO · eurInner -> distinct namespace & no broken DB links when none exist
+  await view.press({ role: 'button', text: 'PRO · eurInner' })
+  assert.ok(view.find({ text: /ns: en-web65ce938b-pro-inner/ }))
+  assert.equal(view.find({ role: 'button', text: '快捷查询' }), null)
 
-  // Open Apollo link
-  await view.press({ role: 'button', text: 'Apollo' })
-  assert.equal(host.callsOf('shell.openExternal').length, 2)
+  // Open GitLab MR button
+  await view.press({ role: 'button', text: 'MR' })
+  assert.deepEqual(host.callsOf('shell.openExternal')[1], {
+    url: 'https://gitlab.gz.cvte.cn/t/bytello-mars-server/-/merge_requests'
+  })
 
-  // Copy GitLab repo URL
-  await view.press({ label: '复制仓库链接' })
-  assert.deepEqual(copied, ['https://gitlab.gz.cvte.cn/t/encloud-cbank'])
+  // Filter to prod only -> `test` pill disappears, PRO pills remain
+  await view.press({ role: 'button', text: '正式 (3)' })
+  assert.equal(view.find({ role: 'button', text: 'test' }), null)
+  assert.ok(view.find({ role: 'button', text: 'PRO · usa' }))
 
-  // Filter by keyword matching Apollo ID
-  await view.press({ role: 'button', text: '全部 (2)' })
-  await view.type({ label: '筛选应用' }, 'en-cbank-server')
-  assert.equal(view.find({ text: 'cbank-api-test' }), null)
-  assert.ok(view.find({ text: 'cbank-api' }))
+  // Search by DB name narrows to matching environment
+  await view.press({ role: 'button', text: '全部 (4)' })
+  await view.type({ label: '筛选应用' }, 'class_pro_server_eur')
+  assert.ok(view.find({ text: 'class_pro_server_eur' }))
+  assert.equal(view.find({ role: 'button', text: 'PRO · usa' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -170,21 +371,21 @@ test('renders GitLab card, test/prod groups, env filter, keyword filter, and ope
 })
 
 test('blocks non-http(s) URLs in panel before calling shell.openExternal', async () => {
-  const snap = makeReadySnapshot()
+  const snap = makeMultiEnvSnapshot()
   snap.git!.webUrl = 'javascript:alert(1)'
 
   const host = mockHost({
     requests: {
       'hub.listProjects': {
-        projects: [projCbank],
-        focusedWorkspaceId: 'ws-cbank',
-        focusedBranch: 'release',
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
         cliStatus: readyEnv
       },
       'hub.checkEnvironment': readyEnv,
       'hub.loadProject': snap,
       'hub.loadAppDetails': {
-        projectPath: projCbank.path,
+        projectPath: projMars.path,
         requestToken: 't',
         cancelled: false,
         details: snap.details,
@@ -201,7 +402,7 @@ test('blocks non-http(s) URLs in panel before calling shell.openExternal', async
 })
 
 test('renders non-blocking onboarding when ccloud-cli is missing or unauthenticated', async () => {
-  const snap = makeReadySnapshot()
+  const snap = makeMultiEnvSnapshot()
   const copied: string[] = []
   let envState: CliEnvironmentStatus = {
     state: 'missing',
@@ -214,9 +415,9 @@ test('renders non-blocking onboarding when ccloud-cli is missing or unauthentica
   const host = mockHost({
     requests: {
       'hub.listProjects': {
-        projects: [projCbank],
-        focusedWorkspaceId: 'ws-cbank',
-        focusedBranch: 'release',
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
         cliStatus: envState
       },
       'hub.checkEnvironment': () => envState,
@@ -230,14 +431,12 @@ test('renders non-blocking onboarding when ccloud-cli is missing or unauthentica
 
   view = await mount(panelModule, { host })
 
-  // Missing CLI guidance is shown AND local GitLab + .ccloud.yml apps are still rendered!
   assert.ok(view.find({ text: /未检测到 ccloud-cli/ }))
-  assert.ok(view.find({ text: 'cbank-api' }))
-  await view.press({ role: 'button', text: '复制 npm 命令' })
-  await view.press({ role: 'button', text: '复制 pnpm 命令' })
+  assert.ok(view.find({ text: 'demo-service' }))
+  await view.press({ role: 'button', text: '复制 npm' })
+  await view.press({ role: 'button', text: '复制 pnpm' })
   assert.deepEqual(copied, [CCLOUD_CLI_NPM_CMD, CCLOUD_CLI_PNPM_CMD])
 
-  // Re-detect transitions to unauthenticated -> shows login command
   envState = {
     state: 'unauthenticated',
     cliPath: '/usr/local/bin/ccloud-cli',
@@ -258,25 +457,25 @@ test('deduplicates workspace.changed by workspaceId|branch and debounces rapid s
   const host = mockHost({
     requests: {
       'hub.listProjects': {
-        projects: [projCbank],
-        focusedWorkspaceId: 'ws-cbank',
-        focusedBranch: 'release',
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
         cliStatus: readyEnv
       },
       'hub.checkEnvironment': readyEnv,
       'hub.loadProject': (input) => {
         loadCalls++
         return {
-          ...makeReadySnapshot(),
-          focusedWorkspaceId: input.workspaceId ?? 'ws-cbank',
-          focusedBranch: input.branch ?? 'release'
+          ...makeMultiEnvSnapshot(),
+          focusedWorkspaceId: input.workspaceId ?? 'ws-mars',
+          focusedBranch: input.branch ?? 'feature/v2.8.5'
         }
       },
       'hub.loadAppDetails': {
-        projectPath: projCbank.path,
+        projectPath: projMars.path,
         requestToken: 't',
         cancelled: false,
-        details: makeReadySnapshot().details,
+        details: makeMultiEnvSnapshot().details,
         cliStatus: readyEnv
       }
     }
@@ -285,15 +484,14 @@ test('deduplicates workspace.changed by workspaceId|branch and debounces rapid s
   view = await mount(panelModule, { host })
   const initialLoads = loadCalls
 
-  // Emit duplicate events for the same workspaceId|branch (e.g., terminal rename) -> 0 extra loads
   await view.emit('workspace.changed', {
-    context: { workspaceId: 'ws-cbank', branch: 'release', displayName: 'cbank', terminals: [] }
+    context: { workspaceId: 'ws-mars', branch: 'feature/v2.8.5', displayName: 'mars', terminals: [] }
   })
   await view.emit('workspace.changed', {
     context: {
-      workspaceId: 'ws-cbank',
-      branch: 'release',
-      displayName: 'cbank',
+      workspaceId: 'ws-mars',
+      branch: 'feature/v2.8.5',
+      displayName: 'mars',
       terminals: [{ id: 't1', title: 'bash' }]
     }
   })
@@ -301,7 +499,6 @@ test('deduplicates workspace.changed by workspaceId|branch and debounces rapid s
   await view.settled()
   assert.equal(loadCalls, initialLoads)
 
-  // Emit rapid burst of 3 different workspace switches within 20ms -> debounced to 1 load
   await view.emit('workspace.changed', {
     context: { workspaceId: 'ws-a', branch: 'feat/a', displayName: 'a', terminals: [] }
   })
@@ -383,6 +580,7 @@ test('shows missing .ccloud.yml & missing SCP SSH remote guide and triggers manu
                 appId: 'cw-dev',
                 appName: 'courseware-api',
                 clusterId: 50,
+                clusterName: '内网集群',
                 teamId: null,
                 teamName: 'EN-CLOUD',
                 projectId: null,
@@ -391,7 +589,8 @@ test('shows missing .ccloud.yml & missing SCP SSH remote guide and triggers manu
                 envType: 'dev',
                 displayName: 'dev',
                 envCategory: 'test',
-                appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=cw-dev'
+                appUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=cw-dev',
+                databases: []
               }
             ]
           }

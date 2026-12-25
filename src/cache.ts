@@ -1,10 +1,13 @@
 // Two-level TTL cache (memory + orca.storage) for sanitized AppComprehensiveSummary items.
+// Strictly allowlists non-secret fields; never persists envConfigList, tokens, or DB credentials.
 import type { JsonValue, StorageApi } from 'orca/host'
-import type { AppComprehensiveSummary } from './protocol.ts'
-import { sanitizeExternalUrl } from './url.ts'
+import { normalizeDatabaseEngine } from './ccloud-yml.ts'
+import type { ApolloIdSource, AppComprehensiveSummary, AppDatabaseInfo } from './protocol.ts'
+import { sanitizeApolloAppId, sanitizeExternalUrl } from './url.ts'
 
 export const DEFAULT_DETAILS_TTL_MS = 20 * 60 * 1000 // 20 minutes
-export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v1'
+export const DETAILS_STORAGE_KEY = 'ccloud-hub:comprehensive-v2'
+const CACHE_SCHEMA_VERSION = 2
 const MAX_CACHED_ENTRIES = 120
 
 export function appDetailKey(clusterId: number, appId: string): string {
@@ -12,26 +15,87 @@ export function appDetailKey(clusterId: number, appId: string): string {
 }
 
 type StoredEnvelope = {
-  v: 1
+  v: 2
   entries: Record<string, AppComprehensiveSummary>
+}
+
+function sanitizeStoredDatabase(raw: unknown): AppDatabaseInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const engine = typeof r.engine === 'string' ? normalizeDatabaseEngine(r.engine) : null
+  const identity = typeof r.identity === 'string' ? r.identity.trim() : ''
+  const name = typeof r.name === 'string' && r.name.trim() ? r.name.trim() : identity
+  if (!engine || !identity || typeof r.clusterId !== 'number') return null
+
+  const host =
+    typeof r.host === 'string' && r.host.trim() && !/[\s/\\:?&#]/.test(r.host.trim())
+      ? r.host.trim()
+      : null
+  const instanceId =
+    typeof r.instanceId === 'number' && Number.isInteger(r.instanceId) && r.instanceId > 0
+      ? r.instanceId
+      : null
+  const resourceId =
+    typeof r.resourceId === 'number' && Number.isInteger(r.resourceId) && r.resourceId > 0
+      ? r.resourceId
+      : null
+  const source =
+    r.source === 'config' || r.source === 'apm' || r.source === 'both' ? r.source : 'config'
+  const fastQueryUrl = sanitizeExternalUrl(r.fastQueryUrl)
+
+  return {
+    engine,
+    name,
+    identity,
+    host,
+    clusterId: r.clusterId,
+    instanceId,
+    resourceId,
+    fastQueryUrl,
+    exactDeepLink: Boolean(fastQueryUrl && r.exactDeepLink === true),
+    source
+  }
+}
+
+function sanitizeApolloSource(raw: unknown): ApolloIdSource | null {
+  if (raw === 'env' || raw === 'local' || raw === 'ccloud') return raw
+  return null
 }
 
 function sanitizeStoredSummary(raw: unknown): AppComprehensiveSummary | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
-  if (typeof r.appId !== 'string' || typeof r.clusterId !== 'number' || typeof r.fetchedAt !== 'number') {
+  if (
+    typeof r.appId !== 'string' ||
+    typeof r.clusterId !== 'number' ||
+    typeof r.fetchedAt !== 'number'
+  ) {
     return null
   }
+
+  const rawDbs = Array.isArray(r.databases) ? r.databases : []
+  const databases: AppDatabaseInfo[] = []
+  for (const item of rawDbs) {
+    const cleanDb = sanitizeStoredDatabase(item)
+    if (cleanDb) databases.push(cleanDb)
+  }
+
   return {
     appId: r.appId,
     clusterId: r.clusterId,
-    apolloAppId: typeof r.apolloAppId === 'string' ? r.apolloAppId : null,
+    namespace: typeof r.namespace === 'string' && r.namespace.trim() ? r.namespace.trim() : null,
+    clusterName:
+      typeof r.clusterName === 'string' && r.clusterName.trim() ? r.clusterName.trim() : null,
+    appType: typeof r.appType === 'string' && r.appType.trim() ? r.appType.trim() : null,
+    apolloAppId: sanitizeApolloAppId(r.apolloAppId),
+    apolloSource: sanitizeApolloSource(r.apolloSource),
     apolloUrl: sanitizeExternalUrl(r.apolloUrl),
     logSystemUrl: sanitizeExternalUrl(r.logSystemUrl),
     apmUrl: sanitizeExternalUrl(r.apmUrl),
     containerMonitorUrl: sanitizeExternalUrl(r.containerMonitorUrl),
     grafanaContainerMonitorUrl: sanitizeExternalUrl(r.grafanaContainerMonitorUrl),
     nginxAccessLogUrl: sanitizeExternalUrl(r.nginxAccessLogUrl),
+    databases,
     fetchedAt: r.fetchedAt,
     fromCache: true,
     error: null
@@ -58,7 +122,7 @@ export class ComprehensiveDetailsCache {
       const raw = await this.storage.get(DETAILS_STORAGE_KEY)
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
       const env = raw as Partial<StoredEnvelope>
-      if (env.v !== 1 || !env.entries || typeof env.entries !== 'object') return
+      if (env.v !== CACHE_SCHEMA_VERSION || !env.entries || typeof env.entries !== 'object') return
 
       const currentTime = this.now()
       for (const [key, item] of Object.entries(env.entries)) {
@@ -81,7 +145,7 @@ export class ComprehensiveDetailsCache {
       this.memory.delete(key)
       return null
     }
-    return { ...entry, fromCache: true }
+    return { ...entry, databases: entry.databases.map((d) => ({ ...d })), fromCache: true }
   }
 
   set(summary: AppComprehensiveSummary): void {
@@ -100,7 +164,7 @@ export class ComprehensiveDetailsCache {
     for (const [key, value] of this.memory.entries()) {
       entries[key] = { ...value, fromCache: true }
     }
-    const payload: StoredEnvelope = { v: 1, entries }
+    const payload: StoredEnvelope = { v: CACHE_SCHEMA_VERSION, entries }
     try {
       await this.storage.set(DETAILS_STORAGE_KEY, payload as unknown as JsonValue)
     } catch {

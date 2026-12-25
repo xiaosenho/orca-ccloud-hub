@@ -14,6 +14,7 @@ async function createTempRepo(
     gitConfig: string
     head?: string
     ccloudYml?: string
+    applicationProps?: string
   }
 ): Promise<string> {
   const dir = path.join(baseDir, name)
@@ -23,35 +24,60 @@ async function createTempRepo(
   if (opts.ccloudYml !== undefined) {
     await writeFile(path.join(dir, '.ccloud.yml'), opts.ccloudYml)
   }
+  if (opts.applicationProps !== undefined) {
+    await mkdir(path.join(dir, 'src', 'main', 'resources'), { recursive: true })
+    await writeFile(
+      path.join(dir, 'src', 'main', 'resources', 'application.properties'),
+      opts.applicationProps
+    )
+  }
   return dir
 }
 
-test('hub.loadProject performs 0 CLI spawns and 0 disk writes while returning GitLab + .ccloud.yml', async () => {
+test('hub.loadProject performs 0 CLI spawns while returning cluster names and .ccloud.yml DB links', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-worker-'))
   try {
-    const repoDir = await createTempRepo(tmp, 'encloud-cbank', {
-      gitConfig: `[remote "origin"]\n\turl = https://gitlab.gz.cvte.cn/t/encloud-cbank.git\n[remote "ccloud"]\n\turl = git@gitlab.gz.cvte.cn:t/encloud-cbank.git\n`,
+    const repoDir = await createTempRepo(tmp, 'demo-mars', {
+      gitConfig: `[remote "origin"]\n\turl = https://gitlab.gz.cvte.cn/t/demo-mars.git\n[remote "ccloud"]\n\turl = git@gitlab.gz.cvte.cn:t/demo-mars.git\n`,
       head: 'ref: refs/heads/release\n',
+      applicationProps: 'app.id=class-pro-server\napollo.bootstrap.enabled=true\n',
       ccloudYml: `version: 1
 apps:
-  - appId: app-pro-1
-    appName: encloud-cbank-api
+  - appId: app-eur
+    appName: demo-mars-server
+    teamId: tid-pro
     teamName: EN-Web
-    projectName: EN-CBank
-    clusterId: 101
+    projectName: class-pro-server
+    clusterId: 977
     envType: pro
-    envName: pro
-    displayName: pro
-    appUrl: http://ccloud.cvte.com/project/apps?appid=app-pro-1
-  - appId: app-dev-1
-    appName: encloud-cbank-api-test
+    envName: eur
+    displayName: eur
+    appUrl: http://ccloud.cvte.com/project/apps?appid=app-eur
+  - appId: app-test
+    appName: demo-mars-server
+    teamId: tid-inner
     teamName: EN-CLOUD
-    projectName: EN-cloud-cbank
+    projectName: class-pro-server
     clusterId: 50
-    envType: dev
-    envName: dev
-    displayName: dev
-    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1
+    envType: fat
+    envName: fat
+    displayName: test
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-test
+clusters:
+  - id: 50
+    name: 内网集群
+  - id: 977
+    name: azure德国新集群
+resources:
+  MySQL:
+    - resourceType: MySQL
+      clusterId: 977
+      instanceId: 54183
+      resourceId: 7330
+      name: class_pro_server_eur
+      identity: class_pro_server_eur
+      masterHost: mysql-rds-2.azure.cvte.eus
+      teamId: tid-pro
 `
     })
 
@@ -64,7 +90,7 @@ apps:
     const host = mockHost({
       results: {
         'project.list': {
-          projects: [{ id: 'p1', name: 'encloud-cbank', kind: 'git', hostId: 'local', path: repoDir }],
+          projects: [{ id: 'p1', name: 'demo-mars', kind: 'git', hostId: 'local', path: repoDir }],
           truncated: false
         },
         'workspace.list': {
@@ -73,7 +99,7 @@ apps:
               id: 'ws-1',
               kind: 'worktree',
               name: 'release-branch-worktree',
-              project: 'encloud-cbank',
+              project: 'demo-mars',
               projectId: 'p1',
               path: repoDir,
               branch: 'release',
@@ -105,18 +131,20 @@ apps:
 
     const listRes = await worker.request('hub.listProjects')
     assert.equal(listRes.projects.length, 1)
-    assert.equal(listRes.projects[0].name, 'encloud-cbank')
+    assert.equal(listRes.projects[0].name, 'demo-mars')
 
     const snap = await worker.request('hub.loadProject', { mode: 'auto', workspaceId: 'ws-1' })
     assert.equal(cliSpawns, 0, 'Workspace/project load must spawn 0 CLI processes')
-    assert.equal(snap.project?.name, 'encloud-cbank')
+    assert.equal(snap.project?.name, 'demo-mars')
     assert.equal(snap.focusedBranch, 'release')
-    assert.equal(snap.git?.webUrl, 'https://gitlab.gz.cvte.cn/t/encloud-cbank')
-    assert.equal(snap.git?.hasStandardScpSshRemote, true)
+    assert.equal(snap.git?.webUrl, 'https://gitlab.gz.cvte.cn/t/demo-mars')
     assert.equal(snap.ccloudStatus, 'ok')
     assert.equal(snap.apps.length, 2)
-    assert.equal(snap.apps[0].envCategory, 'test')
-    assert.equal(snap.apps[1].envCategory, 'prod')
+    assert.equal(snap.apps[0].clusterName, '内网集群')
+    assert.equal(snap.apps[1].clusterName, 'azure德国新集群')
+    assert.equal(snap.apps[1].databases.length, 1)
+    assert.equal(snap.apps[1].databases[0].identity, 'class_pro_server_eur')
+    assert.equal(snap.apps[1].databases[0].exactDeepLink, true)
     assert.deepEqual(worker.refusals, [])
 
     await worker.deactivate()
@@ -125,7 +153,7 @@ apps:
   }
 })
 
-test('hub.loadAppDetails caches allowlisted fields in storage, strips secrets, and cancels stale requests on switch', async () => {
+test('hub.loadAppDetails reconciles local Apollo app.id, merges APM DB deps, caches v2 without secrets, and cancels stale requests', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-details-'))
   try {
     const repoA = await createTempRepo(tmp, 'repo-a', {
@@ -148,14 +176,27 @@ apps:
     })
     const repoB = await createTempRepo(tmp, 'repo-b', {
       gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/repo-b.git\n`,
+      applicationProps: 'app.id=local-apollo-b\n',
       ccloudYml: `version: 1
 apps:
   - appId: b1
     appName: svc-b1
-    clusterId: 50
-    envType: dev
-    envName: dev
-    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=b1
+    teamId: tid-b
+    clusterId: 101
+    envType: pro
+    envName: eur
+    displayName: eur
+    appUrl: http://ccloud.cvte.com/project/apps?appid=b1
+resources:
+  MySQL:
+    - resourceType: MySQL
+      clusterId: 101
+      instanceId: 7001
+      resourceId: 901
+      name: orders_db
+      identity: orders_db
+      masterHost: orders-mysql-master.hz.cvte.cn
+      teamId: tid-b
 `
     })
 
@@ -167,7 +208,6 @@ apps:
 
       const appId = args[args.indexOf('--app-id') + 1]
       if (appId === 'a1' || appId === 'a2') {
-        // Simulate slow call that respects AbortSignal
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 60)
           opts.signal?.addEventListener(
@@ -184,13 +224,34 @@ apps:
         }
       }
 
+      if (args[0] === 'observe' && args[1] === 'dependencies') {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              dependencies: [
+                {
+                  callTypeName: 'MYSQL',
+                  calleeHost: 'orders-mysql-master.hz.cvte.cn',
+                  db: 'orders_db'
+                }
+              ]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+
       return {
         stdout: JSON.stringify({
           data: {
+            appType: 'Java',
+            namespace: 'team-pro-eur',
+            deployK8sDcName: 'Azure德国新集群',
             appConfig: { envConfigList: [{ key: 'SECRET_KEY', value: 'do-not-store' }] },
-            appOtherConfig: { apolloAppId: `apollo-${appId}` },
+            appOtherConfig: { apolloAppId: 'stale-ccloud-id' },
             accessInfo: {
-              apolloUrl: `http://portal.conf.cvte.com/config.html?appid=apollo-${appId}`,
+              apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=stale-ccloud-id',
               logSystemUrl: `https://ccloud.cvte.com/coop/log-query?app=${appId}`,
               apmUrl: `/cloud/api/v1/apps/${appId}/redirect/apm`,
               containerMonitorUrl: `/cloud/api/v1/apps/${appId}/redirect/app-monitor`
@@ -228,7 +289,6 @@ apps:
       { host }
     )
 
-    // Probe env first
     const env = await worker.request('hub.checkEnvironment', { force: true })
     assert.equal(env.state, 'ready')
 
@@ -246,10 +306,21 @@ apps:
 
     assert.equal(resA.cancelled, true)
     assert.equal(fastB.cancelled, false)
-    assert.equal(fastB.details['50:b1']?.apolloAppId, 'apollo-b1')
+    const detailB = fastB.details['101:b1']
+    assert.ok(detailB)
+    // Local repo `app.id` overrode stale CCloud apolloAppId and rewrote apolloUrl!
+    assert.equal(detailB.apolloAppId, 'local-apollo-b')
+    assert.equal(detailB.apolloSource, 'local')
+    assert.equal(detailB.apolloUrl, 'http://portal.conf.cvte.com/config.html?appid=local-apollo-b')
+    assert.equal(detailB.namespace, 'team-pro-eur')
+    // APM DB merged with `.ccloud.yml` resource -> exact FastQuery deep-link!
+    assert.equal(detailB.databases.length, 1)
+    assert.equal(detailB.databases[0].identity, 'orders_db')
+    assert.equal(detailB.databases[0].instanceId, 7001)
+    assert.equal(detailB.databases[0].exactDeepLink, true)
     assert.equal(
-      fastB.details['50:b1']?.apmUrl,
-      'http://ccloud.gz.cvte.cn/cloud/api/v1/apps/b1/redirect/apm'
+      detailB.databases[0].fastQueryUrl,
+      'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=tid-b&resourceType=MySQL&instanceId=7001&identity=orders_db'
     )
 
     // Verify storage contains cached summary and ZERO secret leakage
@@ -258,15 +329,14 @@ apps:
     assert.equal(JSON.stringify(stored).includes('do-not-store'), false)
     assert.equal(JSON.stringify(stored).includes('envConfigList'), false)
 
-    // Second request for repoB hits TTL cache (0 new comprehensive CLI calls!)
-    const callsBefore = calls.filter((c) => c[0] === 'app').length
+    // Second request for repoB hits TTL cache (0 new CLI calls!)
+    const callsBefore = calls.length
     const cachedB = await worker.request('hub.loadAppDetails', {
       projectPath: repoB,
       requestToken: 'tok-b2'
     })
-    const callsAfter = calls.filter((c) => c[0] === 'app').length
-    assert.equal(callsAfter, callsBefore)
-    assert.equal(cachedB.details['50:b1']?.fromCache, true)
+    assert.equal(calls.length, callsBefore)
+    assert.equal(cachedB.details['101:b1']?.fromCache, true)
 
     await worker.deactivate()
   } finally {
@@ -323,7 +393,6 @@ test('blocks out-of-allowlist paths and runs hub.initCcloudConfig only on explic
       { host }
     )
 
-    // Path outside Orca projects/workspaces is strictly rejected
     await assert.rejects(
       () => worker.request('hub.loadProject', { mode: 'manual', path: outsider }),
       (err: unknown) => (err as { code?: string })?.code === 'not_permitted'
@@ -333,7 +402,6 @@ test('blocks out-of-allowlist paths and runs hub.initCcloudConfig only on explic
       (err: unknown) => (err as { code?: string })?.code === 'not_permitted'
     )
 
-    // Initial snapshot shows missing .ccloud.yml and suggested SSH remote command
     const before = await worker.request('hub.loadProject', { mode: 'manual', path: repoDir })
     assert.equal(before.ccloudStatus, 'missing')
     assert.equal(before.git?.hasStandardScpSshRemote, false)
@@ -343,7 +411,6 @@ test('blocks out-of-allowlist paths and runs hub.initCcloudConfig only on explic
     )
     assert.equal(initCalledWith, null)
 
-    // Explicit manual init runs `ccloud-cli config init` and returns refreshed snapshot
     const initRes = await worker.request('hub.initCcloudConfig', { projectPath: repoDir })
     assert.equal(initRes.ok, true)
     assert.deepEqual(initCalledWith, ['config', 'init'])

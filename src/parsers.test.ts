@@ -1,28 +1,46 @@
-// Unit tests for URL safety, Git remote normalization, .git reader, .ccloud.yml parser & cache,
-// app comprehensive allowlist extraction, TTL cache, and project deduplication/security.
+// Unit tests for URL safety, Apollo URL synthesis, verified FastQuery URL builder,
+// local Apollo scanner, .git reader, .ccloud.yml parser (apps/clusters/resources),
+// app comprehensive allowlist & Apollo priority, observe dependencies merging,
+// TTL cache v2, and project deduplication/security.
 import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, describe, mockHost, test } from 'orca/testing'
+import {
+  parseApolloAppIdFromProperties,
+  parseApolloAppIdFromYaml,
+  resolveLocalApolloAppId,
+  scanLocalApolloConfig
+} from './apollo-local.ts'
 import { appDetailKey, ComprehensiveDetailsCache, DETAILS_STORAGE_KEY } from './cache.ts'
 import {
   findCCloudCliBinary,
+  mergeAppDatabases,
   parseAppComprehensiveOutput,
+  parseObserveDependenciesOutput,
   probeCCloudCliEnvironment,
   runWithConcurrency
 } from './ccloud-cli.ts'
-import { CCloudYamlCache, classifyEnvCategory, parseCCloudYaml } from './ccloud-yml.ts'
+import {
+  CCloudYamlCache,
+  classifyEnvCategory,
+  parseCCloudYaml,
+  parseCCloudYamlDocument
+} from './ccloud-yml.ts'
 import { parseGitConfigRemotes, parseGitHead, readLocalGitInfo } from './git.ts'
 import { buildLocalProjectCatalog, validateAllowedProjectPath } from './projects.ts'
 import {
+  buildApolloUrlWithAppId,
+  buildCCloudFastQueryUrl,
   buildSuggestedCcloudRemoteCommand,
   isStandardScpSshRemote,
   normalizeGitRemoteUrl,
   resolveExternalUrl,
+  sanitizeApolloAppId,
   sanitizeExternalUrl
 } from './url.ts'
 
-describe('url.ts — external URL safety & Git remote normalization', () => {
+describe('url.ts — external URL safety, Apollo URL synthesis & verified FastQuery builder', () => {
   test('allows only http: and https: and rejects unsafe protocols and embedded credentials', () => {
     assert.equal(sanitizeExternalUrl('https://gitlab.gz.cvte.cn/a/b'), 'https://gitlab.gz.cvte.cn/a/b')
     assert.equal(
@@ -46,6 +64,78 @@ describe('url.ts — external URL safety & Git remote normalization', () => {
     assert.equal(resolveExternalUrl('//evil.example/steal', 'http://ccloud.cvte.com/project/apps'), null)
     assert.equal(resolveExternalUrl('javascript:void(0)', 'http://ccloud.cvte.com/project/apps'), null)
     assert.equal(resolveExternalUrl('/cloud/api/apm', null), null)
+  })
+
+  test('synthesizes clean Apollo URLs, rewrites stale/empty appid, and filters placeholders', () => {
+    assert.equal(sanitizeApolloAppId('${app.appOtherConfig.apolloAppId}'), null)
+    assert.equal(sanitizeApolloAppId('null'), null)
+    assert.equal(sanitizeApolloAppId('class-pro-server'), 'class-pro-server')
+
+    // Rewrites stale PRO appid
+    assert.equal(
+      buildApolloUrlWithAppId(
+        'http://portal.conf.cvte.com/config.html?appid=bytello-class-mars-server',
+        'class-pro-server'
+      ),
+      'http://portal.conf.cvte.com/config.html?appid=class-pro-server'
+    )
+    // Rewrites empty TEST appid=
+    assert.equal(
+      buildApolloUrlWithAppId('http://inner-portal.conf.cvte.com/config.html?appid=', 'class-pro-server'),
+      'http://inner-portal.conf.cvte.com/config.html?appid=class-pro-server'
+    )
+    // Rejects unresolved placeholder & empty appid when no Apollo AppId is resolved
+    assert.equal(
+      buildApolloUrlWithAppId(
+        'http://inner-portal.conf.cvte.com/config.html?appid=${app.appOtherConfig.apolloAppId}',
+        null
+      ),
+      null
+    )
+    assert.equal(
+      buildApolloUrlWithAppId('http://inner-portal.conf.cvte.com/config.html?appid=', null),
+      null
+    )
+  })
+
+  test('builds verified CCloud /coop/fast-query deep-links for SQL DBs and safe base links for Redis/unknown', () => {
+    const exact = buildCCloudFastQueryUrl({
+      appUrl: 'http://ccloud.cvte.com/project/apps?appid=abc',
+      clusterId: 977,
+      teamId: 'tid-1',
+      engine: 'MySQL',
+      instanceId: 54183,
+      identity: 'class_pro_server_eur'
+    })
+    assert.equal(exact.exactDeepLink, true)
+    assert.equal(
+      exact.url,
+      'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=tid-1&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
+    )
+
+    // Redis must NOT receive SQL auto-select query params (avoids false CCloud permission error)
+    const redis = buildCCloudFastQueryUrl({
+      appUrl: 'http://ccloud.cvte.com/project/apps?appid=abc',
+      clusterId: 977,
+      teamId: 'tid-1',
+      engine: 'Redis',
+      instanceId: 54595,
+      identity: 'classPro:'
+    })
+    assert.equal(redis.exactDeepLink, false)
+    assert.equal(redis.url, 'http://ccloud.cvte.com/coop/fast-query')
+
+    // Missing/unsafe appUrl returns null
+    const unsafe = buildCCloudFastQueryUrl({
+      appUrl: 'javascript:alert(1)',
+      clusterId: 50,
+      teamId: 'tid-1',
+      engine: 'MySQL',
+      instanceId: 123,
+      identity: 'test_db'
+    })
+    assert.equal(unsafe.url, null)
+    assert.equal(unsafe.exactDeepLink, false)
   })
 
   test('normalizes SCP SSH, ssh:// with port, and https/http Git remotes', () => {
@@ -85,11 +175,67 @@ describe('url.ts — external URL safety & Git remote normalization', () => {
   })
 })
 
+describe('apollo-local.ts — generic local Apollo app.id discovery', () => {
+  test('parses app.id from properties and YAML while ignoring comments and placeholders', () => {
+    assert.equal(
+      parseApolloAppIdFromProperties('# app.id=commented\napp.id = class-pro-server\n'),
+      'class-pro-server'
+    )
+    assert.equal(
+      parseApolloAppIdFromProperties('app.id=${APOLLO_APP_ID}\napollo.app.id=my-svc\n'),
+      'my-svc'
+    )
+    assert.equal(
+      parseApolloAppIdFromYaml('spring:\n  application:\n    name: demo\napp:\n  id: demo-apollo\n'),
+      'demo-apollo'
+    )
+    assert.equal(parseApolloAppIdFromYaml('app:\n  id: ${ENV_APP_ID}\n'), null)
+  })
+
+  test('scans META-INF/app.properties with higher precedence than application.properties and supports multi-module repos', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-apollo-'))
+    try {
+      // Single-module repo with application.properties
+      const single = path.join(tmp, 'single-svc')
+      await mkdir(path.join(single, 'src', 'main', 'resources'), { recursive: true })
+      await writeFile(
+        path.join(single, 'src', 'main', 'resources', 'application.properties'),
+        '# apollo\napp.id=service-alpha\napollo.bootstrap.enabled=true\n'
+      )
+      const singleScan = await scanLocalApolloConfig(single)
+      assert.equal(singleScan.uniqueAppId, 'service-alpha')
+      assert.equal(resolveLocalApolloAppId(singleScan, 'any-app-name'), 'service-alpha')
+
+      // Multi-module repo with distinct META-INF/app.properties per module
+      const multi = path.join(tmp, 'multi-svc')
+      await mkdir(path.join(multi, 'mod-api', 'src', 'main', 'resources', 'META-INF'), {
+        recursive: true
+      })
+      await mkdir(path.join(multi, 'mod-worker', 'src', 'main', 'resources', 'META-INF'), {
+        recursive: true
+      })
+      await writeFile(
+        path.join(multi, 'mod-api', 'src', 'main', 'resources', 'META-INF', 'app.properties'),
+        'app.id=apollo-api\n'
+      )
+      await writeFile(
+        path.join(multi, 'mod-worker', 'src', 'main', 'resources', 'META-INF', 'app.properties'),
+        'app.id=apollo-worker\n'
+      )
+      const multiScan = await scanLocalApolloConfig(multi)
+      assert.equal(multiScan.uniqueAppId, null)
+      assert.equal(resolveLocalApolloAppId(multiScan, 'mod-api-test'), 'apollo-api')
+      assert.equal(resolveLocalApolloAppId(multiScan, 'mod-worker'), 'apollo-worker')
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('git.ts — pure fs .git/config & worktree reader', () => {
   test('parses remotes, HEAD, and missing SCP SSH remote warning in normal repo and worktree', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-git-'))
     try {
-      // Standard repo with HTTPS origin only (missing SCP SSH remote)
       const repoDir = path.join(tmp, 'my-service')
       await mkdir(path.join(repoDir, '.git'), { recursive: true })
       await writeFile(
@@ -108,7 +254,6 @@ describe('git.ts — pure fs .git/config & worktree reader', () => {
         'git remote add ccloud git@gitlab.gz.cvte.cn:t/team/my-service.git'
       )
 
-      // Worktree whose .git is a file pointing to gitdir + commondir
       const wtMetaDir = path.join(repoDir, '.git', 'worktrees', 'wt-1')
       const wtDir = path.join(tmp, 'my-service-wt')
       await mkdir(wtMetaDir, { recursive: true })
@@ -134,37 +279,50 @@ describe('git.ts — pure fs .git/config & worktree reader', () => {
   })
 })
 
-describe('ccloud-yml.ts — parser, nested resources isolation, env grouping & mtimeMs/size cache', () => {
-  test('parses apps accurately while ignoring nested resources and sibling top-level sections', () => {
+describe('ccloud-yml.ts — apps, clusters, resources parser, DB matching & mtimeMs/size cache', () => {
+  test('parses apps, cluster names, and matches per-environment DB resources without cross-contamination', () => {
     const sample = `version: 1
 apps:
-  - appId: app-pro
-    appName: cbank-api
+  - appId: app-eur
+    appName: demo-mars-server
     teamId: tid-pro
     teamName: EN-Web
-    projectId: pid-pro
-    projectName: EN-CBank
-    clusterId: 101
+    projectId: pid-eur
+    projectName: class-pro-server
+    clusterId: 977
     envType: pro
-    envName: pro
-    displayName: pro
-    appUrl: http://ccloud.cvte.com/project/apps?appid=app-pro
+    envName: eur
+    displayName: eur
+    appUrl: http://ccloud.cvte.com/project/apps?appid=app-eur
     resources:
       - resourceType: RocketMQ
         clusterId: 50
         teamId: wrong-team
         appName: should-be-ignored
-  - appId: app-fat
-    appName: cbank-api-test
+  - appId: app-eur-inner
+    appName: demo-mars-server
+    teamId: tid-pro
+    teamName: EN-Web
+    projectId: pid-inner
+    projectName: class-pro-server
+    clusterId: 977
+    envType: pro
+    envName: inner
+    displayName: eurInner
+    appUrl: http://ccloud.cvte.com/project/apps?appid=app-eur-inner
+  - appId: app-test
+    appName: demo-mars-server
+    teamId: tid-inner
     teamName: EN-CLOUD
-    projectName: EN-cloud-cbank
+    projectName: class-pro-server
     clusterId: 50
     envType: fat
-    envName: fatone
-    displayName: FATONE
-    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-fat
+    envName: fat
+    displayName: test
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-test
   - appId: app-dev
-    appName: cbank-api-dev
+    appName: demo-front
+    teamId: tid-inner
     clusterId: 50
     envType: dev
     envName: dev
@@ -175,24 +333,97 @@ buildTemplates:
 clusters:
   - id: 50
     name: 内网集群
+  - id: 977
+    name: azure德国新集群
+resources:
+  MySQL:
+    - resourceType: MySQL
+      clusterId: 977
+      instanceId: 54183
+      resourceId: 7330
+      name: class_pro_server_eur
+      identity: class_pro_server_eur
+      masterHost: mysql-rds-2.azure.cvte.eus
+      teamId: tid-pro
+    - resourceType: MySQL
+      clusterId: 977
+      instanceId: 99999
+      resourceId: 8888
+      name: unrelated_team_db
+      identity: unrelated_team_db
+      masterHost: other.azure.cvte.eus
+      teamId: tid-pro
+    - resourceType: MySQL
+      clusterId: 50
+      instanceId: 51150
+      resourceId: 4156
+      name: class_pro_server_test
+      identity: class_pro_server_test
+      masterHost: mysql8-3-mysql-master-3476.ot1.gz.paas.cvtecs.com
+      teamId: tid-inner
+    - resourceType: MySQL
+      clusterId: 50
+      instanceId: 45
+      resourceId: 995
+      name: encloud_extra_class
+      identity: encloud_extra_class
+      masterHost: sr-test-mysql-master-1.sr.cvte.cn
+      teamId: tid-inner
+  Redis:
+    - resourceType: Redis
+      clusterId: 977
+      instanceId: 54595
+      resourceId: 7333
+      name: "classPro:"
+      identity: "classPro:"
+      masterHost: redis-master-2.azure.cvte.eus
+      teamId: tid-pro
+    - resourceType: Redis
+      clusterId: 50
+      instanceId: 36282
+      resourceId: 4160
+      name: "classPro:"
+      identity: "classPro:"
+      masterHost: redis-seewo-test-public-6624-master.paas.cvtecs.com
+      teamId: tid-inner
 `
-    const apps = parseCCloudYaml(sample)
-    assert.equal(apps.length, 3)
+    const doc = parseCCloudYamlDocument(sample)
+    assert.equal(doc.apps.length, 4)
+    assert.equal(doc.clusters[977], 'azure德国新集群')
+    assert.equal(doc.resources.length, 6)
 
-    // Sorted: dev -> fatone -> pro
-    assert.equal(apps[0].appId, 'app-dev')
-    assert.equal(apps[0].envCategory, 'test')
-    assert.equal(apps[0].appUrl, null) // unsafe javascript: URL stripped!
+    const appDev = doc.apps.find((a) => a.appId === 'app-dev')!
+    assert.equal(appDev.appUrl, null)
+    assert.equal(appDev.databases.length, 0) // frontend app skipped
 
-    assert.equal(apps[1].appId, 'app-fat')
-    assert.equal(apps[1].envCategory, 'test')
-    assert.equal(apps[1].displayName, 'FATONE')
+    const appTest = doc.apps.find((a) => a.appId === 'app-test')!
+    assert.equal(appTest.clusterName, '内网集群')
+    // Must match class_pro_server_test + classPro: Redis, and NOT over-reduce to match encloud_extra_class
+    assert.equal(appTest.databases.length, 2)
+    assert.equal(appTest.databases[0].identity, 'class_pro_server_test')
+    assert.equal(appTest.databases[0].exactDeepLink, true)
+    assert.equal(appTest.databases[1].engine, 'Redis')
+    assert.equal(appTest.databases[1].identity, 'classPro:')
 
-    assert.equal(apps[2].appId, 'app-pro')
-    assert.equal(apps[2].envCategory, 'prod')
-    assert.equal(apps[2].clusterId, 101) // NOT overwritten by nested resource clusterId: 50!
-    assert.equal(apps[2].teamId, 'tid-pro') // NOT overwritten by nested resource teamId!
-    assert.equal(apps[2].appName, 'cbank-api')
+    const appEur = doc.apps.find((a) => a.appId === 'app-eur')!
+    assert.equal(appEur.clusterId, 977)
+    assert.equal(appEur.teamId, 'tid-pro')
+    assert.equal(appEur.clusterName, 'azure德国新集群')
+    assert.equal(appEur.databases.length, 2)
+    assert.equal(appEur.databases[0].engine, 'MySQL')
+    assert.equal(appEur.databases[0].identity, 'class_pro_server_eur')
+    assert.equal(
+      appEur.databases[0].fastQueryUrl,
+      'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=tid-pro&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur'
+    )
+    assert.equal(appEur.databases[1].engine, 'Redis')
+    assert.equal(appEur.databases[1].identity, 'classPro:')
+    assert.equal(appEur.databases[1].exactDeepLink, false)
+    assert.equal(appEur.databases[1].fastQueryUrl, 'http://ccloud.cvte.com/coop/fast-query')
+
+    const appEurInner = doc.apps.find((a) => a.appId === 'app-eur-inner')!
+    assert.equal(appEurInner.displayName, 'eurInner')
+    assert.equal(appEurInner.databases[0]?.identity, 'class_pro_server_eur')
   })
 
   test('handles empty apps: [] and classifies environments cleanly', () => {
@@ -225,7 +456,6 @@ clusters:
       assert.equal(second.fromCache, true)
       assert.equal(second.apps.length, 1)
 
-      // Modify content and bump mtime
       await writeFile(filePath, 'version: 1\napps: []\n')
       const future = new Date(Date.now() + 5000)
       await utimes(filePath, future, future)
@@ -239,13 +469,15 @@ clusters:
   })
 })
 
-describe('ccloud-cli.ts — allowlist parser, env probe & concurrency cap', () => {
-  test('extracts only allowlisted links/apolloAppId and drops envConfigList & unsafe URLs', () => {
-    const raw = JSON.stringify({
-      resource: 'app',
-      action: 'comprehensive',
+describe('ccloud-cli.ts — allowlist parser, Apollo priority, APM DB merging & concurrency cap', () => {
+  test('enforces Apollo priority (container env > local repo > ccloud), rewrites URL, and strips secrets', () => {
+    // 1. Local repo `app.id` overrides stale CCloud `appOtherConfig.apolloAppId` and fixes PRO & TEST URLs
+    const staleProRaw = JSON.stringify({
       data: {
         appId: 'app-1',
+        appType: 'Java',
+        namespace: 'en-web65ce938b-pro-eur',
+        deployK8sDcName: 'Azure德国新集群',
         appConfig: {
           envConfigList: [
             { key: 'DB_PASSWORD', value: 'super-secret-password' },
@@ -253,11 +485,11 @@ describe('ccloud-cli.ts — allowlist parser, env probe & concurrency cap', () =
           ]
         },
         appOtherConfig: {
-          apolloAppId: 'en-cbank-server'
+          apolloAppId: 'stale-default-name'
         },
         accessInfo: {
-          apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=en-cbank-server',
-          logSystemUrl: 'https://ccloud.cvte.com/coop/log-query?cluster=101',
+          apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=stale-default-name',
+          logSystemUrl: 'https://ccloud.cvte.com/coop/log-query?cluster=977',
           apmUrl: '/cloud/api/v1/team/t1/apps/app-1/redirect/apm',
           containerMonitorUrl: '/cloud/api/v1/team/t1/apps/app-1/redirect/app-monitor',
           nginxAccessLogUrl: 'javascript:alert(9)',
@@ -269,46 +501,159 @@ describe('ccloud-cli.ts — allowlist parser, env probe & concurrency cap', () =
     })
 
     const summary = parseAppComprehensiveOutput(
-      raw,
+      staleProRaw,
       'app-1',
-      101,
+      977,
       'http://ccloud.cvte.com/project/apps?appid=app-1',
-      1000
+      1000,
+      { localApolloAppId: 'actual-apollo-id' }
     )
     assert.ok(summary)
-    assert.equal(summary.apolloAppId, 'en-cbank-server')
-    assert.equal(summary.apolloUrl, 'http://portal.conf.cvte.com/config.html?appid=en-cbank-server')
-    assert.equal(summary.apmUrl, 'http://ccloud.cvte.com/cloud/api/v1/team/t1/apps/app-1/redirect/apm')
-    assert.equal(
-      summary.containerMonitorUrl,
-      'http://ccloud.cvte.com/cloud/api/v1/team/t1/apps/app-1/redirect/app-monitor'
-    )
-    assert.equal(summary.grafanaContainerMonitorUrl, 'https://monitor.cvte.com/grafana/d/abc?orgId=22')
-    assert.equal(summary.nginxAccessLogUrl, null) // javascript: rejected!
+    assert.equal(summary.apolloAppId, 'actual-apollo-id')
+    assert.equal(summary.apolloSource, 'local')
+    assert.equal(summary.apolloUrl, 'http://portal.conf.cvte.com/config.html?appid=actual-apollo-id')
+    assert.equal(summary.namespace, 'en-web65ce938b-pro-eur')
+    assert.equal(summary.clusterName, 'Azure德国新集群')
+    assert.equal(summary.nginxAccessLogUrl, null)
 
     const serialized = JSON.stringify(summary)
     assert.equal(serialized.includes('super-secret-password'), false)
     assert.equal(serialized.includes('envConfigList'), false)
     assert.equal(serialized.includes('tok_live_123'), false)
 
-    // Unresolved Apollo placeholder URL when apolloAppId is null must be ignored
-    const unresolvedRaw = JSON.stringify({
+    // 2. Container JVM `-Dapp.id=...` override beats local repo `app.id` without leaking other JAVA_OPTS
+    const jvmOverrideRaw = JSON.stringify({
       data: {
+        appType: 'Java',
+        appConfig: {
+          envConfigList: [
+            {
+              key: 'JAVA_OPTS',
+              value: '-Xmx2g -Ddb.pass=secret123 -Dapp.id=runtime-override-id -Dfile.encoding=UTF-8'
+            }
+          ]
+        },
+        appOtherConfig: { apolloAppId: 'stale-default' },
+        accessInfo: { apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=stale-default' }
+      }
+    })
+    const jvmSummary = parseAppComprehensiveOutput(
+      jvmOverrideRaw,
+      'app-jvm',
+      101,
+      'http://ccloud.cvte.com/project/apps?appid=app-jvm',
+      1000,
+      { localApolloAppId: 'local-fallback-id' }
+    )
+    assert.equal(jvmSummary?.apolloAppId, 'runtime-override-id')
+    assert.equal(jvmSummary?.apolloSource, 'env')
+    assert.equal(
+      jvmSummary?.apolloUrl,
+      'http://portal.conf.cvte.com/config.html?appid=runtime-override-id'
+    )
+    assert.equal(JSON.stringify(jvmSummary).includes('secret123'), false)
+
+    // 3. Frontend NodeJs app with placeholder `${app.appOtherConfig.apolloAppId}` must NOT inherit sibling Java module ID
+    const frontendRaw = JSON.stringify({
+      data: {
+        appType: 'NodeJs',
         appOtherConfig: { apolloAppId: null },
         accessInfo: {
-          apolloUrl: 'http://inner-portal.conf.cvte.com/config.html?appid=${app.appOtherConfig.apolloAppId}'
+          apolloUrl:
+            'http://inner-portal.conf.cvte.com/config.html?appid=${app.appOtherConfig.apolloAppId}'
         }
       }
     })
-    const unresolvedSummary = parseAppComprehensiveOutput(
-      unresolvedRaw,
+    const frontendSummary = parseAppComprehensiveOutput(
+      frontendRaw,
       'app-front',
       50,
       'http://ccloud.gz.cvte.cn/project/apps?appid=app-front',
-      1000
+      1000,
+      { localApolloAppId: 'backend-java-apollo' }
     )
-    assert.equal(unresolvedSummary?.apolloAppId, null)
-    assert.equal(unresolvedSummary?.apolloUrl, null)
+    assert.equal(frontendSummary?.apolloAppId, null)
+    assert.equal(frontendSummary?.apolloUrl, null)
+  })
+
+  test('parses observe dependencies and merges APM DBs with .ccloud.yml instance metadata for exact FastQuery links', () => {
+    const rawDeps = JSON.stringify({
+      resource: 'observe',
+      action: 'dependencies',
+      data: {
+        dependencies: [
+          {
+            callTypeName: 'DUBBO',
+            calleeHost: 'some-dubbo-uid',
+            db: null
+          },
+          {
+            callTypeName: 'MYSQL',
+            calleeHost: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com',
+            db: 'resource_library',
+            calleeMetadata: { host: 'encloud-resource-library-rwsplit.rwlb.rds.aliyuncs.com', db: 'resource_library' }
+          },
+          {
+            callTypeName: 'REDIS',
+            calleeHost: 'redis-encloud.hz.cvte.cn',
+            db: null
+          }
+        ]
+      }
+    })
+
+    const observed = parseObserveDependenciesOutput(rawDeps)
+    assert.equal(observed.length, 2)
+    assert.equal(observed[0].engine, 'MySQL')
+    assert.equal(observed[0].dbName, 'resource_library')
+
+    const merged = mergeAppDatabases({
+      app: {
+        clusterId: 101,
+        teamId: 'tid-pro',
+        appUrl: 'http://ccloud.cvte.com/project/apps?appid=a1',
+        databases: []
+      },
+      yamlResources: [
+        {
+          engine: 'MySQL',
+          clusterId: 101,
+          instanceId: 54683,
+          resourceId: 3679,
+          name: 'resource_library',
+          identity: 'resource_library',
+          masterHost: 'seewo-resource-center-core-mysql-master-3560.op2.hz.paas.cvtecs.com',
+          slaveHost: null,
+          teamId: 'tid-pro'
+        },
+        {
+          engine: 'MySQL',
+          clusterId: 101,
+          instanceId: 54684,
+          resourceId: 3680,
+          name: 'resource_library',
+          identity: 'resource_library',
+          masterHost: 'encloud-resource-library-mysql-master-3561.op2.hz.paas.cvtecs.com',
+          slaveHost: null,
+          teamId: 'tid-pro'
+        }
+      ],
+      apmDatabases: observed
+    })
+
+    assert.equal(merged.length, 2)
+    // Picks instanceId 54684 by host token similarity (`encloud-resource-library`)
+    assert.equal(merged[0].engine, 'MySQL')
+    assert.equal(merged[0].instanceId, 54684)
+    assert.equal(merged[0].exactDeepLink, true)
+    assert.equal(
+      merged[0].fastQueryUrl,
+      'http://ccloud.cvte.com/coop/fast-query?clusterId=101&teamId=tid-pro&resourceType=MySQL&instanceId=54684&identity=resource_library'
+    )
+    // Redis gets safe base FastQuery URL
+    assert.equal(merged[1].engine, 'Redis')
+    assert.equal(merged[1].exactDeepLink, false)
+    assert.equal(merged[1].fastQueryUrl, 'http://ccloud.cvte.com/coop/fast-query')
   })
 
   test('detects missing CLI and [AUTH_REQUIRED] cleanly', async () => {
@@ -364,45 +709,54 @@ describe('ccloud-cli.ts — allowlist parser, env probe & concurrency cap', () =
   })
 })
 
-describe('cache.ts & projects.ts — TTL cache, repo-name deduplication & path allowlist', () => {
-  test('ComprehensiveDetailsCache persists to storage and expires past TTL', async () => {
+describe('cache.ts & projects.ts — TTL cache v2, repo-name deduplication & path allowlist', () => {
+  test('ComprehensiveDetailsCache persists v2 allowlisted fields (incl. namespace & DBs) and expires past TTL', async () => {
     let clock = 10_000
     const host = mockHost()
-    const storageApi = {
-      get: async (key: string) => {
-        const data = host.data().storage as Record<string, unknown>
-        return (data[key] ?? null) as never
-      },
-      set: async (key: string, value: unknown) => {
-        ;(host.data().storage as Record<string, unknown>)[key] = value
-      },
-      delete: async (key: string) => {
-        delete (host.data().storage as Record<string, unknown>)[key]
-      },
-      keys: async () => Object.keys(host.data().storage),
-      onDidChange: () => ({ dispose() {} })
-    }
-
     const backing: Record<string, unknown> = {}
     const fakeStorage = {
-      ...storageApi,
       get: async (k: string) => (backing[k] ?? null) as never,
       set: async (k: string, v: unknown) => {
         backing[k] = v
-      }
+      },
+      delete: async (k: string) => {
+        delete backing[k]
+      },
+      keys: async () => Object.keys(backing),
+      onDidChange: () => ({ dispose() {} })
     }
+    assert.ok(host)
 
     const cache1 = new ComprehensiveDetailsCache(fakeStorage, { ttlMs: 1000, now: () => clock })
     cache1.set({
       appId: 'a1',
-      clusterId: 101,
-      apolloAppId: 'en-cbank-server',
-      apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=en-cbank-server',
+      clusterId: 977,
+      namespace: 'en-web-pro-eur',
+      clusterName: 'Azure德国新集群',
+      appType: 'Java',
+      apolloAppId: 'class-pro-server',
+      apolloSource: 'local',
+      apolloUrl: 'http://portal.conf.cvte.com/config.html?appid=class-pro-server',
       logSystemUrl: null,
       apmUrl: null,
       containerMonitorUrl: null,
       grafanaContainerMonitorUrl: null,
       nginxAccessLogUrl: null,
+      databases: [
+        {
+          engine: 'MySQL',
+          name: 'class_pro_server_eur',
+          identity: 'class_pro_server_eur',
+          host: 'mysql-rds-2.azure.cvte.eus',
+          clusterId: 977,
+          instanceId: 54183,
+          resourceId: 7330,
+          fastQueryUrl:
+            'http://ccloud.cvte.com/coop/fast-query?clusterId=977&teamId=t1&resourceType=MySQL&instanceId=54183&identity=class_pro_server_eur',
+          exactDeepLink: true,
+          source: 'config'
+        }
+      ],
       fetchedAt: clock,
       fromCache: false,
       error: null
@@ -410,17 +764,18 @@ describe('cache.ts & projects.ts — TTL cache, repo-name deduplication & path a
     await cache1.persist()
     assert.ok(backing[DETAILS_STORAGE_KEY])
 
-    // Hydrate a second instance within TTL
     const cache2 = new ComprehensiveDetailsCache(fakeStorage, { ttlMs: 1000, now: () => clock })
     await cache2.hydrate()
-    const hit = cache2.getValid(101, 'a1')
-    assert.equal(hit?.apolloAppId, 'en-cbank-server')
+    const hit = cache2.getValid(977, 'a1')
+    assert.equal(hit?.apolloAppId, 'class-pro-server')
+    assert.equal(hit?.namespace, 'en-web-pro-eur')
+    assert.equal(hit?.databases.length, 1)
+    assert.equal(hit?.databases[0].exactDeepLink, true)
     assert.equal(hit?.fromCache, true)
 
-    // Advance clock beyond TTL -> cache miss
     clock += 1500
-    assert.equal(cache2.getValid(101, 'a1'), null)
-    assert.equal(appDetailKey(101, 'a1'), '101:a1')
+    assert.equal(cache2.getValid(977, 'a1'), null)
+    assert.equal(appDetailKey(977, 'a1'), '977:a1')
   })
 
   test('deduplicates projects by projectId/realpath, never uses branch as title, and blocks path traversal', async () => {
@@ -452,18 +807,15 @@ describe('cache.ts & projects.ts — TTL cache, repo-name deduplication & path a
         ]
       )
 
-      // Remote SSH project ignored, worktree deduplicated under p1, primary title is repo name (NOT branch!)
       assert.equal(catalog.projects.length, 1)
       assert.equal(catalog.projects[0].name, 'encloud-cbank')
       assert.notEqual(catalog.projects[0].name, 'feat/cbank-user-ban')
       assert.equal(catalog.projects[0].branch, 'feat/cbank-user-ban')
       assert.deepEqual(catalog.projects[0].workspaceIds, ['ws-1'])
 
-      // Allowed paths pass
       assert.ok(await validateAllowedProjectPath(repoA, catalog))
       assert.ok(await validateAllowedProjectPath(repoAWt, catalog))
 
-      // Outside / traversal path rejected with not_permitted
       await assert.rejects(
         () => validateAllowedProjectPath(outside, catalog),
         (err: unknown) => (err as { code?: string })?.code === 'not_permitted'

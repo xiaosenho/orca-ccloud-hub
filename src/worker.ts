@@ -1,24 +1,35 @@
 // CCloud Hub trusted worker:
 // - Aggregates local Orca projects/workspaces (repo-name-only primary title)
-// - Pure local fs reads for .git/config, .git/HEAD, .ccloud.yml (0 CLI spawns, 0 disk writes on switch)
-// - On-demand async ccloud-cli app comprehensive with concurrency cap, timeout, cancellation & TTL cache
+// - Pure local fs reads for .git/config, .git/HEAD, .ccloud.yml, and local Apollo app.id
+//   (0 CLI spawns, 0 disk writes on switch)
+// - On-demand async ccloud-cli app comprehensive + observe dependencies (bounded concurrency,
+//   timeout, cancellation & 20m TTL allowlisted cache)
 // - Explicit user-triggered `ccloud-cli config init` & environment detection
 import { realpath } from 'node:fs/promises'
+import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  resolveLocalApolloAppId,
+  scanLocalApolloConfig,
+  type LocalApolloScanResult
+} from './apollo-local.ts'
 import { appDetailKey, ComprehensiveDetailsCache, DEFAULT_DETAILS_TTL_MS } from './cache.ts'
 import {
   DEFAULT_COMPREHENSIVE_TIMEOUT_MS,
   DEFAULT_CONCURRENCY,
+  DEFAULT_DEPENDENCIES_TIMEOUT_MS,
   defaultExecFileRunner,
   fetchAppComprehensive,
+  fetchAppDependencies,
   findCCloudCliBinary,
+  mergeAppDatabases,
   probeCCloudCliEnvironment,
   runCCloudConfigInit,
   runWithConcurrency,
   type BinaryResolver,
   type ExecFileRunner
 } from './ccloud-cli.ts'
-import { CCloudYamlCache } from './ccloud-yml.ts'
+import { CCloudYamlCache, matchYamlResourcesForApp, type CCloudYamlResource } from './ccloud-yml.ts'
 import { defaultClipboardWriter, type ClipboardWriter } from './clipboard.ts'
 import { readLocalGitInfo } from './git.ts'
 import {
@@ -44,6 +55,7 @@ export type WorkerDependencies = {
   detailsTtlMs?: number
   detailsConcurrency?: number
   comprehensiveTimeoutMs?: number
+  dependenciesTimeoutMs?: number
 }
 
 let activeDeactivate: (() => void) | null = null
@@ -56,19 +68,54 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   const now = deps.now ?? Date.now
   const concurrency = deps.detailsConcurrency ?? DEFAULT_CONCURRENCY
   const comprehensiveTimeoutMs = deps.comprehensiveTimeoutMs ?? DEFAULT_COMPREHENSIVE_TIMEOUT_MS
+  const dependenciesTimeoutMs = deps.dependenciesTimeoutMs ?? DEFAULT_DEPENDENCIES_TIMEOUT_MS
 
   const yamlCache = new CCloudYamlCache()
   const detailsCache = new ComprehensiveDetailsCache(orca.storage, {
     ttlMs: deps.detailsTtlMs ?? DEFAULT_DETAILS_TTL_MS,
     now
   })
+  const localApolloCache = new Map<string, { scannedAt: number; result: LocalApolloScanResult }>()
+  const LOCAL_APOLLO_CACHE_TTL_MS = 60_000
 
   let cliStatus: CliEnvironmentStatus | null = null
   let envProbeInFlight: Promise<CliEnvironmentStatus> | null = null
   let activeDetailsAbort: AbortController | null = null
   let activeDetailsToken: string | null = null
 
-  async function ensureEnvStatus(force = false, signal?: AbortSignal): Promise<CliEnvironmentStatus> {
+  async function getLocalApolloScan(repoPath: string): Promise<LocalApolloScanResult> {
+    const cached = localApolloCache.get(repoPath)
+    if (cached && now() - cached.scannedAt <= LOCAL_APOLLO_CACHE_TTL_MS) {
+      return cached.result
+    }
+    const result = await scanLocalApolloConfig(repoPath)
+    localApolloCache.set(repoPath, { scannedAt: now(), result })
+    return result
+  }
+
+  function enrichAppsWithLocalContext(
+    apps: readonly CCloudApp[],
+    resources: readonly CCloudYamlResource[],
+    repoName: string,
+    localApolloScan: LocalApolloScanResult
+  ): CCloudApp[] {
+    return apps.map((app) => {
+      const localApolloAppId = resolveLocalApolloAppId(localApolloScan, app.appName)
+      const databases = matchYamlResourcesForApp(app, resources, {
+        repoName,
+        apolloAppId: localApolloAppId
+      })
+      return {
+        ...app,
+        databases
+      }
+    })
+  }
+
+  async function ensureEnvStatus(
+    force = false,
+    signal?: AbortSignal
+  ): Promise<CliEnvironmentStatus> {
     if (!force && cliStatus && cliStatus.state !== 'checking') {
       return cliStatus
     }
@@ -126,9 +173,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       }
     }
 
-    const [gitInfo, primaryCCloud] = await Promise.all([
+    const [gitInfo, primaryCCloud, localApolloScan] = await Promise.all([
       readLocalGitInfo(params.gitTargetPath, params.focusedBranch ?? params.project.branch),
-      yamlCache.readProject(params.ccloudTargetPath)
+      yamlCache.readProject(params.ccloudTargetPath),
+      getLocalApolloScan(params.gitTargetPath)
     ])
 
     let ccloudResult = primaryCCloud
@@ -143,8 +191,15 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       }
     }
 
+    const enrichedApps = enrichAppsWithLocalContext(
+      ccloudResult.apps,
+      ccloudResult.resources,
+      params.project.name || path.basename(params.project.path),
+      localApolloScan
+    )
+
     const cachedDetails: Record<string, AppComprehensiveSummary> = {}
-    for (const app of ccloudResult.apps) {
+    for (const app of enrichedApps) {
       const hit = detailsCache.getValid(app.clusterId, app.appId)
       if (hit) {
         cachedDetails[appDetailKey(app.clusterId, app.appId)] = hit
@@ -159,7 +214,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       git: gitInfo,
       ccloudStatus: ccloudResult.status,
       ccloudError: ccloudResult.error,
-      apps: ccloudResult.apps,
+      apps: enrichedApps,
       details: cachedDetails,
       loadedAt: now()
     }
@@ -268,10 +323,19 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           parsed = await yamlCache.readProject(projectOption.path)
         }
 
+        const localApolloScan = await getLocalApolloScan(canonical)
+        const repoName = projectOption?.name || path.basename(canonical)
+        const enrichedApps = enrichAppsWithLocalContext(
+          parsed.apps,
+          parsed.resources,
+          repoName,
+          localApolloScan
+        )
+
         const resultDetails: Record<string, AppComprehensiveSummary> = {}
         const toFetch: CCloudApp[] = []
 
-        for (const app of parsed.apps) {
+        for (const app of enrichedApps) {
           const key = appDetailKey(app.clusterId, app.appId)
           if (!input.forceRefresh) {
             const hit = detailsCache.getValid(app.clusterId, app.appId)
@@ -337,16 +401,32 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           concurrency,
           async (app) => {
             if (batchAbort.signal.aborted || authInvalidated) return
-            const outcome = await fetchAppComprehensive({
-              cliPath: activeCliPath!,
-              appId: app.appId,
-              clusterId: app.clusterId,
-              appUrl: app.appUrl,
-              signal: batchAbort.signal,
-              timeoutMs: comprehensiveTimeoutMs,
-              execFileRunner,
-              now
-            })
+            const localApolloAppId = resolveLocalApolloAppId(localApolloScan, app.appName)
+
+            const [outcome, depsOutcome] = await Promise.all([
+              fetchAppComprehensive({
+                cliPath: activeCliPath!,
+                appId: app.appId,
+                clusterId: app.clusterId,
+                appUrl: app.appUrl,
+                localApolloAppId,
+                fallbackClusterName: app.clusterName,
+                fallbackDatabases: app.databases,
+                signal: batchAbort.signal,
+                timeoutMs: comprehensiveTimeoutMs,
+                execFileRunner,
+                now
+              }),
+              fetchAppDependencies({
+                cliPath: activeCliPath!,
+                appId: app.appId,
+                clusterId: app.clusterId,
+                signal: batchAbort.signal,
+                timeoutMs: dependenciesTimeoutMs,
+                execFileRunner,
+                now
+              })
+            ])
 
             if (outcome.kind === 'aborted' || batchAbort.signal.aborted) return
 
@@ -364,10 +444,36 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
               return
             }
 
+            // Re-run `.ccloud.yml` resource matching if CCloud revealed a valid Apollo AppId
+            // not present locally, then merge with APM-observed runtime DBs.
+            const refinedConfigDbs =
+              outcome.kind === 'ok' && outcome.summary.apolloAppId
+                ? matchYamlResourcesForApp(app, parsed.resources, {
+                    repoName,
+                    apolloAppId: outcome.summary.apolloAppId
+                  })
+                : app.databases
+
+            const mergedDatabases = mergeAppDatabases({
+              app: {
+                clusterId: app.clusterId,
+                teamId: app.teamId,
+                appUrl: app.appUrl,
+                databases: refinedConfigDbs
+              },
+              yamlResources: parsed.resources,
+              apmDatabases: depsOutcome.aborted ? [] : depsOutcome.databases
+            })
+
+            const finalSummary: AppComprehensiveSummary = {
+              ...outcome.summary,
+              databases: mergedDatabases
+            }
+
             const key = appDetailKey(app.clusterId, app.appId)
-            resultDetails[key] = outcome.summary
+            resultDetails[key] = finalSummary
             if (outcome.kind === 'ok') {
-              detailsCache.set(outcome.summary)
+              detailsCache.set(finalSummary)
               dirtyCache = true
             }
 
@@ -377,7 +483,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
                 {
                   projectPath: canonical,
                   requestToken: input.requestToken,
-                  details: { [key]: outcome.summary }
+                  details: { [key]: finalSummary }
                 },
                 { panel: ctx.panel.id }
               )
@@ -455,6 +561,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       }
 
       yamlCache.invalidate(canonical)
+      localApolloCache.delete(canonical)
       const project =
         catalog.projectByRealPath.get(canonical) ??
         catalog.projects.find((p) => p.path === canonical) ??
