@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ccloud-hub",
   "name": "CCloud Hub",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Quickly jump to CCloud consoles (dev/fat/pro), Apollo configs, GitLab repos, logs and APM from your Orca workspaces.",
   "engines": {
     "orca": ">=1.4.291"
