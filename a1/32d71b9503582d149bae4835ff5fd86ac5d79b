@@ -1,0 +1,43 @@
+src/panel.js
+  5a84c05bc875df7f 1561,1567-1569,1571,1826,2353,2358-2359,2370-2371,2374-2375,2379,2402,2406-2407,2410-2412,2414,2597
+src/ccloud-ops.ts
+  5a84c05bc875df7f 2501-2510,2629-2640
+src/parsers.test.ts
+  5a84c05bc875df7f 1583-1617,1621,1628,1644-1648
+src/panel-webview.test.ts
+  5a84c05bc875df7f 190-195
+src/worker.test.ts
+  5a84c05bc875df7f 1231-1232,1234-1265,1268-1274,1279-1281,1292-1297
+src/worker.ts
+  5a84c05bc875df7f 2508-2519,2540-2541,2595-2607,2638-2639
+scripts/headless/audit.mjs
+  5a84c05bc875df7f 739-740,747-748,754-755,930,932-933,938-945,947-955,957-964
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "a132d71b9503582d149bae4835ff5fd86ac5d79b",
+  "prompts": {
+    "5a84c05bc875df7f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "bbebded6-b2f8-4853-aefa-5d68e85cf9cb",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 213,
+      "total_deletions": 41,
+      "accepted_lines": 213,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/c46995a657ee5e1f8de1accc50007794f0c3e495b4c123fe7c1f75e36aa77099",
+      "token_usage": {
+        "input_tokens": 111175,
+        "output_tokens": 38304,
+        "cache_read_tokens": 1421507,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
