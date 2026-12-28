@@ -1,0 +1,41 @@
+src/panel.html
+  ca81b2a0b79379c7 12
+scripts/headless/server.mjs
+  ca81b2a0b79379c7 44,95-96,98
+scripts/headless/audit.mjs
+  ca81b2a0b79379c7 115-116,118-124,126,141,147-250,341-342,344-345,462-463,465-467,472-474,518-519,527,531-536,581-582,611,619,680-681,685-686,704,776,794,802,805,810,813,815-818,822-823,828-829,831-832,834-835,851-855,857,861-862,926-929,945-946,982
+src/panel.js
+  ca81b2a0b79379c7 87-92,114-140,143-157,159-236,546,551-552,558,566,642-646,648,677,777,779,782,785,792,811,1016,1223,1263-1264,1266,1273,1286,1288,1304,1361,1421,1423,1447,1467,1472,1515-1519,1530-1531,1538-1541,1545,1559-1560,2664-2692,2694
+src/panel.css
+  ca81b2a0b79379c7 116-117,152,251-253,257-258,390-403,420
+src/panel-webview.test.ts
+  ca81b2a0b79379c7 115,248-360
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "c86f6048489995fada701a59dd960c4a3dac7495",
+  "prompts": {
+    "ca81b2a0b79379c7": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d44bcfc55ffeGgXhXdmsy9sPMr",
+        "model": "opencodego/deepseek-v4.1-flash"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 536,
+      "total_deletions": 123,
+      "accepted_lines": 525,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/0d754bee5bf6ad3f43a6495dcd5e53d0f6572cba616094d76482425a34b0e080",
+      "token_usage": {
+        "input_tokens": 661260,
+        "output_tokens": 52678,
+        "cache_read_tokens": 9794816,
+        "cache_creation_tokens": 0,
+        "total_cost": null
+      }
+    }
+  }
+}
