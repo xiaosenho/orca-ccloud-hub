@@ -10,6 +10,7 @@ import path from 'node:path'
 import {
   databaseEngineOrder,
   expandAppEnvTokens,
+  getNonProCandidateAppsForBuildTemplate,
   inferPortFromHost,
   isDatabaseIdentityEnvCompatible,
   isLikelyFrontendAppName,
@@ -25,6 +26,8 @@ import type {
   AppComprehensiveSummary,
   AppDatabaseInfo,
   BuildImageArtifact,
+  BuildLogArtifacts,
+  BuildTaskKind,
   BuildTaskPhase,
   BuildTaskSummary,
   BuildTemplateDetailSummary,
@@ -32,7 +35,8 @@ import type {
   CCloudBuildTemplate,
   CliEnvironmentStatus,
   DatabaseEngine,
-  GetBuildLogResult
+  GetBuildLogResult,
+  PushImageTaskMeta
 } from './protocol.ts'
 import {
   buildApolloUrlWithAppId,
@@ -41,8 +45,10 @@ import {
   buildFullImageRef,
   DEFAULT_CCLOUD_BUILD_ORIGIN,
   extractUrlOrigin,
+  isNoImageScriptTaskCode,
   resolveExternalUrl,
-  sanitizeApolloAppId
+  sanitizeApolloAppId,
+  sanitizeExternalUrl
 } from './url.ts'
 
 export const DEFAULT_COMPREHENSIVE_TIMEOUT_MS = 15_000
@@ -1024,6 +1030,7 @@ export function parseBuildTemplateDetailOutput(
     editUrl?: string | null
     buildHistoryUrl?: string | null
     apps?: readonly CCloudApp[]
+    appImageNamesByAppId?: ReadonlyMap<string, string>
     now?: number
   }
 ): BuildTemplateDetailSummary | null {
@@ -1057,9 +1064,14 @@ export function parseBuildTemplateDetailOutput(
     imageName
   })
 
+  const matchInput = { name, imageName, imageRepo, teamId }
+  const matchOpts = { appImageNamesByAppId: options?.appImageNamesByAppId }
   const matchedApp = options?.apps
-    ? matchAppForBuildTemplate({ name, imageName, teamId }, options.apps)
+    ? matchAppForBuildTemplate(matchInput, options.apps, matchOpts)
     : null
+  const candidateApps = options?.apps
+    ? getNonProCandidateAppsForBuildTemplate(matchInput, options.apps, matchOpts)
+    : []
 
   return {
     templateId: rawId,
@@ -1079,6 +1091,8 @@ export function parseBuildTemplateDetailOutput(
     artifactLabel: urls.artifactLabel,
     matchedAppId: matchedApp?.appId ?? null,
     matchedAppName: matchedApp?.appName ?? null,
+    matchedAppEnvName: matchedApp ? matchedApp.displayName || matchedApp.envName : null,
+    candidateAppIds: candidateApps.map((a) => a.appId),
     latestBuild: null,
     fetchedAt: options?.now ?? Date.now(),
     fromCache: false,
@@ -1193,7 +1207,7 @@ export function parseSearchBuildTemplatesOutput(
     })
 
     const matchedApp = options?.apps
-      ? matchAppForBuildTemplate({ name, imageName, teamId }, options.apps)
+      ? matchAppForBuildTemplate({ name, imageName, imageRepo, teamId }, options.apps)
       : null
 
     let matchScore = 0
@@ -1323,6 +1337,7 @@ export function parseBuildStatusOutput(
   rawStdout: string,
   options: {
     taskId: number
+    kind?: BuildTaskKind
     templateId?: number | null
     appId?: string | null
     branch?: string | null
@@ -1330,6 +1345,7 @@ export function parseBuildStatusOutput(
     taskCode?: string | null
     imageRepo?: string | null
     imageName?: string | null
+    pushMeta?: PushImageTaskMeta | null
   }
 ): BuildTaskSummary | null {
   const root = extractJsonObject(rawStdout)
@@ -1373,6 +1389,7 @@ export function parseBuildStatusOutput(
 
   return {
     taskId,
+    ...(options.kind ? { kind: options.kind } : {}),
     templateId: tplId,
     appId: asNonEmptyString(data.appId) ?? options.appId ?? null,
     branch: asNonEmptyString(data.branch) ?? options.branch ?? null,
@@ -1383,9 +1400,170 @@ export function parseBuildStatusOutput(
     triggerTime: asFiniteNumber(data.triggerTime),
     caller: asNonEmptyString(data.caller),
     image,
+    ...(options.pushMeta ? { pushMeta: options.pushMeta } : {}),
     error: errorMsg,
     taskUrl: buildCCloudBuildTaskUrl({ templateId: tplId, taskId, ccloudOrigin: origin }),
     artifactUrl: urls?.artifactUrl ?? null
+  }
+}
+
+export const NO_IMAGE_BUILD_NOTICE =
+  '无镜像构建已完成，产物由构建脚本发布，可查看构建日志'
+
+function extractLastCallbackOutputPayload(text: string): string | null {
+  const marker = 'callbackOutput['
+  const idx = text.lastIndexOf(marker)
+  if (idx < 0) return null
+  const start = idx + marker.length
+  let depth = 1
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '[') {
+      depth++
+    } else if (ch === ']') {
+      depth--
+      if (depth === 0) {
+        return text.slice(start, i).trim()
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Parses build log tail for non-image / Android artifacts:
+ * - Extracts `callbackOutput[...]` (Android JFrog `downloadUrl` + `apkList`, or Artifactory/npm URLs)
+ * - Falls back to scanning log tail for verified Artifactory/JFrog/npm publish URLs
+ * - Attaches explicit no-image notice for `BUILD_NPM_JS_IMAGE` / `BUILD_WITHOUT_IMAGE_*`
+ */
+export function parseBuildLogArtifacts(
+  logContent: string,
+  options?: { taskCode?: string | null }
+): BuildLogArtifacts | null {
+  const tail = logContent.length > 65_536 ? logContent.slice(logContent.length - 65_536) : logContent
+  let downloadUrl: string | null = null
+  const apkSet = new Set<string>()
+  const publishUrlSet = new Set<string>()
+
+  const addApk = (raw: unknown) => {
+    if (typeof raw === 'string' && raw.trim()) {
+      apkSet.add(raw.trim().slice(0, 200))
+      const maybeUrl = sanitizeExternalUrl(raw.trim())
+      if (maybeUrl && !downloadUrl) {
+        downloadUrl = maybeUrl
+      }
+    } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rec = raw as Record<string, unknown>
+      const name =
+        asNonEmptyString(rec.name) ??
+        asNonEmptyString(rec.fileName) ??
+        asNonEmptyString(rec.apkName) ??
+        asNonEmptyString(rec.url) ??
+        asNonEmptyString(rec.downloadUrl)
+      if (name) apkSet.add(name.slice(0, 200))
+      const u = sanitizeExternalUrl(rec.downloadUrl ?? rec.url)
+      if (u) {
+        if (!downloadUrl) downloadUrl = u
+        else publishUrlSet.add(u)
+      }
+    }
+  }
+
+  const addPublishUrl = (raw: unknown) => {
+    const safe = sanitizeExternalUrl(raw)
+    if (safe) publishUrlSet.add(safe)
+  }
+
+  const payload = extractLastCallbackOutputPayload(tail)
+  if (payload) {
+    let parsedJson: unknown = null
+    try {
+      parsedJson = JSON.parse(payload)
+    } catch {
+      parsedJson = null
+    }
+
+    if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+      const rec = parsedJson as Record<string, unknown>
+      downloadUrl =
+        sanitizeExternalUrl(rec.downloadUrl) ??
+        sanitizeExternalUrl(rec.download_url) ??
+        sanitizeExternalUrl(rec.jfrogUrl) ??
+        sanitizeExternalUrl(rec.artifactUrl) ??
+        sanitizeExternalUrl(rec.url)
+
+      const rawApks = rec.apkList ?? rec.apks ?? rec.apkFiles
+      if (Array.isArray(rawApks)) {
+        for (const item of rawApks) addApk(item)
+      } else if (typeof rawApks === 'string' && rawApks.trim()) {
+        for (const part of rawApks.split(',')) addApk(part)
+      }
+
+      for (const field of ['npmUrl', 'packageUrl', 'artifactoryUrl', 'publishUrl', 'artifactUrl']) {
+        const u = sanitizeExternalUrl(rec[field])
+        if (u && u !== downloadUrl) publishUrlSet.add(u)
+      }
+    } else {
+      const dlMatch = /(?:downloadUrl|download_url|jfrogUrl)\s*[:=]\s*["']?(https?:\/\/[^\s"',}\]]+)/i.exec(
+        payload
+      )
+      if (dlMatch) {
+        downloadUrl = sanitizeExternalUrl(dlMatch[1])
+      }
+      const apkMatch = /(?:apkList|apks)\s*[:=]\s*\[([^\]]+)\]/i.exec(payload)
+      if (apkMatch) {
+        for (const rawPart of apkMatch[1].split(',')) {
+          const cleaned = rawPart.trim().replace(/^["']|["']$/g, '')
+          if (cleaned) addApk(cleaned)
+        }
+      }
+      const urlMatches = payload.match(/https?:\/\/[^\s"',}\]]+/gi) ?? []
+      for (const u of urlMatches) {
+        const safe = sanitizeExternalUrl(u.replace(/[.,;)]+$/, ''))
+        if (safe && safe !== downloadUrl) publishUrlSet.add(safe)
+      }
+    }
+  }
+
+  // Fallback scan of log tail for Artifactory / JFrog / npm / APK publish links
+  const tailUrlMatches =
+    tail.match(/https?:\/\/[^\s"'<>)\]]+(?:artifactory|jfrog|\.apk|\.tgz|\/npm[-_/])[^\s"'<>)\]]*/gi) ??
+    []
+  for (const rawUrl of tailUrlMatches) {
+    const cleaned = rawUrl.replace(/[.,;:\])}]+$/, '')
+    const safe = sanitizeExternalUrl(cleaned)
+    if (!safe) continue
+    if (safe === downloadUrl) continue
+    addPublishUrl(safe)
+  }
+
+  const noImageNotice = isNoImageScriptTaskCode(options?.taskCode) ? NO_IMAGE_BUILD_NOTICE : null
+  const apkList = [...apkSet].slice(0, 12)
+  const publishUrls = [...publishUrlSet].slice(0, 6)
+
+  if (!downloadUrl && apkList.length === 0 && publishUrls.length === 0 && !noImageNotice) {
+    return null
+  }
+
+  return {
+    downloadUrl,
+    apkList,
+    publishUrls,
+    noImageNotice
   }
 }
 
@@ -1697,6 +1875,7 @@ export async function fetchBuildTemplateDetail(params: {
   editUrl?: string | null
   buildHistoryUrl?: string | null
   apps?: readonly CCloudApp[]
+  appImageNamesByAppId?: ReadonlyMap<string, string>
   signal?: AbortSignal
   timeoutMs?: number
   execFileRunner?: ExecFileRunner
@@ -1762,6 +1941,7 @@ export async function fetchBuildTemplateDetail(params: {
     editUrl: params.editUrl,
     buildHistoryUrl: params.buildHistoryUrl,
     apps: params.apps,
+    appImageNamesByAppId: params.appImageNamesByAppId,
     now: now()
   })
   if (!parsed) {
@@ -2029,6 +2209,7 @@ export async function runTriggerBuild(params: {
 export async function fetchBuildStatus(params: {
   cliPath: string
   taskId: number
+  kind?: BuildTaskKind
   templateId?: number | null
   appId?: string | null
   branch?: string | null
@@ -2036,6 +2217,7 @@ export async function fetchBuildStatus(params: {
   taskCode?: string | null
   imageRepo?: string | null
   imageName?: string | null
+  pushMeta?: PushImageTaskMeta | null
   signal?: AbortSignal
   timeoutMs?: number
   execFileRunner?: ExecFileRunner
@@ -2100,13 +2282,15 @@ export async function fetchBuildStatus(params: {
 
   const task = parseBuildStatusOutput(res.stdout, {
     taskId: params.taskId,
+    kind: params.kind,
     templateId: params.templateId,
     appId: params.appId,
     branch: params.branch,
     ccloudOrigin: params.ccloudOrigin,
     taskCode: params.taskCode,
     imageRepo: params.imageRepo,
-    imageName: params.imageName
+    imageName: params.imageName,
+    pushMeta: params.pushMeta
   })
   if (!task) {
     return {

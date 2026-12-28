@@ -106,6 +106,8 @@ export type BuildArtifactKind = 'image' | 'npm' | 'build-log'
 
 export type BuildTaskPhase = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
 
+export type BuildTaskKind = 'build' | 'push-image'
+
 export type BuildImageArtifact = {
   imageRepo: string | null
   imageName: string | null
@@ -114,8 +116,41 @@ export type BuildImageArtifact = {
   fullImageRef: string | null
 }
 
+export type BuildLogArtifacts = {
+  downloadUrl: string | null
+  apkList: string[]
+  publishUrls: string[]
+  noImageNotice: string | null
+}
+
+export type ImagePushParameter = {
+  appId: string
+  imageName: string | null
+  remoteRepo: string | null
+  lastParamFound: boolean
+}
+
+export type ImagePushClusterCandidate = {
+  clusterId: number
+  clusterName: string
+  isPro: boolean
+  sameService: boolean
+  envLabels: string[]
+}
+
+export type PushImageTaskMeta = {
+  sourceAppId: string
+  sourceAppName: string
+  remoteRepo: string
+  imageName: string
+  imageTag: string
+  dstClusterId: number
+  dstClusterName: string
+}
+
 export type BuildTaskSummary = {
   taskId: number
+  kind?: BuildTaskKind
   templateId: number | null
   appId: string | null
   branch: string | null
@@ -126,6 +161,8 @@ export type BuildTaskSummary = {
   triggerTime: number | null
   caller: string | null
   image: BuildImageArtifact | null
+  logArtifacts?: BuildLogArtifacts | null
+  pushMeta?: PushImageTaskMeta | null
   error: string | null
   taskUrl: string | null
   artifactUrl: string | null
@@ -176,6 +213,8 @@ export type BuildTemplateDetailSummary = {
   artifactLabel: string
   matchedAppId: string | null
   matchedAppName: string | null
+  matchedAppEnvName?: string | null
+  candidateAppIds?: string[]
   latestBuild: BuildTaskSummary | null
   fetchedAt: number
   fromCache: boolean
@@ -222,6 +261,8 @@ export type ProjectSnapshot = {
   details: Record<string, AppComprehensiveSummary>
   /** Map keyed by `${templateId}` */
   templateDetails: Record<string, BuildTemplateDetailSummary>
+  /** Persisted local-triggered terminal builds keyed by `${templateId}` (independent of 10m detail TTL). */
+  localLatestBuilds?: Record<string, BuildTaskSummary>
   loadedAt: number
 }
 
@@ -308,6 +349,7 @@ export type TriggerBuildResult = {
 
 export type GetBuildStatusInput = {
   taskId: number
+  kind?: BuildTaskKind
   templateId?: number | null
   appId?: string | null
   branch?: string | null
@@ -315,6 +357,42 @@ export type GetBuildStatusInput = {
   imageRepo?: string | null
   imageName?: string | null
   ccloudOrigin?: string | null
+  pushMeta?: PushImageTaskMeta | null
+}
+
+export type GetImagePushParameterInput = {
+  projectPath: string
+  sourceAppId: string
+}
+
+export type GetImagePushParameterResult = {
+  ok: boolean
+  parameter: ImagePushParameter | null
+  sourceAppUrl: string | null
+  targetClusters: ImagePushClusterCandidate[]
+  blocked?: boolean
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type PushAppImageInput = {
+  confirmed: boolean
+  projectPath: string
+  sourceAppId: string
+  imageTag: string
+  dstClusterId: number
+  ccloudOrigin?: string | null
+}
+
+export type PushAppImageResult = {
+  ok: boolean
+  task: BuildTaskSummary | null
+  message: string
+  blocked?: boolean
+  lastParamMissing?: boolean
+  sourceAppUrl?: string | null
+  outcomeUnknown?: boolean
+  authRequired?: boolean
 }
 
 export type GetBuildStatusResult = {
@@ -556,7 +634,7 @@ export type GetAppRoutesResult = {
   error?: string | null
 }
 
-// --- Feature 4: Active Release Pipelines Overview ---
+// --- Pipeline Summary & DB-Change Fallback Records ---
 
 export type PipelineNodeSummary = {
   title: string
@@ -578,23 +656,7 @@ export type PipelineOverviewItem = {
   currentNode: PipelineNodeSummary | null
   updateTime: string | null
   pipelineUrl: string | null
-  source: 'app-release' | 'my-running' | 'db-change'
-  sourceAppId?: string | null
-}
-
-export type LoadPipelinesInput = {
-  projectPath: string
-  forceRefresh?: boolean
-}
-
-export type LoadPipelinesResult = {
-  ok: boolean
-  pipelines: PipelineOverviewItem[]
-  pendingCount: number | null
-  fetchedAt: number
-  fromCache: boolean
-  authRequired?: boolean
-  error?: string | null
+  source: 'db-change' | 'summary'
 }
 
 export type GetPipelineSummaryInput = {
@@ -726,6 +788,11 @@ declare module 'orca' {
     'hub.getBuildStatus': { input: GetBuildStatusInput; output: GetBuildStatusResult }
     'hub.getBuildLog': { input: GetBuildLogInput; output: GetBuildLogResult }
     'hub.cancelBuild': { input: CancelBuildInput; output: CancelBuildResult }
+    'hub.getImagePushParameter': {
+      input: GetImagePushParameterInput
+      output: GetImagePushParameterResult
+    }
+    'hub.pushAppImage': { input: PushAppImageInput; output: PushAppImageResult }
     'hub.initCcloudConfig': { input: InitCcloudConfigInput; output: InitCcloudConfigResult }
     'hub.copyText': { input: CopyTextInput; output: CopyTextResult }
     'hub.getAppRuntime': { input: GetAppRuntimeInput; output: GetAppRuntimeResult }
@@ -743,7 +810,6 @@ declare module 'orca' {
       output: MutateLocalDebugConfigResult
     }
     'hub.getAppRoutes': { input: GetAppRoutesInput; output: GetAppRoutesResult }
-    'hub.loadPipelines': { input: LoadPipelinesInput; output: LoadPipelinesResult }
     'hub.getPipelineSummary': {
       input: GetPipelineSummaryInput
       output: GetPipelineSummaryResult

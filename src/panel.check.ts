@@ -148,10 +148,10 @@ const readySnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=5235',
       artifactUrl: HARBOR_PROJECTS_URL,
       artifactKind: 'image',
-      artifactLabel: '镜像仓',
-      matchedAppId: 'app-dev-1',
+      artifactLabel: 'Harbor',
+      matchedAppId: 'app-fat-1',
       matchedAppName: 'encloud-cbank-schedule-server-test',
-      matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1',
+      matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-fat-1',
       source: 'config'
     }
   ],
@@ -246,13 +246,15 @@ const readySnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=5235',
       artifactUrl: HARBOR_PROJECTS_URL,
       artifactKind: 'image',
-      artifactLabel: '镜像仓',
-      matchedAppId: 'app-dev-1',
+      artifactLabel: 'Harbor',
+      matchedAppId: 'app-fat-1',
       matchedAppName: 'encloud-cbank-schedule-server-test',
+      matchedAppEnvName: 'fat',
+      candidateAppIds: ['app-fat-1', 'app-dev-1'],
       latestBuild: {
         taskId: 3036192,
         templateId: 5235,
-        appId: 'app-dev-1',
+        appId: 'app-fat-1',
         branch: 'test',
         state: 50,
         stateDesc: '成功',
@@ -337,7 +339,7 @@ const buildTemplatesSnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562',
       artifactUrl: HARBOR_PROJECTS_URL,
       artifactKind: 'image',
-      artifactLabel: '镜像仓',
+      artifactLabel: 'Harbor',
       matchedAppId: '052ad8d385394775a0971ecc',
       matchedAppName: 'graph-front',
       matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=052ad8d385394775a0971ecc',
@@ -358,7 +360,7 @@ const buildTemplatesSnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999',
       artifactUrl: ARTIFACTORY_HOME_URL,
       artifactKind: 'npm',
-      artifactLabel: '制品库',
+      artifactLabel: 'Artifactory',
       matchedAppId: null,
       matchedAppName: null,
       matchedAppUrl: null,
@@ -382,7 +384,7 @@ const buildTemplatesSnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562',
       artifactUrl: HARBOR_PROJECTS_URL,
       artifactKind: 'image',
-      artifactLabel: '镜像仓',
+      artifactLabel: 'Harbor',
       matchedAppId: '052ad8d385394775a0971ecc',
       matchedAppName: 'graph-front',
       latestBuild: {
@@ -427,7 +429,7 @@ const buildTemplatesSnapshot: ProjectSnapshot = {
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999',
       artifactUrl: ARTIFACTORY_HOME_URL,
       artifactKind: 'npm',
-      artifactLabel: '制品库',
+      artifactLabel: 'Artifactory',
       matchedAppId: null,
       matchedAppName: null,
       latestBuild: null,
@@ -532,28 +534,24 @@ export default defineCheck({
           error: null
         }
       },
-      'hub.loadPipelines': {
+      'hub.getImagePushParameter': {
         ok: true,
-        pipelines: [
+        parameter: {
+          appId: 'app-fat-1',
+          imageName: 'encloud-courseware-bank-schedule-server',
+          remoteRepo: 'encloud_cbank',
+          lastParamFound: true
+        },
+        sourceAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=app-fat-1',
+        targetClusters: [
           {
-            psdcloudId: 50,
-            pipelineId: 70608,
-            name: '【产品需求】锁机管理',
-            teamId: 't1',
-            teamName: 'EN-CLOUD',
-            templateName: '送测发布流程',
-            templateCode: 'TEST_AND_RELEASE_FULL_STACK',
-            state: 'RUNNING',
-            currentSeq: 2,
-            currentNode: { title: '开发', state: 'RUNNING', processorName: 'dev', nodeId: 322964 },
-            updateTime: '2026-12-18T12:51:58',
-            pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608',
-            source: 'app-release'
+            clusterId: 101,
+            clusterName: '阿里云新集群',
+            isPro: true,
+            sameService: true,
+            envLabels: ['pro']
           }
-        ],
-        pendingCount: 1,
-        fetchedAt: 1700000000000,
-        fromCache: true
+        ]
       }
     }
   },

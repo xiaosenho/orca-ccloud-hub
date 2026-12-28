@@ -999,54 +999,20 @@ apps:
           exitCode: 0
         }
       }
-      if (args[0] === 'pipeline' && args[1] === 'test-release-by-app') {
-        return {
-          stdout: JSON.stringify({
-            data: {
-              psdcloudId: 50,
-              appId: 'app-dev-1',
-              contexts: [
-                {
-                  summary: {
-                    psdcloudId: 50,
-                    pipelineId: 70608,
-                    name: '送测单-ops',
-                    teamId: 'team-inner',
-                    state: 'RUNNING',
-                    currentNode: { title: '开发', state: 'RUNNING', processorName: 'alice', nodeId: 1 }
-                  }
-                }
-              ]
-            }
-          }),
-          stderr: '',
-          exitCode: 0
-        }
-      }
       if (args[0] === 'pipeline' && args[1] === 'search') {
-        if (args.includes('PENDING_TO_ME')) {
-          return { stdout: JSON.stringify({ data: { count: 3, data: [] } }), stderr: '', exitCode: 0 }
-        }
         return {
           stdout: JSON.stringify({
             data: {
-              count: 2,
+              count: 1,
               data: [
                 {
                   psdcloudId: 50,
-                  pipelineId: 70609,
-                  name: '同团队流水线',
+                  pipelineId: 9901,
+                  name: '数据库变更-201',
                   teamId: 'team-inner',
+                  templateCode: 'DATABASE_CHANGE',
                   state: 'RUNNING',
-                  currentNode: { title: '审批', state: 'RUNNING', processorName: 'bob', nodeId: 2 }
-                },
-                {
-                  psdcloudId: 50,
-                  pipelineId: 70610,
-                  name: '其他团队流水线',
-                  teamId: 'team-other',
-                  state: 'RUNNING',
-                  currentNode: { title: '开发', state: 'RUNNING', processorName: null, nodeId: 3 }
+                  currentNode: { title: 'DBA审批', state: 'RUNNING', processorName: 'bob', nodeId: 2 }
                 }
               ]
             }
@@ -1232,13 +1198,15 @@ apps:
     assert.equal(routesRes.routes?.l5[0].url, 'https://ops.test.cvte.cn/api')
     assert.equal(routesRes.routes?.l4[0].endpoint, 'TCP tcp.test.cvte.cn:9001 → :8080')
 
-    // Feature 4: Pipelines filtered by project teamIds + pendingCount + paired psdcloudId+pipelineId
-    const pipes = await worker.request('hub.loadPipelines', { projectPath: repoDir })
-    assert.equal(pipes.ok, true)
-    assert.equal(pipes.pendingCount, 3)
-    assert.equal(pipes.pipelines.length, 2, 'Should filter out unrelated teamId=team-other')
-    assert.equal(pipes.pipelines[0].psdcloudId, 50)
-    assert.equal(pipes.pipelines[0].pipelineId, 70608)
+    // DB-change fallback search remains available while pipelines overview RPC is removed
+    const dbChangeSearch = await worker.request('hub.searchDatabaseChangePipelines', {
+      projectPath: repoDir,
+      teamId: 'team-inner',
+      resourceId: 201
+    })
+    assert.equal(dbChangeSearch.ok, true)
+    assert.equal(dbChangeSearch.pipelines.length, 1)
+    assert.equal(dbChangeSearch.pipelines[0].pipelineId, 9901)
 
     // Feature 5: SQL audit & DB change (refuse EdgeMySQL/Redis, refuse confirmed:false, no retry on STARTED_UNCONFIRMED)
     const edgeRefused = await worker.request('hub.auditDatabaseSql', {
@@ -1537,6 +1505,380 @@ test('Feature 6b: hub.openInDbStudio focuses target workspace via workspace.open
       'workspace.open:ws-b',
       'editor.open:ws-b:.orca/db-studio/resource_library-fat-r3142.dbstudio'
     ])
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Multi-env build history fallback (fat -> fatone -> dev), Android callbackOutput extraction, standalone local persistence & cross-cluster push-image guards', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-push-fallback-'))
+  try {
+    const repoDir = await createTempRepo(tmp, 'encloud-cbank', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/encloud-cbank.git\n`,
+      ccloudYml: `version: 1
+apps:
+  - appId: dubbo-pro
+    appName: encloud-courseware-bank-dubbo-provider
+    teamId: tid-pro
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+    appUrl: http://ccloud.cvte.com/project/apps?appid=dubbo-pro
+  - appId: dubbo-fat
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-fat
+  - appId: dubbo-fatone
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fatone
+    displayName: FATONE
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-fatone
+  - appId: dubbo-dev
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-dev
+buildTemplates:
+  - templateId: "5236"
+    name: encloud-cbank-dubbo-provider
+  - templateId: "99002"
+    name: standalone-android-app
+clusters:
+  - id: 50
+    name: 内网集群
+  - id: 101
+    name: 阿里云新集群
+`
+    })
+
+    const historyProbeOrder: string[] = []
+    const pushCalls: string[][] = []
+    let clock = 1_798_300_000_000
+    let pushParamMode: 'ok' | 'missing' = 'missing'
+
+    const execFileRunner: ExecFileRunner = async (_file, args) => {
+      if (args[0] === '--version') return { stdout: '2.2.1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'team') return { stdout: '{"data":[]}', stderr: '', exitCode: 0 }
+
+      if (args[0] === 'build-template' && args[1] === 'detail') {
+        const tplId = Number(args[args.indexOf('--tpl-id') + 1])
+        if (tplId === 5236) {
+          return {
+            stdout: JSON.stringify({
+              data: {
+                templateId: 5236,
+                teamId: 'tid-inner',
+                name: 'encloud-cbank-dubbo-provider',
+                buildName: 'MavenJarBuild',
+                taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+                branch: 'test',
+                imageRepo: 'encloud_cbank_test',
+                imageName: 'encloud-courseware-bank-dubbo-provider'
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              templateId: 99002,
+              teamId: 'tid-inner',
+              name: 'standalone-android-app',
+              buildName: 'AndroidBuild',
+              taskCode: 'BUILD_ANDROID_IMAGE',
+              branch: 'main',
+              imageRepo: '',
+              imageName: ''
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+
+      if (args[0] === 'build' && args[1] === 'history') {
+        const appId = args[args.indexOf('--app-id') + 1]
+        historyProbeOrder.push(appId)
+        // fat has 0 tasks; fatone has a task -> must stop immediately without probing dev!
+        if (appId === 'dubbo-fatone') {
+          return {
+            stdout: JSON.stringify({
+              data: {
+                appId,
+                tplId: 5236,
+                tasks: [
+                  {
+                    taskId: 2833665,
+                    state: 50,
+                    stateDesc: '成功',
+                    triggerTime: clock,
+                    caller: 'dev',
+                    appId
+                  }
+                ]
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: JSON.stringify({ data: { appId, tplId: 5236, tasks: [] } }), stderr: '', exitCode: 0 }
+      }
+
+      if (args[0] === 'build' && args[1] === 'status') {
+        const taskId = Number(args[args.indexOf('--task-id') + 1])
+        if (taskId === 2833665) {
+          return {
+            stdout: JSON.stringify({
+              data: {
+                taskId,
+                state: 50,
+                stateDesc: '成功',
+                image: {
+                  imageRepo: 'encloud_cbank_test',
+                  imageName: 'encloud-courseware-bank-dubbo-provider',
+                  imageTag: 'fatone-abc123-1228',
+                  imageDigest: 'sha256:11223344556677889900aabbccddeeff'
+                },
+                error: null
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (taskId === 66001) {
+          // Android succeeded build with image: null -> triggers 1x build log read for callbackOutput
+          return {
+            stdout: JSON.stringify({
+              data: { taskId, state: 50, stateDesc: '成功', image: null, error: null }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (taskId === 77001) {
+          // push-image succeeded with image: null -> MUST NOT call build log, MUST keep pushMeta
+          return {
+            stdout: JSON.stringify({
+              data: { taskId, state: 50, stateDesc: '成功', image: null, error: null }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+      }
+
+      if (args[0] === 'build' && args[1] === 'log') {
+        const taskId = Number(args[args.indexOf('--task-id') + 1])
+        if (taskId === 66001) {
+          return {
+            stdout: JSON.stringify({
+              data: {
+                taskId,
+                state: 50,
+                stateDesc: '成功',
+                position: 100,
+                content:
+                  'callbackOutput[{"downloadUrl":"https://artifactory.gz.cvte.cn/android/app-1.apk","apkList":["app-1.apk"]}]'
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+      }
+
+      if (args[0] === 'build' && args[1] === 'image-push-parameter') {
+        const appId = args[args.indexOf('--app-id') + 1]
+        if (pushParamMode === 'missing') {
+          return {
+            stdout: JSON.stringify({
+              data: { appId, imageName: null, remoteRepo: null, lastParamFound: false }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              appId,
+              imageName: 'encloud-courseware-bank-dubbo-provider',
+              remoteRepo: 'encloud_cbank',
+              lastParamFound: true
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+
+      if (args[0] === 'build' && args[1] === 'push-image') {
+        pushCalls.push([...args])
+        return {
+          stdout: JSON.stringify({ data: { taskId: 77001, state: 0, stateDesc: '调度中' } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+
+      return { stdout: '{}', stderr: '', exitCode: 0 }
+    }
+
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [{ id: 'p1', name: 'encloud-cbank', kind: 'git', hostId: 'local', path: repoDir }],
+          truncated: false
+        },
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => '/usr/local/bin/ccloud-cli',
+            execFileRunner,
+            now: () => clock,
+            buildTemplatesTtlMs: 1_000
+          })
+        }
+      },
+      { host }
+    )
+
+    await worker.request('hub.checkEnvironment', { force: true })
+
+    // 1. Multi-env history fallback: probes fat -> fatone (hit!) and STOPS before dev
+    const loaded = await worker.request('hub.loadBuildTemplates', {
+      projectPath: repoDir,
+      requestToken: 'fb-1'
+    })
+    assert.deepEqual(historyProbeOrder, ['dubbo-fat', 'dubbo-fatone'])
+    assert.equal(loaded.templateDetails['5236']?.matchedAppId, 'dubbo-fat')
+    assert.equal(loaded.templateDetails['5236']?.latestBuild?.image?.imageTag, 'fatone-abc123-1228')
+
+    // 2. Android succeeded build with image: null extracts callbackOutput & persists independently of 10-min TTL
+    const androidStatus = await worker.request('hub.getBuildStatus', {
+      taskId: 66001,
+      kind: 'build',
+      templateId: 99002,
+      taskCode: 'BUILD_ANDROID_IMAGE'
+    })
+    assert.equal(androidStatus.ok, true)
+    assert.equal(
+      androidStatus.task?.logArtifacts?.downloadUrl,
+      'https://artifactory.gz.cvte.cn/android/app-1.apk'
+    )
+    assert.deepEqual(androidStatus.task?.logArtifacts?.apkList, ['app-1.apk'])
+
+    // Advance clock past detail cache TTL -> standalone local build record STILL survives in loadProject & loadBuildTemplates!
+    clock += 5_000
+    const snapAfterExpiry = await worker.request('hub.loadProject', {
+      mode: 'manual',
+      path: repoDir
+    })
+    assert.equal(snapAfterExpiry.localLatestBuilds?.['99002']?.taskId, 66001)
+    assert.equal(
+      snapAfterExpiry.localLatestBuilds?.['99002']?.logArtifacts?.downloadUrl,
+      'https://artifactory.gz.cvte.cn/android/app-1.apk'
+    )
+
+    // 3. Push-image guards: PRO blocked, unconfirmed blocked, same-cluster blocked, lastParamFound=false hard-blocked!
+    const proPushParam = await worker.request('hub.getImagePushParameter', {
+      projectPath: repoDir,
+      sourceAppId: 'dubbo-pro'
+    })
+    assert.equal(proPushParam.ok, false)
+    assert.equal(proPushParam.blocked, true)
+
+    const unconfirmedPush = await worker.request('hub.pushAppImage', {
+      confirmed: false,
+      projectPath: repoDir,
+      sourceAppId: 'dubbo-fat',
+      imageTag: 'fatone-abc123-1228',
+      dstClusterId: 101
+    })
+    assert.equal(unconfirmedPush.blocked, true)
+
+    const sameClusterPush = await worker.request('hub.pushAppImage', {
+      confirmed: true,
+      projectPath: repoDir,
+      sourceAppId: 'dubbo-fat',
+      imageTag: 'fatone-abc123-1228',
+      dstClusterId: 50
+    })
+    assert.equal(sameClusterPush.blocked, true)
+
+    const missingParamPush = await worker.request('hub.pushAppImage', {
+      confirmed: true,
+      projectPath: repoDir,
+      sourceAppId: 'dubbo-fat',
+      imageTag: 'fatone-abc123-1228',
+      dstClusterId: 101
+    })
+    assert.equal(missingParamPush.ok, false)
+    assert.equal(missingParamPush.blocked, true)
+    assert.equal(missingParamPush.lastParamMissing, true)
+    assert.equal(missingParamPush.sourceAppUrl, 'http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-fat')
+    assert.equal(pushCalls.length, 0, 'lastParamFound=false MUST hard-block before calling push-image')
+
+    // 4. When lastParamFound=true -> pushAppImage executes once with --yes & getBuildStatus preserves pushMeta on image:null
+    pushParamMode = 'ok'
+    const okPush = await worker.request('hub.pushAppImage', {
+      confirmed: true,
+      projectPath: repoDir,
+      sourceAppId: 'dubbo-fat',
+      imageTag: 'fatone-abc123-1228',
+      dstClusterId: 101
+    })
+    assert.equal(okPush.ok, true)
+    assert.equal(okPush.task?.taskId, 77001)
+    assert.equal(okPush.task?.kind, 'push-image')
+    assert.equal(pushCalls.length, 1)
+    assert.deepEqual(pushCalls[0].slice(0, 9), [
+      'build',
+      'push-image',
+      '--yes',
+      '--app-id',
+      'dubbo-fat',
+      '--image-tag',
+      'fatone-abc123-1228',
+      '--dst-cluster-id',
+      '101'
+    ])
+
+    const pushStatus = await worker.request('hub.getBuildStatus', {
+      taskId: 77001,
+      kind: 'push-image',
+      appId: 'dubbo-fat',
+      pushMeta: okPush.task?.pushMeta ?? null
+    })
+    assert.equal(pushStatus.ok, true)
+    assert.equal(pushStatus.task?.kind, 'push-image')
+    assert.equal(pushStatus.task?.phase, 'succeeded')
+    assert.equal(pushStatus.task?.image, null)
+    assert.equal(pushStatus.task?.pushMeta?.remoteRepo, 'encloud_cbank')
+    assert.equal(pushStatus.task?.pushMeta?.dstClusterName, '阿里云新集群')
 
     await worker.deactivate()
   } finally {

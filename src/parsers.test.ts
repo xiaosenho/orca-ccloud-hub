@@ -18,7 +18,9 @@ import {
   BuildTemplatesCache,
   buildTemplateKey,
   ComprehensiveDetailsCache,
-  DETAILS_STORAGE_KEY
+  DETAILS_STORAGE_KEY,
+  LOCAL_BUILD_HISTORY_STORAGE_KEY,
+  LocalBuildHistoryStore
 } from './cache.ts'
 import {
   classifyBuildState,
@@ -27,8 +29,10 @@ import {
   findCCloudCliBinary,
   isValidBranchName,
   mergeAppDatabases,
+  NO_IMAGE_BUILD_NOTICE,
   parseAppComprehensiveOutput,
   parseBuildHistoryLatestTask,
+  parseBuildLogArtifacts,
   parseBuildLogOutput,
   parseBuildStatusOutput,
   parseBuildTemplateDetailOutput,
@@ -47,20 +51,25 @@ import {
   parseAppImagesOutput,
   parseAppPodsOutput,
   parseDatabaseChangeOutput,
+  parseImagePushParameterOutput,
   parseLbListL4Output,
   parseLbListL5Output,
   parseLocalDebugConfigOutput,
   parsePipelineSearchOutput,
+  parsePushImageTriggerOutput,
   parseSqlAuditOutput,
-  parseTestReleaseByAppOutput,
   runPipelineDatabaseChange,
-  runPipelineSqlAudit
+  runPipelineSqlAudit,
+  runPushAppImage
 } from './ccloud-ops.ts'
 import {
+  appPreferenceScore,
   CCloudYamlCache,
   classifyEnvCategory,
+  computeImagePushTargetClusters,
   formatDatabaseAddress,
   formatDatabaseCopyTarget,
+  getNonProCandidateAppsForBuildTemplate,
   inferPortFromHost,
   matchAppForBuildTemplate,
   parseCCloudYaml,
@@ -183,7 +192,7 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified Build/
     )
     assert.equal(imgUrls.artifactKind, 'image')
     assert.equal(imgUrls.artifactUrl, HARBOR_PROJECTS_URL)
-    assert.equal(imgUrls.artifactLabel, '镜像仓')
+    assert.equal(imgUrls.artifactLabel, 'Harbor')
 
     // 2. NPM package build template -> Artifactory
     const npmUrls = buildCCloudTemplateUrls({
@@ -193,7 +202,7 @@ describe('url.ts — external URL safety, Apollo URL synthesis & verified Build/
     })
     assert.equal(npmUrls.artifactKind, 'npm')
     assert.equal(npmUrls.artifactUrl, ARTIFACTORY_HOME_URL)
-    assert.equal(npmUrls.artifactLabel, '制品库')
+    assert.equal(npmUrls.artifactLabel, 'Artifactory')
 
     // 3. No-image / Android build -> verified task log or build history page
     const noImgUrls = buildCCloudTemplateUrls({
@@ -589,6 +598,160 @@ resources:
     assert.equal(matched, null)
   })
 
+  test('binds encloud-cbank 4 build templates to their exact fat apps without cross-role leakage & prioritizes fat > fatone > dev', () => {
+    const cbankYaml = `version: 1
+apps:
+  - appId: pro-api
+    appName: encloud-cbank-api
+    teamId: tid-pro
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+  - appId: pro-sched
+    appName: encloud-cbank-schedule-server
+    teamId: tid-pro
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+  - appId: sched-dev
+    appName: encloud-cbank-schedule-server-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+  - appId: sched-fat
+    appName: encloud-cbank-schedule-server-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+  - appId: sched-fatone
+    appName: encloud-cbank-schedule-server-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fatone
+    displayName: FATONE
+  - appId: api-dev
+    appName: encloud-courseware-bank-api_test
+    teamId: tid-inner
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+  - appId: api-fat
+    appName: encloud-courseware-bank-api_test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+  - appId: api-fatone
+    appName: encloud-courseware-bank-api_test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fatone
+    displayName: FATONE
+  - appId: dubbo-dev
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+  - appId: dubbo-fat
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+  - appId: dubbo-fatone
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fatone
+    displayName: FATONE
+  - appId: mq-dev
+    appName: encloud-courseware-bank-mq-consumer-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+  - appId: mq-fat
+    appName: encloud-courseware-bank-mq-consumer-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+  - appId: mq-fatone
+    appName: encloud-courseware-bank-mq-consumer-test
+    teamId: tid-inner
+    clusterId: 50
+    envType: fat
+    envName: fatone
+    displayName: FATONE
+buildTemplates:
+  - templateId: "5236"
+    name: encloud-cbank-dubbo-provider
+  - templateId: "5234"
+    name: encloud-cbank-mq-consumer
+  - templateId: "5235"
+    name: encloud-cbank-schedule-server
+  - templateId: "5233"
+    name: encloud-courseware-bank-api
+clusters:
+  - id: 50
+    name: 内网集群
+  - id: 101
+    name: 阿里云新集群
+  - id: 270
+    name: Azure 新加坡集群
+`
+    const doc = parseCCloudYamlDocument(cbankYaml)
+    const byId = new Map(doc.buildTemplates.map((t) => [t.templateId, t]))
+    assert.equal(byId.get(5236)?.matchedAppId, 'dubbo-fat')
+    assert.equal(byId.get(5234)?.matchedAppId, 'mq-fat')
+    assert.equal(byId.get(5235)?.matchedAppId, 'sched-fat')
+    assert.equal(byId.get(5233)?.matchedAppId, 'api-fat')
+
+    // Verify fat > fatone > dev preference order
+    const fatApp = doc.apps.find((a) => a.appId === 'dubbo-fat')!
+    const fatoneApp = doc.apps.find((a) => a.appId === 'dubbo-fatone')!
+    const devApp = doc.apps.find((a) => a.appId === 'dubbo-dev')!
+    assert.ok(appPreferenceScore(fatApp) > appPreferenceScore(fatoneApp))
+    assert.ok(appPreferenceScore(fatoneApp) > appPreferenceScore(devApp))
+
+    // Verify non-PRO candidate ordering for multi-env build history fallback
+    const candidates = getNonProCandidateAppsForBuildTemplate(
+      { name: 'encloud-cbank-dubbo-provider', imageName: 'encloud-courseware-bank-dubbo-provider', teamId: 'tid-inner' },
+      doc.apps
+    )
+    assert.deepEqual(
+      candidates.map((a) => a.appId),
+      ['dubbo-fat', 'dubbo-fatone', 'dubbo-dev']
+    )
+
+    // Verify cross-cluster target candidates prioritize cluster 101 and exclude source cluster 50
+    const targets = computeImagePushTargetClusters({
+      sourceApp: doc.apps.find((a) => a.appId === 'api-fat')!,
+      apps: doc.apps,
+      clusters: doc.clusters
+    })
+    assert.equal(targets[0]?.clusterId, 101)
+    assert.equal(targets[0]?.isPro, true)
+    assert.equal(targets[0]?.sameService, true)
+    assert.equal(targets.some((c) => c.clusterId === 50), false)
+  })
+
   test('handles empty apps: [] with buildTemplates as status ok and caches by mtimeMs/size', async () => {
     assert.deepEqual(parseCCloudYaml('version: 1\napps: []\n'), [])
     assert.equal(classifyEnvCategory('pro', 'pro'), 'prod')
@@ -867,6 +1030,33 @@ describe('ccloud-cli.ts — allowlist parsers, DB port pairing, build lifecycle 
     assert.equal(log?.content, 'line1\n')
     assert.equal(log?.terminal, false)
 
+    // Android callbackOutput[...] extraction (with nested JSON arrays) + no-image script notice
+    const androidArtifacts = parseBuildLogArtifacts(
+      `[INFO] uploading apk...\ncallbackOutput[{"downloadUrl":"https://artifactory.gz.cvte.cn/artifactory/android/app-v1.apk","apkList":["app-release.apk","app-debug.apk"]}]\nFinished: SUCCESS`,
+      { taskCode: 'BUILD_ANDROID_IMAGE' }
+    )
+    assert.equal(
+      androidArtifacts?.downloadUrl,
+      'https://artifactory.gz.cvte.cn/artifactory/android/app-v1.apk'
+    )
+    assert.deepEqual(androidArtifacts?.apkList, ['app-release.apk', 'app-debug.apk'])
+    assert.equal(androidArtifacts?.noImageNotice, null)
+
+    const npmNoImage = parseBuildLogArtifacts(
+      `+ @cvte/demo-sdk@1.2.3\nPublished to https://artifactory.gz.cvte.cn/artifactory/api/npm/npm-local/@cvte/demo-sdk/-/demo-sdk-1.2.3.tgz`,
+      { taskCode: 'BUILD_NPM_JS_IMAGE' }
+    )
+    assert.equal(npmNoImage?.noImageNotice, NO_IMAGE_BUILD_NOTICE)
+    assert.equal(
+      npmNoImage?.publishUrls[0],
+      'https://artifactory.gz.cvte.cn/artifactory/api/npm/npm-local/@cvte/demo-sdk/-/demo-sdk-1.2.3.tgz'
+    )
+
+    const scriptNoImage = parseBuildLogArtifacts('Build script completed cleanly.', {
+      taskCode: 'BUILD_WITHOUT_IMAGE_AMD64'
+    })
+    assert.equal(scriptNoImage?.noImageNotice, NO_IMAGE_BUILD_NOTICE)
+
     // Validation & error classification helpers
     assert.equal(isValidBranchName('feature/v2.8.5'), true)
     assert.equal(isValidBranchName('--malicious'), false)
@@ -1004,7 +1194,7 @@ describe('cache.ts & projects.ts — TTL caches (v4 comprehensive + v1 build-tem
       buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14562',
       artifactUrl: HARBOR_PROJECTS_URL,
       artifactKind: 'image',
-      artifactLabel: '镜像仓',
+      artifactLabel: 'Harbor',
       matchedAppId: 'app-1',
       matchedAppName: 'graph-front',
       latestBuild: null,
@@ -1020,9 +1210,44 @@ describe('cache.ts & projects.ts — TTL caches (v4 comprehensive + v1 build-tem
     await tplCache2.hydrate()
     assert.equal(tplCache2.getValid(14562)?.name, 'graph-front-nginx-build')
 
+    // LocalBuildHistoryStore persists terminal build artifacts independently of 10-min detail TTL!
+    const localHistory1 = new LocalBuildHistoryStore(fakeStorage)
+    localHistory1.set(99001, {
+      taskId: 88001,
+      templateId: 99001,
+      appId: null,
+      branch: 'release',
+      state: 50,
+      stateDesc: '成功',
+      phase: 'succeeded',
+      terminal: true,
+      triggerTime: clock,
+      caller: 'me',
+      image: null,
+      logArtifacts: {
+        downloadUrl: 'https://artifactory.gz.cvte.cn/android/release.apk',
+        apkList: ['release.apk'],
+        publishUrls: [],
+        noImageNotice: null
+      },
+      error: null,
+      taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=99001&taskId=88001',
+      artifactUrl: 'https://artifactory.gz.cvte.cn/android/release.apk'
+    })
+    await localHistory1.persist()
+    assert.ok(backing[LOCAL_BUILD_HISTORY_STORAGE_KEY])
+
     clock += 1500
     assert.equal(cache2.getValid(977, 'a1'), null)
     assert.equal(tplCache2.getValid(14562), null)
+
+    const localHistory2 = new LocalBuildHistoryStore(fakeStorage)
+    await localHistory2.hydrate()
+    assert.equal(localHistory2.get(99001)?.taskId, 88001)
+    assert.equal(
+      localHistory2.get(99001)?.logArtifacts?.downloadUrl,
+      'https://artifactory.gz.cvte.cn/android/release.apk'
+    )
   })
 
   test('deduplicates projects by projectId/realpath, never uses branch as title, and blocks path traversal', async () => {
@@ -1151,7 +1376,7 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     )
   })
 
-  test('parses app detail/pods/images, local-debug rules, LAN IPv4, L5/L4 routes, and paired pipelines', () => {
+  test('parses app detail/pods/images, local-debug rules, LAN IPv4, L5/L4 routes, and image push parameters/triggers', async () => {
     const detail = parseAppDetailOutput(
       JSON.stringify({
         data: {
@@ -1266,28 +1491,68 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     assert.equal(search.items[0].currentNode?.processorName, 'alice')
     assert.equal(search.items[0].pipelineUrl, 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608')
 
-    const rel = parseTestReleaseByAppOutput(
+    // Image push parameter & push-image trigger parsing + timeout non-retry validation
+    const pushParamOk = parseImagePushParameterOutput(
       JSON.stringify({
         data: {
-          psdcloudId: 50,
-          appId: 'app-1',
-          contexts: [
-            {
-              summary: {
-                psdcloudId: 50,
-                pipelineId: 70700,
-                name: '送测单',
-                state: 'RUNNING',
-                currentNode: { title: '测试', state: 'RUNNING', processorName: 'bob', nodeId: 11 }
-              }
-            }
-          ]
+          appId: 'app-fat-1',
+          imageName: 'bytello-class-mars-server',
+          remoteRepo: 'bytello-class-mars-server',
+          lastParamFound: true
         }
       })
     )
-    assert.equal(rel.length, 1)
-    assert.equal(rel[0].psdcloudId, 50)
-    assert.equal(rel[0].pipelineId, 70700)
+    assert.deepEqual(pushParamOk, {
+      appId: 'app-fat-1',
+      imageName: 'bytello-class-mars-server',
+      remoteRepo: 'bytello-class-mars-server',
+      lastParamFound: true
+    })
+
+    const pushParamMissing = parseImagePushParameterOutput(
+      JSON.stringify({
+        data: {
+          appId: 'app-dev-1',
+          imageName: null,
+          remoteRepo: null,
+          lastParamFound: false
+        }
+      })
+    )
+    assert.equal(pushParamMissing?.lastParamFound, false)
+
+    const pushMeta = {
+      sourceAppId: 'app-fat-1',
+      sourceAppName: 'bytello-class-mars-server',
+      remoteRepo: 'bytello-class-mars-server',
+      imageName: 'bytello-class-mars-server',
+      imageTag: 'release-a1b2c3-1225',
+      dstClusterId: 977,
+      dstClusterName: 'azure德国新集群'
+    }
+    const pushTriggered = parsePushImageTriggerOutput(
+      JSON.stringify({ data: { taskId: 40991, state: 0, stateDesc: '调度中' } }),
+      { pushMeta }
+    )
+    assert.equal(pushTriggered?.kind, 'push-image')
+    assert.equal(pushTriggered?.taskId, 40991)
+    assert.equal(pushTriggered?.pushMeta?.dstClusterId, 977)
+
+    let pushCalls = 0
+    const timeoutPush = await runPushAppImage({
+      cliPath: '/usr/local/bin/ccloud-cli',
+      sourceAppId: 'app-fat-1',
+      imageTag: 'release-a1b2c3-1225',
+      dstClusterId: 977,
+      pushMeta,
+      execFileRunner: async () => {
+        pushCalls++
+        return { stdout: '', stderr: '', exitCode: 1, timedOut: true }
+      }
+    })
+    assert.equal(pushCalls, 1, 'Must NEVER auto-retry push-image on timeout')
+    assert.equal(timeoutPush.ok, false)
+    assert.equal(timeoutPush.outcomeUnknown, true)
   })
 
   test('builds sql-audit/database-change args without fabricating flags, cleans up temp SQL file, and handles STARTED_UNCONFIRMED / UNKNOWN', async () => {

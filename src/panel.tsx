@@ -33,12 +33,16 @@ import {
   type Tone
 } from 'orca'
 import {
+  buildFullImageRef,
   containsCreateIndexStatement,
   formatDatabaseAddress,
   formatDatabaseCopyTarget,
+  formatShortImageDigest,
+  isDockerImageTaskCode,
   isEligibleDatabaseChangeRow,
   isEligibleDbStudioRow,
   isInternalCloudApp,
+  isNoImageScriptTaskCode,
   isProEnvironment
 } from './url.ts'
 import type {
@@ -54,15 +58,21 @@ import type {
   CCloudBuildTemplate,
   CliEnvironmentStatus,
   GitBuildHint,
+  ImagePushClusterCandidate,
+  ImagePushParameter,
   LoadProjectInput,
   LocalDebugRule,
   PipelineOverviewItem,
   ProjectOption,
   ProjectSnapshot,
+  PushImageTaskMeta,
   StartDatabaseChangeResult
 } from './protocol.ts'
 
 const AUTO_VALUE = '__auto__'
+const STANDALONE_BUILD_APP_VALUE = '__standalone__'
+const NO_IMAGE_BUILD_NOTICE_FALLBACK =
+  '无镜像构建已完成，产物由构建脚本发布，可查看构建日志'
 const WORKSPACE_DEBOUNCE_MS = 90
 const NOTICE_AUTO_DISMISS_MS = 5_000
 const BUILD_POLL_INTERVAL_MS = 3_000
@@ -92,6 +102,7 @@ type WorkspaceHint = {
 type BuildConfirmDraft = {
   templateId: number
   branch: string
+  selectedAppId: string
   incremental: boolean
   submitting: boolean
   checkingGitHint: boolean
@@ -153,12 +164,32 @@ type LocalDebugDrawerState = {
   localAddr: string
 }
 
-type PipelinesPanelState = {
+type PushImageDrawerState = {
+  origin: 'app' | 'template'
+  originTemplateId: number | null
+  appKey: string
+  sourceApp: CCloudApp
+  envLabel: string
   loading: boolean
-  loaded: boolean
-  items: PipelineOverviewItem[]
-  pendingCount: number | null
+  parameter: ImagePushParameter | null
+  sourceAppUrl: string | null
+  targetClusters: ImagePushClusterCandidate[]
+  selectedTag: string
+  selectedDstClusterId: string
+  confirming: boolean
+  submitting: boolean
   error: string | null
+  lastParamMissing: boolean
+  activeTask: BuildTaskSummary | null
+  pushMeta: PushImageTaskMeta | null
+  transientWarning: string | null
+  transientErrorCount: number
+  cancelling: boolean
+  logOpen: boolean
+  logLoading: boolean
+  logPosition: number
+  logText: string
+  logError: string | null
 }
 
 type DbChangeDrawerState = {
@@ -207,22 +238,15 @@ const buildConfirmDraft = atom<BuildConfirmDraft | null>(null)
 const activeBuildsByTemplate = atom<Record<string, ActiveBuildState>>({})
 const sessionBuiltTags = atom<SessionBuiltTag[]>([])
 
-// Runtime health, deploy, local-debug, routes, pipelines, DB change & DB Studio UI state
+// Runtime health, deploy, push-image, local-debug, routes, DB change & DB Studio UI state
 const runtimeByApp = atom<Record<string, AppRuntimeHealth>>({})
 const loadingRuntimeByApp = atom<Record<string, boolean>>({})
 const deployDrawer = atom<DeployDrawerState | null>(null)
+const pushImageDrawer = atom<PushImageDrawerState | null>(null)
 const localDebugDrawer = atom<LocalDebugDrawerState | null>(null)
 const routesByApp = atom<Record<string, AppRoutesSummary>>({})
 const loadingRoutesByApp = atom<Record<string, boolean>>({})
 const routesOpenByApp = atom<Record<string, boolean>>({})
-const pipelinesSectionOpen = atom<boolean>(false)
-const pipelinesState = atom<PipelinesPanelState>({
-  loading: false,
-  loaded: false,
-  items: [],
-  pendingCount: null,
-  error: null
-})
 const dbChangeDrawer = atom<DbChangeDrawerState | null>(null)
 const openingDbStudioKey = atom<string | null>(null)
 const dbStudioErrorByRow = atom<Record<string, string>>({})
@@ -232,6 +256,7 @@ let panelVisibleAtom: PanelContext['visible'] | null = null
 let workspaceDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let noticeDismissTimer: ReturnType<typeof setTimeout> | null = null
 let deployPollTimer: ReturnType<typeof setTimeout> | null = null
+let pushPollTimer: ReturnType<typeof setTimeout> | null = null
 let lastWorkspaceKey: string | null = null
 let lastKnownWorkspaceId: string | null = null
 let lastLoadedAutoKey: string | null = null
@@ -495,7 +520,7 @@ async function triggerBuildTemplatesFetch(
         projectPath: targetPath,
         requestToken: token,
         forceRefresh,
-        extraTemplateIds: extraIds.length > 0 ? extraIds : undefined
+        ...(extraIds.length > 0 ? { extraTemplateIds: extraIds } : {})
       },
       { signal: controller.signal, timeoutMs: 90_000 }
     )
@@ -589,21 +614,15 @@ async function loadSelectedProject(options?: {
     const prevProjectPath = read(snapshot)?.project?.path
     if (prevProjectPath !== snap.project?.path) {
       clearDeployPollTimer()
+      clearPushPollTimer()
       set(selectedEnvByGroup, {})
       set(buildConfirmDraft, null)
       set(deployDrawer, null)
+      set(pushImageDrawer, null)
       set(localDebugDrawer, null)
       set(dbChangeDrawer, null)
       set(dbStudioErrorByRow, {})
       set(routesOpenByApp, {})
-      set(pipelinesSectionOpen, false)
-      set(pipelinesState, {
-        loading: false,
-        loaded: false,
-        items: [],
-        pendingCount: null,
-        error: null
-      })
       set(templateSearchKeyword, snap.project?.name ?? '')
     }
     set(snapshot, snap)
@@ -750,6 +769,83 @@ async function handleSearchBuildTemplates(): Promise<void> {
   }
 }
 
+function envPriorityRankForBuild(app: CCloudApp): number {
+  let score = 0
+  if (app.clusterId === 50) score += 20
+  const envName = app.envName.trim().toLowerCase()
+  const displayName = app.displayName.trim().toLowerCase()
+  if (envName === 'fat' || envName === 'test' || displayName === 'fat' || displayName === 'test') {
+    score += 5
+  } else if (
+    envName === 'fatone' ||
+    envName === 'test1' ||
+    displayName === 'fatone' ||
+    displayName === 'test1'
+  ) {
+    score += 3
+  } else if (envName === 'dev' || displayName === 'dev') {
+    score += 2
+  }
+  return score
+}
+
+function resolveCandidateNonProAppsForTemplate(
+  snap: ProjectSnapshot | null,
+  tpl: CCloudBuildTemplate,
+  detail: BuildTemplateDetailSummary | undefined
+): CCloudApp[] {
+  if (!snap || snap.apps.length === 0) return []
+  const byAppId = new Map<string, CCloudApp>()
+  for (const app of snap.apps) {
+    if (!isProEnvironment(app)) {
+      byAppId.set(app.appId, app)
+    }
+  }
+
+  const ordered: CCloudApp[] = []
+  const seen = new Set<string>()
+  const pushIfValid = (app: CCloudApp | undefined) => {
+    if (!app || isProEnvironment(app) || seen.has(app.appId)) return
+    seen.add(app.appId)
+    ordered.push(app)
+  }
+
+  for (const id of detail?.candidateAppIds ?? []) {
+    pushIfValid(byAppId.get(id))
+  }
+
+  const primaryId = detail?.matchedAppId ?? tpl.matchedAppId
+  const primaryApp = primaryId ? byAppId.get(primaryId) : undefined
+  if (primaryApp) {
+    pushIfValid(primaryApp)
+    const logicalKey = deriveLogicalAppKey(primaryApp.appName)
+    const siblings = [...byAppId.values()]
+      .filter((a) => deriveLogicalAppKey(a.appName) === logicalKey)
+      .sort((a, b) => envPriorityRankForBuild(b) - envPriorityRankForBuild(a))
+    for (const sib of siblings) {
+      pushIfValid(sib)
+    }
+  }
+
+  return ordered
+}
+
+function findCompliantNonProSourceApp(
+  snap: ProjectSnapshot | null,
+  tpl: CCloudBuildTemplate,
+  detail: BuildTemplateDetailSummary | undefined,
+  task: BuildTaskSummary | null | undefined
+): CCloudApp | null {
+  if (!snap || snap.apps.length === 0) return null
+  const taskAppId = task?.appId?.trim()
+  if (taskAppId) {
+    const taskApp = snap.apps.find((a) => a.appId === taskAppId && !isProEnvironment(a))
+    if (taskApp) return taskApp
+  }
+  const candidates = resolveCandidateNonProAppsForTemplate(snap, tpl, detail)
+  return candidates[0] ?? null
+}
+
 function handleOpenBuildConfirm(
   tpl: CCloudBuildTemplate,
   detail: BuildTemplateDetailSummary | undefined
@@ -764,9 +860,13 @@ function handleOpenBuildConfirm(
 
   const initialBranch =
     current.focusedBranch?.trim() || detail?.branch?.trim() || tpl.branch?.trim() || 'main'
+  const candidateApps = resolveCandidateNonProAppsForTemplate(current, tpl, detail)
+  const defaultAppId = candidateApps[0]?.appId ?? STANDALONE_BUILD_APP_VALUE
+
   const draft: BuildConfirmDraft = {
     templateId: tpl.templateId,
     branch: initialBranch,
+    selectedAppId: defaultAppId,
     incremental: Boolean(detail?.enableIncrementalBuild),
     submitting: false,
     checkingGitHint: true,
@@ -879,6 +979,7 @@ async function pollBuildStatusOnce(tplKey: string): Promise<void> {
       'hub.getBuildStatus',
       {
         taskId: current.task.taskId,
+        kind: 'build',
         templateId: current.templateId,
         appId: current.appId,
         branch: current.branch,
@@ -955,13 +1056,17 @@ async function pollBuildStatusOnce(tplKey: string): Promise<void> {
       update(snapshot, (snap) => {
         if (!snap || snap.project?.path !== latest.projectPath) return snap
         const prevDetail = snap.templateDetails?.[tplKey]
-        if (!prevDetail) return snap
         return {
           ...snap,
-          templateDetails: {
-            ...snap.templateDetails,
-            [tplKey]: { ...prevDetail, latestBuild: nextTask }
-          }
+          localLatestBuilds: { ...(snap.localLatestBuilds ?? {}), [tplKey]: nextTask },
+          ...(prevDetail
+            ? {
+                templateDetails: {
+                  ...snap.templateDetails,
+                  [tplKey]: { ...prevDetail, latestBuild: nextTask }
+                }
+              }
+            : {})
         }
       })
       if (nextTask.phase === 'succeeded') {
@@ -1023,7 +1128,8 @@ async function handleConfirmTriggerBuild(
 
   set(buildConfirmDraft, { ...draft, submitting: true })
   const tplKey = templateKey(tpl.templateId)
-  const targetAppId = detail?.matchedAppId ?? tpl.matchedAppId ?? null
+  const targetAppId =
+    draft.selectedAppId === STANDALONE_BUILD_APP_VALUE ? null : draft.selectedAppId || null
   const ccloudOrigin =
     extractSafeOrigin(detail?.templateUrl) ??
     extractSafeOrigin(tpl.templateUrl) ??
@@ -1076,13 +1182,31 @@ async function handleConfirmTriggerBuild(
 
     if (!res.task.terminal) {
       scheduleBuildStatusPoll(tplKey)
-    } else if (res.task.phase === 'succeeded' && res.task.image?.imageTag) {
-      recordSessionBuiltTag({
-        imageTag: res.task.image.imageTag,
-        imageName: res.task.image.imageName ?? activeState.imageName,
-        appId: res.task.appId ?? activeState.appId,
-        builtAt: Date.now()
+    } else {
+      update(snapshot, (snap) => {
+        if (!snap || snap.project?.path !== current.project!.path) return snap
+        const prevDetail = snap.templateDetails?.[tplKey]
+        return {
+          ...snap,
+          localLatestBuilds: { ...(snap.localLatestBuilds ?? {}), [tplKey]: res.task! },
+          ...(prevDetail
+            ? {
+                templateDetails: {
+                  ...snap.templateDetails,
+                  [tplKey]: { ...prevDetail, latestBuild: res.task! }
+                }
+              }
+            : {})
+        }
       })
+      if (res.task.phase === 'succeeded' && res.task.image?.imageTag) {
+        recordSessionBuiltTag({
+          imageTag: res.task.image.imageTag,
+          imageName: res.task.image.imageName ?? activeState.imageName,
+          appId: res.task.appId ?? activeState.appId,
+          builtAt: Date.now()
+        })
+      }
     }
   } catch (err) {
     if (panelSignal?.aborted) return
@@ -1157,6 +1281,13 @@ function clearDeployPollTimer(): void {
   if (deployPollTimer) {
     clearTimeout(deployPollTimer)
     deployPollTimer = null
+  }
+}
+
+function clearPushPollTimer(): void {
+  if (pushPollTimer) {
+    clearTimeout(pushPollTimer)
+    pushPollTimer = null
   }
 }
 
@@ -1363,7 +1494,7 @@ function handleEnvFilterChange(nextFilter: EnvFilter): void {
   void ensureActiveEnvsRuntime(read(snapshot), read(selectedEnvByGroup), false)
 }
 
-function handleToggleDeployDrawer(app: CCloudApp): void {
+function handleToggleDeployDrawer(app: CCloudApp, prefillTag?: string): void {
   if (isProEnvironment(app)) {
     showNotice('danger', '安全拦截：生产环境（PRO）禁止一键部署')
     return
@@ -1372,18 +1503,20 @@ function handleToggleDeployDrawer(app: CCloudApp): void {
   if (!currentSnap?.project) return
   const appKey = detailKey(app.clusterId, app.appId)
   const existing = read(deployDrawer)
-  if (existing && existing.appKey === appKey) {
+  if (!prefillTag && existing && existing.appKey === appKey) {
     clearDeployPollTimer()
     set(deployDrawer, null)
     return
   }
 
   clearDeployPollTimer()
+  clearPushPollTimer()
+  set(pushImageDrawer, null)
   set(localDebugDrawer, null)
   const rt = read(runtimeByApp)[appKey]
   const primary = rt?.primaryVersion ?? rt?.versions[0] ?? null
   const freshTag = pickSessionBuiltTagForApp(app, rt)?.imageTag
-  const initialTag = freshTag ?? rt?.images[0]?.tag ?? primary?.imageTag ?? ''
+  const initialTag = prefillTag?.trim() || freshTag || rt?.images[0]?.tag || primary?.imageTag || ''
 
   set(deployDrawer, {
     appKey,
@@ -1413,6 +1546,21 @@ function handleToggleDeployDrawer(app: CCloudApp): void {
       })
     })
   }
+}
+
+function handleQuickDeployFromArtifact(app: CCloudApp, imageTag: string): void {
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止一键部署')
+    return
+  }
+  if (read(envFilter) === 'prod') {
+    set(envFilter, 'all')
+  }
+  const groupKey = deriveLogicalAppKey(app.appName)
+  const nextKey = detailKey(app.clusterId, app.appId)
+  update(selectedEnvByGroup, (prev) => ({ ...prev, [groupKey]: nextKey }))
+  handleToggleDeployDrawer(app, imageTag)
+  showNotice('neutral', `已切换到 ${app.displayName || app.envName} 部署抽屉（${imageTag}）`)
 }
 
 function scheduleDeployStatusPoll(projectPath: string, appKey: string): void {
@@ -1630,7 +1778,9 @@ async function handleToggleLocalDebugDrawer(app: CCloudApp): Promise<void> {
   }
 
   clearDeployPollTimer()
+  clearPushPollTimer()
   set(deployDrawer, null)
+  set(pushImageDrawer, null)
   set(localDebugDrawer, {
     appKey,
     appId: app.appId,
@@ -1807,45 +1957,445 @@ function handleToggleRoutesOpen(app: CCloudApp, open: boolean): void {
   }
 }
 
-async function handleLoadPipelines(forceRefresh = false): Promise<void> {
+async function handleOpenPushImageDrawer(params: {
+  app: CCloudApp
+  envLabel: string
+  origin: 'app' | 'template'
+  originTemplateId?: number | null
+  prefillTag?: string | null
+}): Promise<void> {
+  const { app, envLabel, origin, originTemplateId = null, prefillTag = null } = params
+  if (isProEnvironment(app)) {
+    showNotice('danger', '安全拦截：生产环境（PRO）禁止作为镜像推送源')
+    return
+  }
   const currentSnap = read(snapshot)
   if (!currentSnap?.project) return
-  const env = read(cliStatus)
-  if (!env || env.state !== 'ready') return
 
-  update(pipelinesState, (prev) => ({ ...prev, loading: true, error: null }))
+  const appKey = detailKey(app.clusterId, app.appId)
+  const existing = read(pushImageDrawer)
+  if (
+    !prefillTag &&
+    existing &&
+    existing.appKey === appKey &&
+    existing.origin === origin &&
+    existing.originTemplateId === originTemplateId
+  ) {
+    clearPushPollTimer()
+    set(pushImageDrawer, null)
+    return
+  }
+
+  clearDeployPollTimer()
+  clearPushPollTimer()
+  set(deployDrawer, null)
+  set(localDebugDrawer, null)
+
+  const rt = read(runtimeByApp)[appKey]
+  const freshTag = pickSessionBuiltTagForApp(app, rt)?.imageTag
+  const initialTag =
+    prefillTag?.trim() ||
+    freshTag ||
+    rt?.images[0]?.tag ||
+    rt?.primaryVersion?.imageTag ||
+    ''
+
+  set(pushImageDrawer, {
+    origin,
+    originTemplateId,
+    appKey,
+    sourceApp: app,
+    envLabel,
+    loading: true,
+    parameter: null,
+    sourceAppUrl: app.appUrl,
+    targetClusters: [],
+    selectedTag: initialTag,
+    selectedDstClusterId: '',
+    confirming: false,
+    submitting: false,
+    error: null,
+    lastParamMissing: false,
+    activeTask: null,
+    pushMeta: null,
+    transientWarning: null,
+    transientErrorCount: 0,
+    cancelling: false,
+    logOpen: false,
+    logLoading: false,
+    logPosition: 0,
+    logText: '',
+    logError: null
+  })
+
+  const projectPath = currentSnap.project.path
+  const runtimePromise = !rt || rt.error ? fetchRuntimeForApp(projectPath, app, false) : Promise.resolve(rt)
+
   try {
-    const res = await plugin.request(
-      'hub.loadPipelines',
-      {
-        projectPath: currentSnap.project.path,
-        forceRefresh
-      },
-      { timeoutMs: 30_000 }
-    )
+    const [paramRes, loadedRuntime] = await Promise.all([
+      plugin.request(
+        'hub.getImagePushParameter',
+        { projectPath, sourceAppId: app.appId },
+        { timeoutMs: 20_000 }
+      ),
+      runtimePromise
+    ])
     if (panelSignal?.aborted) return
-    set(pipelinesState, {
-      loading: false,
-      loaded: true,
-      items: res.pipelines,
-      pendingCount: res.pendingCount,
-      error: res.ok ? null : res.error ?? '查询流水线失败'
+
+    update(pushImageDrawer, (cur) => {
+      if (!cur || cur.appKey !== appKey || cur.origin !== origin || cur.originTemplateId !== originTemplateId) {
+        return cur
+      }
+      const nextRuntime = loadedRuntime ?? read(runtimeByApp)[appKey]
+      const built = pickSessionBuiltTagForApp(app, nextRuntime)?.imageTag
+      const resolvedTag =
+        cur.selectedTag ||
+        built ||
+        nextRuntime?.images[0]?.tag ||
+        nextRuntime?.primaryVersion?.imageTag ||
+        ''
+      const defaultClusterId =
+        cur.selectedDstClusterId ||
+        (paramRes.targetClusters[0] ? String(paramRes.targetClusters[0].clusterId) : '')
+      const lastParamMissing =
+        paramRes.ok &&
+        Boolean(
+          !paramRes.parameter ||
+            paramRes.parameter.lastParamFound !== true ||
+            !paramRes.parameter.remoteRepo ||
+            !paramRes.parameter.imageName
+        )
+
+      return {
+        ...cur,
+        loading: false,
+        parameter: paramRes.parameter,
+        sourceAppUrl: paramRes.sourceAppUrl ?? cur.sourceAppUrl,
+        targetClusters: paramRes.targetClusters,
+        selectedTag: resolvedTag,
+        selectedDstClusterId: defaultClusterId,
+        lastParamMissing,
+        error: paramRes.ok ? null : paramRes.error ?? '查询镜像推送参数失败'
+      }
     })
   } catch (err) {
     if (panelSignal?.aborted) return
-    update(pipelinesState, (prev) => ({
-      ...prev,
-      loading: false,
-      loaded: true,
-      error: err instanceof Error ? err.message : String(err)
-    }))
+    update(pushImageDrawer, (cur) =>
+      cur && cur.appKey === appKey
+        ? {
+            ...cur,
+            loading: false,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        : cur
+    )
   }
 }
 
-function handleTogglePipelinesSection(open: boolean): void {
-  set(pipelinesSectionOpen, open)
-  if (open && !read(pipelinesState).loaded && !read(pipelinesState).loading) {
-    void handleLoadPipelines(false)
+async function fetchIncrementalPushLog(): Promise<void> {
+  const drawer = read(pushImageDrawer)
+  if (!drawer || !drawer.activeTask || drawer.logLoading) return
+  const taskId = drawer.activeTask.taskId
+
+  update(pushImageDrawer, (cur) =>
+    cur && cur.activeTask?.taskId === taskId ? { ...cur, logLoading: true, logError: null } : cur
+  )
+
+  try {
+    const res = await plugin.request(
+      'hub.getBuildLog',
+      { taskId, position: drawer.logPosition },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    update(pushImageDrawer, (cur) => {
+      if (!cur || cur.activeTask?.taskId !== taskId) return cur
+      if (!res.ok) {
+        return { ...cur, logLoading: false, logError: res.error ?? '读取推送日志失败' }
+      }
+      const combined = res.content ? `${cur.logText}${res.content}` : cur.logText
+      const trimmed =
+        combined.length > MAX_LOG_DISPLAY_CHARS
+          ? `…(已截断前部日志)\n${combined.slice(combined.length - MAX_LOG_DISPLAY_CHARS)}`
+          : combined
+      return {
+        ...cur,
+        logLoading: false,
+        logPosition: res.position,
+        logText: trimmed,
+        logError: null
+      }
+    })
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    update(pushImageDrawer, (cur) =>
+      cur && cur.activeTask?.taskId === taskId
+        ? { ...cur, logLoading: false, logError: err instanceof Error ? err.message : String(err) }
+        : cur
+    )
+  }
+}
+
+function schedulePushStatusPoll(): void {
+  clearPushPollTimer()
+  if (panelSignal?.aborted) return
+  pushPollTimer = setTimeout(() => {
+    pushPollTimer = null
+    void pollPushStatusOnce()
+  }, BUILD_POLL_INTERVAL_MS)
+}
+
+async function pollPushStatusOnce(): Promise<void> {
+  if (panelSignal?.aborted) return
+  const drawer = read(pushImageDrawer)
+  if (!drawer || !drawer.activeTask || drawer.activeTask.terminal) {
+    clearPushPollTimer()
+    return
+  }
+
+  const taskId = drawer.activeTask.taskId
+  const pushMeta = drawer.pushMeta
+  const ccloudOrigin = extractSafeOrigin(drawer.sourceAppUrl)
+
+  try {
+    const res = await plugin.request(
+      'hub.getBuildStatus',
+      {
+        taskId,
+        kind: 'push-image',
+        appId: drawer.sourceApp.appId,
+        pushMeta,
+        ccloudOrigin
+      },
+      { timeoutMs: 20_000 }
+    )
+    if (panelSignal?.aborted) return
+    const latest = read(pushImageDrawer)
+    if (!latest || latest.activeTask?.taskId !== taskId) return
+
+    if (!res.ok) {
+      if (res.transient && latest.transientErrorCount < MAX_TRANSIENT_POLL_ERRORS) {
+        update(pushImageDrawer, (cur) =>
+          cur && cur.activeTask?.taskId === taskId
+            ? {
+                ...cur,
+                transientWarning: res.error ?? '查询推送状态暂时失败，继续重试…',
+                transientErrorCount: cur.transientErrorCount + 1
+              }
+            : cur
+        )
+        schedulePushStatusPoll()
+        return
+      }
+      clearPushPollTimer()
+      update(pushImageDrawer, (cur) =>
+        cur && cur.activeTask?.taskId === taskId
+          ? { ...cur, error: res.error ?? '推送状态查询失败', transientWarning: null }
+          : cur
+      )
+      return
+    }
+
+    if (!res.task) return
+    const nextTask: BuildTaskSummary = {
+      ...res.task,
+      kind: 'push-image',
+      pushMeta: res.task.pushMeta ?? pushMeta
+    }
+
+    update(pushImageDrawer, (cur) =>
+      cur && cur.activeTask?.taskId === taskId
+        ? {
+            ...cur,
+            activeTask: nextTask,
+            error: nextTask.error,
+            transientWarning: null,
+            transientErrorCount: 0,
+            cancelling: nextTask.terminal ? false : cur.cancelling
+          }
+        : cur
+    )
+
+    if (latest.logOpen) {
+      void fetchIncrementalPushLog()
+    }
+
+    if (nextTask.terminal) {
+      clearPushPollTimer()
+      if (nextTask.phase === 'succeeded' && pushMeta) {
+        showNotice(
+          'success',
+          `已推送 ${pushMeta.remoteRepo}/${pushMeta.imageName}:${pushMeta.imageTag} → ${pushMeta.dstClusterName} (#${pushMeta.dstClusterId})`
+        )
+      } else if (nextTask.phase === 'failed') {
+        showNotice('danger', `镜像推送 #${nextTask.taskId} 失败`)
+      } else if (nextTask.phase === 'cancelled') {
+        showNotice('neutral', `镜像推送 #${nextTask.taskId} 已取消`)
+      }
+      return
+    }
+
+    schedulePushStatusPoll()
+  } catch {
+    if (panelSignal?.aborted) return
+    const latest = read(pushImageDrawer)
+    if (!latest || !latest.activeTask || latest.activeTask.terminal) return
+    if (latest.transientErrorCount < MAX_TRANSIENT_POLL_ERRORS) {
+      update(pushImageDrawer, (cur) =>
+        cur && cur.activeTask?.taskId === taskId
+          ? {
+              ...cur,
+              transientWarning: '查询推送状态出现瞬时异常，正在重试…',
+              transientErrorCount: cur.transientErrorCount + 1
+            }
+          : cur
+      )
+      schedulePushStatusPoll()
+    }
+  }
+}
+
+async function handleConfirmPushImage(): Promise<void> {
+  const currentSnap = read(snapshot)
+  const drawer = read(pushImageDrawer)
+  if (!currentSnap?.project || !drawer || !drawer.confirming || drawer.submitting) return
+  if (drawer.lastParamMissing || drawer.parameter?.lastParamFound !== true) {
+    showNotice('warning', '该应用尚未配置镜像推送参数（lastParamFound=false），已拦截提交')
+    return
+  }
+
+  const imageTag = drawer.selectedTag.trim()
+  const dstClusterId = Number(drawer.selectedDstClusterId)
+  if (!imageTag || !Number.isInteger(dstClusterId) || dstClusterId <= 0) {
+    showNotice('warning', '请选择有效的镜像 Tag 与目标集群')
+    return
+  }
+
+  set(pushImageDrawer, { ...drawer, submitting: true, error: null })
+  const ccloudOrigin = extractSafeOrigin(drawer.sourceAppUrl)
+
+  try {
+    const res = await plugin.request(
+      'hub.pushAppImage',
+      {
+        confirmed: true,
+        projectPath: currentSnap.project.path,
+        sourceAppId: drawer.sourceApp.appId,
+        imageTag,
+        dstClusterId,
+        ccloudOrigin
+      },
+      { timeoutMs: 35_000 }
+    )
+    if (panelSignal?.aborted) return
+
+    if (!res.ok || !res.task) {
+      update(pushImageDrawer, (cur) =>
+        cur && cur.appKey === drawer.appKey
+          ? {
+              ...cur,
+              confirming: false,
+              submitting: false,
+              lastParamMissing: Boolean(res.lastParamMissing) || cur.lastParamMissing,
+              sourceAppUrl: res.sourceAppUrl ?? cur.sourceAppUrl,
+              error: res.message
+            }
+          : cur
+      )
+      showNotice(res.authRequired || res.lastParamMissing || res.outcomeUnknown ? 'warning' : 'danger', res.message)
+      return
+    }
+
+    const pushMeta = res.task.pushMeta ?? {
+      sourceAppId: drawer.sourceApp.appId,
+      sourceAppName: drawer.sourceApp.appName,
+      remoteRepo: drawer.parameter.remoteRepo ?? '',
+      imageName: drawer.parameter.imageName ?? drawer.sourceApp.appName,
+      imageTag,
+      dstClusterId,
+      dstClusterName:
+        drawer.targetClusters.find((c) => c.clusterId === dstClusterId)?.clusterName ??
+        `Cluster ${dstClusterId}`
+    }
+
+    update(pushImageDrawer, (cur) =>
+      cur && cur.appKey === drawer.appKey
+        ? {
+            ...cur,
+            confirming: false,
+            submitting: false,
+            error: null,
+            activeTask: { ...res.task!, kind: 'push-image' as const, pushMeta },
+            pushMeta,
+            transientWarning: null,
+            transientErrorCount: 0,
+            cancelling: false,
+            logOpen: false,
+            logLoading: false,
+            logPosition: 0,
+            logText: '',
+            logError: null
+          }
+        : cur
+    )
+    showNotice('success', res.message)
+
+    if (!res.task.terminal) {
+      schedulePushStatusPoll()
+    }
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const msg = `推送镜像请求异常（严禁自动重试，请先核对鲸云构建记录）: ${err instanceof Error ? err.message : String(err)}`
+    update(pushImageDrawer, (cur) =>
+      cur && cur.appKey === drawer.appKey
+        ? { ...cur, confirming: false, submitting: false, error: msg }
+        : cur
+    )
+    showNotice('warning', msg)
+  }
+}
+
+async function handleCancelActivePush(): Promise<void> {
+  const drawer = read(pushImageDrawer)
+  if (!drawer || !drawer.activeTask || drawer.activeTask.terminal || drawer.cancelling) return
+  const taskId = drawer.activeTask.taskId
+
+  update(pushImageDrawer, (cur) =>
+    cur && cur.activeTask?.taskId === taskId ? { ...cur, cancelling: true } : cur
+  )
+
+  try {
+    const res = await plugin.request('hub.cancelBuild', { taskId }, { timeoutMs: 20_000 })
+    if (panelSignal?.aborted) return
+    if (res.ok) {
+      showNotice('neutral', res.message)
+      await pollPushStatusOnce()
+    } else {
+      update(pushImageDrawer, (cur) =>
+        cur && cur.activeTask?.taskId === taskId ? { ...cur, cancelling: false } : cur
+      )
+      showNotice(res.authRequired ? 'warning' : 'danger', res.message)
+    }
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    update(pushImageDrawer, (cur) =>
+      cur && cur.activeTask?.taskId === taskId ? { ...cur, cancelling: false } : cur
+    )
+    showNotice('danger', `取消推送失败: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+async function handleTogglePushLog(): Promise<void> {
+  const drawer = read(pushImageDrawer)
+  if (!drawer || !drawer.activeTask) return
+  const nextOpen = !drawer.logOpen
+  update(pushImageDrawer, (cur) =>
+    cur && cur.activeTask?.taskId === drawer.activeTask?.taskId
+      ? { ...cur, logOpen: nextOpen }
+      : cur
+  )
+  if (nextOpen) {
+    await fetchIncrementalPushLog()
   }
 }
 
@@ -2173,9 +2723,6 @@ async function handleRefreshAll(): Promise<void> {
       triggerBuildTemplatesFetch(current, { forceRefresh: true, extraTemplateIds: searchedIds }),
       ensureActiveEnvsRuntime(current, read(selectedEnvByGroup), true)
     ]
-    if (read(pipelinesSectionOpen)) {
-      tasks.push(handleLoadPipelines(true))
-    }
     await Promise.all(tasks)
   } else {
     await loadSelectedProject({ refreshList: true })
@@ -2193,24 +2740,18 @@ export function setup(ctx: PanelContext): () => void {
   set(runtimeByApp, {})
   set(loadingRuntimeByApp, {})
   set(deployDrawer, null)
+  set(pushImageDrawer, null)
   set(localDebugDrawer, null)
   set(routesByApp, {})
   set(loadingRoutesByApp, {})
   set(routesOpenByApp, {})
-  set(pipelinesSectionOpen, false)
-  set(pipelinesState, {
-    loading: false,
-    loaded: false,
-    items: [],
-    pendingCount: null,
-    error: null
-  })
   set(dbChangeDrawer, null)
   set(openingDbStudioKey, null)
   set(dbStudioErrorByRow, {})
   runtimeInFlightPromises.clear()
   routesInFlightKeys.clear()
   clearDeployPollTimer()
+  clearPushPollTimer()
   envCheckPromise = null
   lastVisibleState = read(ctx.visible)
   visibilitySyncScheduled = false
@@ -2359,6 +2900,7 @@ export function setup(ctx: PanelContext): () => void {
     }
     clearAllBuildPollTimers()
     clearDeployPollTimer()
+    clearPushPollTimer()
     abortInFlightDetails()
     abortInFlightTemplates()
     panelSignal = null
@@ -3560,6 +4102,383 @@ function renderLocalDebugDrawer(params: {
   )
 }
 
+function renderPushImageDrawer(params: {
+  drawer: PushImageDrawerState
+  runtime: AppRuntimeHealth | undefined
+  builtTags: readonly SessionBuiltTag[]
+  cliReady: boolean
+}) {
+  const { drawer, runtime, builtTags, cliReady } = params
+  const param = drawer.parameter
+  const selectedCluster =
+    drawer.targetClusters.find((c) => String(c.clusterId) === drawer.selectedDstClusterId) ?? null
+
+  const builtTagSet = new Set(builtTags.map((t) => t.imageTag))
+  const tagOptions: Array<{ value: string; label: string }> = []
+  const seenTags = new Set<string>()
+  const pushTag = (tag: string, label: string) => {
+    const clean = tag.trim()
+    if (!clean || seenTags.has(clean)) return
+    seenTags.add(clean)
+    tagOptions.push({ value: clean, label })
+  }
+
+  if (drawer.selectedTag.trim()) {
+    pushTag(
+      drawer.selectedTag,
+      builtTagSet.has(drawer.selectedTag.trim())
+        ? `★ ${drawer.selectedTag.trim()} (本次构建)`
+        : drawer.selectedTag.trim()
+    )
+  }
+  for (const b of builtTags) {
+    pushTag(b.imageTag, `★ ${b.imageTag} (本次构建)`)
+  }
+  for (const img of runtime?.images ?? []) {
+    pushTag(img.tag, builtTagSet.has(img.tag) ? `★ ${img.tag} (本次构建)` : img.tag)
+  }
+  if (runtime?.primaryVersion?.imageTag) {
+    pushTag(runtime.primaryVersion.imageTag, `${runtime.primaryVersion.imageTag} (当前运行)`)
+  }
+
+  const clusterOptions = drawer.targetClusters.map((c) => {
+    const proPrefix = c.isPro ? '[正式] ' : ''
+    const envPart = c.envLabels.length > 0 ? ` · ${c.envLabels.join('/')}` : ''
+    return {
+      value: String(c.clusterId),
+      label: `${proPrefix}${c.clusterName} (#${c.clusterId})${envPart}`
+    }
+  })
+
+  const canProceed =
+    cliReady &&
+    !drawer.loading &&
+    !drawer.submitting &&
+    !drawer.lastParamMissing &&
+    param?.lastParamFound === true &&
+    Boolean(param.remoteRepo && param.imageName) &&
+    Boolean(drawer.selectedTag.trim()) &&
+    Boolean(selectedCluster)
+
+  const activeTask = drawer.activeTask
+  const pushMeta = activeTask?.pushMeta ?? drawer.pushMeta
+
+  return (
+    <Box border="accent" background="muted" radius="sm" padding="xs" gap="xs" minWidth={0}>
+      <Box direction="row" align="center" gap="xs" minWidth={0}>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {`推镜像 · ${drawer.sourceApp.appName} (${drawer.envLabel})`}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <IconButton
+            icon="close"
+            label="关闭推镜像抽屉"
+            variant="ghost"
+            size="xs"
+            onPress={() => {
+              clearPushPollTimer()
+              set(pushImageDrawer, null)
+            }}
+          />
+        </Box>
+      </Box>
+
+      {drawer.loading ? (
+        <Row gap="xs" align="center">
+          <Spinner label="加载镜像推送参数" />
+          <Text muted size="xs">
+            正在读取推送参数与可选镜像 Tag…
+          </Text>
+        </Row>
+      ) : (
+        <Stack gap="xs">
+          {/* Hard Gate Warning when lastParamFound !== true */}
+          {drawer.lastParamMissing ? (
+            <Callout tone="warning" icon="warning" title="尚未配置跨集群推送参数">
+              <Stack gap="xs">
+                <Text size="xs">
+                  {`源应用 ${drawer.sourceApp.appName} (${drawer.envLabel}) 在鲸云尚无历史推送配置（lastParamFound=false），已拦截提交。请先前往源应用鲸云控制台完成一次手动推送配置。`}
+                </Text>
+                {drawer.sourceAppUrl ? (
+                  <Row gap="xs" wrap align="center">
+                    <Button
+                      size="xs"
+                      variant="solid"
+                      tone="accent"
+                      icon="open-external"
+                      onPress={() => openUrl(drawer.sourceAppUrl, `${drawer.sourceApp.appName} 鲸云控制台`)}
+                    >
+                      前往鲸云配置
+                    </Button>
+                  </Row>
+                ) : null}
+              </Stack>
+            </Callout>
+          ) : param?.remoteRepo && param?.imageName ? (
+            <Box minWidth={0}>
+              <Text muted size="xs" truncate>
+                {`目标仓库: ${param.remoteRepo}/${param.imageName}`}
+              </Text>
+            </Box>
+          ) : null}
+
+          {drawer.error && !drawer.lastParamMissing ? (
+            <Callout tone="danger" icon="error">
+              <Text size="xs">{drawer.error}</Text>
+            </Callout>
+          ) : null}
+
+          {!drawer.lastParamMissing ? (
+            <Stack gap="xs">
+              {tagOptions.length > 0 ? (
+                <Select
+                  label="镜像 Tag"
+                  value={drawer.selectedTag}
+                  options={tagOptions}
+                  disabled={drawer.submitting || drawer.confirming || Boolean(activeTask && !activeTask.terminal)}
+                  onChange={(val) =>
+                    update(pushImageDrawer, (cur) =>
+                      cur && cur.appKey === drawer.appKey
+                        ? { ...cur, selectedTag: val, confirming: false }
+                        : cur
+                    )
+                  }
+                />
+              ) : (
+                <Input
+                  label="镜像 Tag"
+                  placeholder="输入要推送的镜像 Tag…"
+                  value={drawer.selectedTag}
+                  disabled={drawer.submitting || drawer.confirming || Boolean(activeTask && !activeTask.terminal)}
+                  onChange={(val) =>
+                    update(pushImageDrawer, (cur) =>
+                      cur && cur.appKey === drawer.appKey
+                        ? { ...cur, selectedTag: val, confirming: false }
+                        : cur
+                    )
+                  }
+                />
+              )}
+
+              {clusterOptions.length > 0 ? (
+                <Select
+                  label="目标集群"
+                  value={drawer.selectedDstClusterId}
+                  options={clusterOptions}
+                  disabled={drawer.submitting || drawer.confirming || Boolean(activeTask && !activeTask.terminal)}
+                  onChange={(val) =>
+                    update(pushImageDrawer, (cur) =>
+                      cur && cur.appKey === drawer.appKey
+                        ? { ...cur, selectedDstClusterId: val, confirming: false }
+                        : cur
+                    )
+                  }
+                />
+              ) : (
+                <Text tone="warning" size="xs">
+                  当前 .ccloud.yml 未找到可跨集群推送的其他目标集群。
+                </Text>
+              )}
+
+              {/* Step 1 or Step 2 Secondary Confirmation */}
+              {!drawer.confirming ? (
+                <Row gap="xs" wrap align="center">
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    tone={selectedCluster?.isPro ? 'warning' : 'accent'}
+                    icon="upload"
+                    disabled={!canProceed || Boolean(activeTask && !activeTask.terminal)}
+                    onPress={() =>
+                      update(pushImageDrawer, (cur) =>
+                        cur && cur.appKey === drawer.appKey ? { ...cur, confirming: true, error: null } : cur
+                      )
+                    }
+                  >
+                    下一步：确认推送
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={drawer.submitting}
+                    onPress={() => {
+                      clearPushPollTimer()
+                      set(pushImageDrawer, null)
+                    }}
+                  >
+                    取消
+                  </Button>
+                </Row>
+              ) : (
+                <Box
+                  border={selectedCluster?.isPro ? 'danger' : 'warning'}
+                  background="card"
+                  radius="sm"
+                  padding="xs"
+                  gap="xs"
+                  minWidth={0}
+                >
+                  <Row gap="xs" wrap align="center">
+                    <Text size="xs" weight="semibold" tone={selectedCluster?.isPro ? 'danger' : 'warning'}>
+                      二次确认：跨集群推送 Docker 镜像
+                    </Text>
+                    {selectedCluster?.isPro ? <Badge tone="accent">正式集群</Badge> : null}
+                  </Row>
+                  <Text size="xs" truncate>
+                    {`源应用: ${drawer.sourceApp.appName} (${drawer.envLabel})`}
+                  </Text>
+                  <Text size="xs" truncate>
+                    {`目标仓库: ${param?.remoteRepo ?? ''}/${param?.imageName ?? ''}`}
+                  </Text>
+                  <Text size="xs" truncate>
+                    {`镜像 Tag: ${drawer.selectedTag}`}
+                  </Text>
+                  <Text size="xs" truncate>
+                    {selectedCluster
+                      ? `目标集群: ${selectedCluster.clusterName} (#${selectedCluster.clusterId})${selectedCluster.isPro ? ' · 正式' : ''}`
+                      : `目标集群: #${drawer.selectedDstClusterId}`}
+                  </Text>
+                  <Row gap="xs" wrap align="center">
+                    <Button
+                      size="xs"
+                      variant="solid"
+                      tone={selectedCluster?.isPro ? 'danger' : 'accent'}
+                      icon="check"
+                      disabled={drawer.submitting}
+                      onPress={handleConfirmPushImage}
+                    >
+                      {drawer.submitting ? '推送中…' : '确认推送镜像'}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={drawer.submitting}
+                      onPress={() =>
+                        update(pushImageDrawer, (cur) =>
+                          cur && cur.appKey === drawer.appKey ? { ...cur, confirming: false } : cur
+                        )
+                      }
+                    >
+                      返回修改
+                    </Button>
+                  </Row>
+                </Box>
+              )}
+            </Stack>
+          ) : null}
+
+          {/* In-Place Push Task Live Tracking (reuses getBuildStatus / getBuildLog / cancelBuild) */}
+          {activeTask ? (
+            <Box direction="row" gap="none" radius="sm" background="card" minWidth={0}>
+              <Box
+                width={3}
+                background={getBuildPhaseTone(activeTask.phase)}
+                radius="full"
+                shrink={false}
+              />
+              <Box grow minWidth={0} paddingX="xs" paddingY="xs" gap="xs">
+                <Box direction="row" align="center" gap="xs" minWidth={0}>
+                  <Box shrink={false}>
+                    <Badge tone={getBuildPhaseTone(activeTask.phase)}>
+                      {activeTask.stateDesc}
+                    </Badge>
+                  </Box>
+                  <Box grow minWidth={0}>
+                    <Text size="xs" weight="medium" truncate>
+                      {`推镜像 · #${activeTask.taskId}`}
+                    </Text>
+                  </Box>
+                </Box>
+
+                {drawer.transientWarning ? (
+                  <Text tone="warning" size="xs">
+                    {drawer.transientWarning}
+                  </Text>
+                ) : null}
+
+                {activeTask.phase === 'succeeded' && pushMeta ? (
+                  <Callout tone="success" icon="check">
+                    <Text size="xs">
+                      {`已推送 ${pushMeta.remoteRepo}/${pushMeta.imageName}:${pushMeta.imageTag} → ${pushMeta.dstClusterName} (#${pushMeta.dstClusterId})`}
+                    </Text>
+                  </Callout>
+                ) : null}
+
+                {activeTask.error ? (
+                  <Callout tone="danger" icon="error">
+                    <Text size="xs">{activeTask.error}</Text>
+                  </Callout>
+                ) : null}
+
+                <Row gap="xs" wrap align="center">
+                  {!activeTask.terminal ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      tone="danger"
+                      icon="stop"
+                      disabled={drawer.cancelling}
+                      onPress={handleCancelActivePush}
+                    >
+                      {drawer.cancelling ? '取消中…' : '取消推送'}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="xs"
+                    variant={drawer.logOpen ? 'solid' : 'outline'}
+                    tone="neutral"
+                    icon="terminal"
+                    onPress={handleTogglePushLog}
+                  >
+                    {drawer.logOpen ? '收起日志' : '推送日志'}
+                  </Button>
+                  {activeTask.taskUrl ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      icon="open-external"
+                      onPress={() => openUrl(activeTask.taskUrl, `推送任务 #${activeTask.taskId}`)}
+                    >
+                      {`任务 #${activeTask.taskId}`}
+                    </Button>
+                  ) : null}
+                </Row>
+
+                {drawer.logOpen ? (
+                  <Stack gap="xs">
+                    <Row justify="between" align="center" gap="xs" wrap>
+                      <Text muted size="xs">
+                        {drawer.logLoading ? '正在拉取增量日志…' : `日志游标: ${drawer.logPosition}`}
+                      </Text>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        icon="refresh"
+                        disabled={drawer.logLoading}
+                        onPress={fetchIncrementalPushLog}
+                      >
+                        刷新日志
+                      </Button>
+                    </Row>
+                    {drawer.logError ? (
+                      <Text tone="warning" size="xs">
+                        {drawer.logError}
+                      </Text>
+                    ) : null}
+                    <Code block>{drawer.logText || '暂无推送日志输出，可稍后点击刷新日志…'}</Code>
+                  </Stack>
+                ) : null}
+              </Box>
+            </Box>
+          ) : null}
+        </Stack>
+      )}
+    </Box>
+  )
+}
+
 function renderEnvironmentDetail(params: {
   app: CCloudApp
   envLabel: string
@@ -3571,6 +4490,7 @@ function renderEnvironmentDetail(params: {
   isLoadingRoutes: boolean
   isRoutesOpen: boolean
   activeDeployDrawer: DeployDrawerState | null
+  activePushImageDrawer: PushImageDrawerState | null
   activeLocalDebugDrawer: LocalDebugDrawerState | null
   activeDbChangeDrawer: DbChangeDrawerState | null
   openingStudioKey: string | null
@@ -3591,6 +4511,7 @@ function renderEnvironmentDetail(params: {
     isLoadingRoutes,
     isRoutesOpen,
     activeDeployDrawer,
+    activePushImageDrawer,
     activeLocalDebugDrawer,
     activeDbChangeDrawer,
     openingStudioKey,
@@ -3606,6 +4527,8 @@ function renderEnvironmentDetail(params: {
   const isPro = isProEnvironment(app)
   const canLocalDebug = !isPro && isInternalCloudApp(app)
   const isDeployOpen = activeDeployDrawer?.appKey === appKey
+  const isPushOpen =
+    activePushImageDrawer?.origin === 'app' && activePushImageDrawer.appKey === appKey
   const isDebugOpen = activeLocalDebugDrawer?.appKey === appKey
 
   const primaryVer = runtime?.primaryVersion ?? null
@@ -3841,6 +4764,18 @@ function renderEnvironmentDetail(params: {
               部署
             </Button>
 
+            <Button
+              size="xs"
+              variant={isPushOpen ? 'solid' : 'outline'}
+              tone="neutral"
+              icon="upload"
+              disabled={!cliReady}
+              tooltip={cliReady ? '跨集群推送 Docker 镜像（二次确认）' : '请先安装并登录 ccloud-cli'}
+              onPress={() => handleOpenPushImageDrawer({ app, envLabel, origin: 'app' })}
+            >
+              推镜像
+            </Button>
+
             {canLocalDebug ? (
               <Button
                 size="xs"
@@ -3864,6 +4799,16 @@ function renderEnvironmentDetail(params: {
               envLabel,
               runtime,
               drawer: activeDeployDrawer,
+              builtTags,
+              cliReady
+            })
+          : null}
+
+        {/* Inline Push Image Drawer (collapsed by default) */}
+        {!isPro && isPushOpen && activePushImageDrawer
+          ? renderPushImageDrawer({
+              drawer: activePushImageDrawer,
+              runtime,
               builtTags,
               cliReady
             })
@@ -4078,6 +5023,7 @@ function renderAppGroupBar(params: {
   loadingRoutesMap: Record<string, boolean>
   routesOpenMap: Record<string, boolean>
   activeDeployDrawer: DeployDrawerState | null
+  activePushImageDrawer: PushImageDrawerState | null
   activeLocalDebugDrawer: LocalDebugDrawerState | null
   activeDbChangeDrawer: DbChangeDrawerState | null
   openingStudioKey: string | null
@@ -4098,6 +5044,7 @@ function renderAppGroupBar(params: {
     loadingRoutesMap,
     routesOpenMap,
     activeDeployDrawer,
+    activePushImageDrawer,
     activeLocalDebugDrawer,
     activeDbChangeDrawer,
     openingStudioKey,
@@ -4242,6 +5189,7 @@ function renderAppGroupBar(params: {
         isLoadingRoutes: Boolean(loadingRoutesMap[activeKey]),
         isRoutesOpen: Boolean(routesOpenMap[activeKey]),
         activeDeployDrawer,
+        activePushImageDrawer,
         activeLocalDebugDrawer,
         activeDbChangeDrawer,
         openingStudioKey,
@@ -4255,15 +5203,256 @@ function renderAppGroupBar(params: {
   )
 }
 
-function renderBuildTemplateCard(params: {
+function honestArtifactButtonLabel(
+  artifactKind: 'image' | 'npm' | 'build-log' | undefined,
+  fallbackLabel?: string | null
+): string {
+  if (artifactKind === 'image') return 'Harbor'
+  if (artifactKind === 'npm') return 'Artifactory'
+  return fallbackLabel?.trim() || '构建记录'
+}
+
+function renderBuildArtifactSummary(params: {
+  snap: ProjectSnapshot
   tpl: CCloudBuildTemplate
   detail: BuildTemplateDetailSummary | undefined
+  task: BuildTaskSummary
+  displayName: string
+  taskCode: string | null
+  artifactKind: 'image' | 'npm' | 'build-log'
+  cliReady: boolean
+}) {
+  const { snap, tpl, detail, task, displayName, taskCode, artifactKind, cliReady } = params
+  const imageRepo = task.image?.imageRepo ?? detail?.imageRepo ?? tpl.imageRepo
+  const imageName = task.image?.imageName ?? detail?.imageName ?? tpl.imageName
+  const imageTag = task.image?.imageTag ?? null
+  const fullImageRef =
+    task.image?.fullImageRef ??
+    (imageTag ? buildFullImageRef({ imageRepo, imageName, imageTag }) ?? imageTag : null)
+  const shortDigest = formatShortImageDigest(task.image?.imageDigest)
+
+  const isDockerTemplate = isDockerImageTaskCode(taskCode) && artifactKind === 'image'
+  const compliantSourceApp = isDockerTemplate
+    ? findCompliantNonProSourceApp(snap, tpl, detail, task)
+    : null
+  const logArtifacts = task.logArtifacts ?? null
+  const noImageNotice =
+    logArtifacts?.noImageNotice ??
+    (!imageTag && isNoImageScriptTaskCode(taskCode) ? NO_IMAGE_BUILD_NOTICE_FALLBACK : null)
+  const destLabel = honestArtifactButtonLabel(artifactKind, detail?.artifactLabel ?? tpl.artifactLabel)
+  const destTooltip =
+    artifactKind === 'image'
+      ? '打开 Harbor 项目列表（registry.gz.cvte.cn）'
+      : artifactKind === 'npm'
+        ? '打开 Artifactory 制品库（artifactory.gz.cvte.cn）'
+        : '打开鲸云构建记录'
+
+  return (
+    <Stack gap="xs">
+      {/* Docker image artifact: plaintext fullImageRef + short digest */}
+      {fullImageRef ? (
+        <Stack gap="xs">
+          <Box minWidth={0}>
+            <Text size="xs" weight="medium" truncate>
+              {fullImageRef}
+            </Text>
+          </Box>
+          {shortDigest ? (
+            <Box minWidth={0}>
+              <Text muted size="xs" truncate>
+                {shortDigest}
+              </Text>
+            </Box>
+          ) : null}
+        </Stack>
+      ) : null}
+
+      {/* Android / non-image log artifacts */}
+      {!fullImageRef && logArtifacts?.downloadUrl ? (
+        <Box minWidth={0}>
+          <Text size="xs" weight="medium" truncate>
+            {`下载: ${logArtifacts.downloadUrl}`}
+          </Text>
+        </Box>
+      ) : null}
+
+      {!fullImageRef && logArtifacts && logArtifacts.apkList.length > 0 ? (
+        <Box minWidth={0}>
+          <Text muted size="xs" truncate>
+            {`APK: ${logArtifacts.apkList.join(', ')}`}
+          </Text>
+        </Box>
+      ) : null}
+
+      {!fullImageRef && noImageNotice ? (
+        <Text muted size="xs">
+          {noImageNotice}
+        </Text>
+      ) : null}
+
+      <Row gap="xs" wrap align="center">
+        {fullImageRef ? (
+          <Button
+            size="xs"
+            variant="outline"
+            icon="copy"
+            tooltip={`复制完整镜像: ${fullImageRef}`}
+            onPress={() => copyText(fullImageRef, `镜像 ${fullImageRef}`)}
+          >
+            复制镜像
+          </Button>
+        ) : null}
+
+        {imageTag ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="copy"
+            tooltip={`复制镜像 Tag: ${imageTag}`}
+            onPress={() => copyText(imageTag, `镜像 Tag ${imageTag}`)}
+          >
+            复制 Tag
+          </Button>
+        ) : null}
+
+        {!fullImageRef && logArtifacts?.downloadUrl ? (
+          <Button
+            size="xs"
+            variant="solid"
+            tone="success"
+            icon="open-external"
+            tooltip={`打开下载链接: ${logArtifacts.downloadUrl}`}
+            onPress={() => openUrl(logArtifacts.downloadUrl, `${displayName} 下载产物`)}
+          >
+            下载产物
+          </Button>
+        ) : null}
+
+        {!fullImageRef && logArtifacts?.downloadUrl ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="copy"
+            tooltip="复制产物下载链接"
+            onPress={() => copyText(logArtifacts.downloadUrl, '产物下载链接')}
+          >
+            复制链接
+          </Button>
+        ) : null}
+
+        {!fullImageRef &&
+        logArtifacts &&
+        logArtifacts.publishUrls.length > 0 &&
+        !logArtifacts.downloadUrl ? (
+          <Button
+            size="xs"
+            variant="outline"
+            icon="open-external"
+            tooltip={logArtifacts.publishUrls[0]}
+            onPress={() => openUrl(logArtifacts.publishUrls[0], `${displayName} 发布产物`)}
+          >
+            发布产物
+          </Button>
+        ) : null}
+
+        {task.taskUrl ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="file-text"
+            tooltip={`直达鲸云构建任务 #${task.taskId}`}
+            onPress={() => openUrl(task.taskUrl, `构建任务 #${task.taskId}`)}
+          >
+            {`任务 #${task.taskId}`}
+          </Button>
+        ) : null}
+
+        {task.artifactUrl && (artifactKind === 'image' || artifactKind === 'npm') ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="package"
+            tooltip={destTooltip}
+            onPress={() => openUrl(task.artifactUrl, `${displayName} ${destLabel}`)}
+          >
+            {destLabel}
+          </Button>
+        ) : null}
+
+        {compliantSourceApp && imageTag ? (
+          <Button
+            size="xs"
+            variant="outline"
+            tone="neutral"
+            icon="upload"
+            disabled={!cliReady}
+            tooltip={
+              cliReady
+                ? `从 ${compliantSourceApp.appName} (${formatBaseEnvLabel(compliantSourceApp)}) 跨集群推送 ${imageTag}`
+                : '请先安装并登录 ccloud-cli'
+            }
+            onPress={() =>
+              handleOpenPushImageDrawer({
+                app: compliantSourceApp,
+                envLabel: formatBaseEnvLabel(compliantSourceApp),
+                origin: 'template',
+                originTemplateId: tpl.templateId,
+                prefillTag: imageTag
+              })
+            }
+          >
+            推镜像
+          </Button>
+        ) : null}
+
+        {compliantSourceApp && imageTag ? (
+          <Button
+            size="xs"
+            variant="outline"
+            tone="accent"
+            icon="rocket"
+            disabled={!cliReady}
+            tooltip={
+              cliReady
+                ? `快捷部署 ${imageTag} 到 ${compliantSourceApp.appName} (${formatBaseEnvLabel(compliantSourceApp)})`
+                : '请先安装并登录 ccloud-cli'
+            }
+            onPress={() => handleQuickDeployFromArtifact(compliantSourceApp, imageTag)}
+          >
+            部署
+          </Button>
+        ) : null}
+      </Row>
+    </Stack>
+  )
+}
+
+function renderBuildTemplateCard(params: {
+  snap: ProjectSnapshot
+  tpl: CCloudBuildTemplate
+  detail: BuildTemplateDetailSummary | undefined
+  localLatestBuild: BuildTaskSummary | undefined
   confirmDraft: BuildConfirmDraft | null
   activeBuild: ActiveBuildState | undefined
+  activePushImageDrawer: PushImageDrawerState | null
+  runtimeMap: Record<string, AppRuntimeHealth>
+  builtTags: readonly SessionBuiltTag[]
   cliReady: boolean
   isLoadingTemplates: boolean
 }) {
-  const { tpl, detail, confirmDraft, activeBuild, cliReady, isLoadingTemplates } = params
+  const {
+    snap,
+    tpl,
+    detail,
+    localLatestBuild,
+    confirmDraft,
+    activeBuild,
+    activePushImageDrawer,
+    runtimeMap,
+    builtTags,
+    cliReady,
+    isLoadingTemplates
+  } = params
   const tplKey = templateKey(tpl.templateId)
 
   const displayName = detail?.name || tpl.name
@@ -4274,6 +5463,7 @@ function renderBuildTemplateCard(params: {
   const imageRepo = detail?.imageRepo ?? tpl.imageRepo
   const imageName = detail?.imageName ?? tpl.imageName
   const repoTarget = imageRepo && imageName ? `${imageRepo}/${imageName}` : null
+  const artifactKind = detail?.artifactKind ?? tpl.artifactKind
 
   const templateUrl = detail?.templateUrl ?? tpl.templateUrl
   const artifactUrl =
@@ -4281,8 +5471,13 @@ function renderBuildTemplateCard(params: {
     detail?.latestBuild?.artifactUrl ??
     detail?.artifactUrl ??
     tpl.artifactUrl
-  const artifactLabel = detail?.artifactLabel ?? tpl.artifactLabel ?? '产物页'
-  const matchedAppName = detail?.matchedAppName ?? tpl.matchedAppName
+  const destLabel = honestArtifactButtonLabel(artifactKind, detail?.artifactLabel ?? tpl.artifactLabel)
+  const destTooltip =
+    artifactKind === 'image'
+      ? `打开 Harbor 项目列表（registry.gz.cvte.cn）${repoTarget ? ` · ${repoTarget}` : ''}`
+      : artifactKind === 'npm'
+        ? '打开 Artifactory 制品库（artifactory.gz.cvte.cn）'
+        : '打开鲸云构建记录'
 
   const subtitleParts: string[] = []
   if (defaultBranch) subtitleParts.push(defaultBranch)
@@ -4292,10 +5487,29 @@ function renderBuildTemplateCard(params: {
 
   const isConfirmOpen = confirmDraft?.templateId === tpl.templateId
   const isBuildRunning = Boolean(activeBuild && !activeBuild.task.terminal)
-  const latestBuild = detail?.latestBuild ?? null
+  const latestBuild = (() => {
+    const remote = detail?.latestBuild ?? null
+    const local = localLatestBuild ?? null
+    if (!remote) return local
+    if (!local) return remote
+    return local.taskId > remote.taskId ? local : remote
+  })()
   const showLatestStrip = Boolean(
     latestBuild && (!activeBuild || activeBuild.task.taskId !== latestBuild.taskId)
   )
+
+  const candidateApps = resolveCandidateNonProAppsForTemplate(snap, tpl, detail)
+  const appSelectOptions = [
+    ...candidateApps.map((app) => ({
+      value: app.appId,
+      label: `${formatBaseEnvLabel(app)} · ${app.appName}`
+    })),
+    { value: STANDALONE_BUILD_APP_VALUE, label: '独立模板构建（不绑定应用）' }
+  ]
+
+  const isTemplatePushOpen =
+    activePushImageDrawer?.origin === 'template' &&
+    activePushImageDrawer.originTemplateId === tpl.templateId
 
   return (
     <Box
@@ -4354,47 +5568,32 @@ function renderBuildTemplateCard(params: {
               </Text>
             </Box>
           </Box>
-          <Row gap="xs" wrap align="center">
-            {latestBuild.image?.imageTag ? (
-              <Button
-                size="xs"
-                variant="ghost"
-                icon="copy"
-                tooltip={`复制镜像标签: ${latestBuild.image.imageTag}`}
-                onPress={() =>
-                  copyText(latestBuild.image?.imageTag, `镜像标签 ${latestBuild.image?.imageTag}`)
-                }
-              >
-                复制Tag
-              </Button>
-            ) : null}
-            {latestBuild.artifactUrl ? (
-              <Button
-                size="xs"
-                variant="ghost"
-                icon="package"
-                tooltip={
-                  latestBuild.image?.fullImageRef
-                    ? `打开${artifactLabel} (${latestBuild.image.fullImageRef})`
-                    : `打开${artifactLabel}`
-                }
-                onPress={() => openUrl(latestBuild.artifactUrl, `${displayName} 产物`)}
-              >
-                产物
-              </Button>
-            ) : null}
-            {latestBuild.taskUrl ? (
-              <Button
-                size="xs"
-                variant="ghost"
-                icon="file-text"
-                tooltip={`查看构建任务 #${latestBuild.taskId} 日志`}
-                onPress={() => openUrl(latestBuild.taskUrl, `构建任务 #${latestBuild.taskId}`)}
-              >
-                记录
-              </Button>
-            ) : null}
-          </Row>
+          {latestBuild.phase === 'succeeded' ? (
+            renderBuildArtifactSummary({
+              snap,
+              tpl,
+              detail,
+              task: latestBuild,
+              displayName,
+              taskCode,
+              artifactKind,
+              cliReady
+            })
+          ) : (
+            <Row gap="xs" wrap align="center">
+              {latestBuild.taskUrl ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="file-text"
+                  tooltip={`查看构建任务 #${latestBuild.taskId} 日志`}
+                  onPress={() => openUrl(latestBuild.taskUrl, `构建任务 #${latestBuild.taskId}`)}
+                >
+                  {`任务 #${latestBuild.taskId}`}
+                </Button>
+              ) : null}
+            </Row>
+          )}
         </Box>
       ) : null}
 
@@ -4411,7 +5610,7 @@ function renderBuildTemplateCard(params: {
               ? '请先安装并登录 ccloud-cli'
               : isBuildRunning
                 ? '当前模板有构建任务进行中'
-                : '展开分支确认并触发构建'
+                : '展开分支与目标应用确认并触发构建'
           }
           onPress={() => handleOpenBuildConfirm(tpl, detail)}
         >
@@ -4435,17 +5634,15 @@ function renderBuildTemplateCard(params: {
             size="xs"
             variant="outline"
             icon="package"
-            tooltip={
-              repoTarget ? `打开${artifactLabel} (${repoTarget})` : `打开${artifactLabel}`
-            }
-            onPress={() => openUrl(artifactUrl, `${displayName} 产物页`)}
+            tooltip={destTooltip}
+            onPress={() => openUrl(artifactUrl, `${displayName} ${destLabel}`)}
           >
-            产物页
+            {destLabel}
           </Button>
         ) : null}
       </Row>
 
-      {/* Inline Build Confirmation Bar (prevents accidental stray clicks) */}
+      {/* Inline Build Confirmation Bar (allows switching bound non-PRO target app or standalone build) */}
       {isConfirmOpen && confirmDraft ? (
         <Box
           border="accent"
@@ -4455,9 +5652,17 @@ function renderBuildTemplateCard(params: {
           gap="xs"
           minWidth={0}
         >
-          <Text muted size="xs" truncate>
-            {matchedAppName ? `应用构建 · ${matchedAppName}` : '独立模板构建（无绑定应用）'}
-          </Text>
+          <Select
+            label="绑定应用"
+            value={confirmDraft.selectedAppId}
+            options={appSelectOptions}
+            disabled={confirmDraft.submitting}
+            onChange={(val) =>
+              update(buildConfirmDraft, (cur) =>
+                cur && cur.templateId === tpl.templateId ? { ...cur, selectedAppId: val } : cur
+              )
+            }
+          />
 
           <Input
             label="构建分支"
@@ -4580,50 +5785,18 @@ function renderBuildTemplateCard(params: {
             ) : null}
 
             {/* Produced artifact bar on terminal success */}
-            {activeBuild.task.phase === 'succeeded' ? (
-              <Stack gap="xs">
-                {activeBuild.task.image?.imageTag ? (
-                  <Box minWidth={0}>
-                    <Text size="xs" weight="medium" truncate>
-                      {`镜像: ${activeBuild.task.image.imageTag}`}
-                    </Text>
-                  </Box>
-                ) : null}
-                <Row gap="xs" wrap align="center">
-                  {activeBuild.task.image?.imageTag ? (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      icon="copy"
-                      tooltip={
-                        activeBuild.task.image.fullImageRef ?? activeBuild.task.image.imageTag
-                      }
-                      onPress={() =>
-                        copyText(
-                          activeBuild.task.image?.fullImageRef ?? activeBuild.task.image?.imageTag,
-                          `镜像 ${activeBuild.task.image?.imageTag}`
-                        )
-                      }
-                    >
-                      复制镜像
-                    </Button>
-                  ) : null}
-                  {activeBuild.task.artifactUrl ? (
-                    <Button
-                      size="xs"
-                      variant="solid"
-                      tone="success"
-                      icon="package"
-                      onPress={() =>
-                        openUrl(activeBuild.task.artifactUrl, `${displayName} 构建产物`)
-                      }
-                    >
-                      跳转产物
-                    </Button>
-                  ) : null}
-                </Row>
-              </Stack>
-            ) : null}
+            {activeBuild.task.phase === 'succeeded'
+              ? renderBuildArtifactSummary({
+                  snap,
+                  tpl,
+                  detail,
+                  task: activeBuild.task,
+                  displayName,
+                  taskCode,
+                  artifactKind,
+                  cliReady
+                })
+              : null}
 
             {/* Active build controls */}
             <Row gap="xs" wrap align="center">
@@ -4648,7 +5821,7 @@ function renderBuildTemplateCard(params: {
               >
                 {activeBuild.logOpen ? '收起日志' : '构建日志'}
               </Button>
-              {activeBuild.task.taskUrl ? (
+              {activeBuild.task.taskUrl && activeBuild.task.phase !== 'succeeded' ? (
                 <Button
                   size="xs"
                   variant="outline"
@@ -4657,7 +5830,7 @@ function renderBuildTemplateCard(params: {
                     openUrl(activeBuild.task.taskUrl, `构建任务 #${activeBuild.task.taskId}`)
                   }
                 >
-                  任务页
+                  {`任务 #${activeBuild.task.taskId}`}
                 </Button>
               ) : null}
             </Row>
@@ -4692,6 +5865,16 @@ function renderBuildTemplateCard(params: {
           </Box>
         </Box>
       ) : null}
+
+      {/* Inline Push Image Drawer when opened from this template's Docker artifact strip */}
+      {isTemplatePushOpen && activePushImageDrawer
+        ? renderPushImageDrawer({
+            drawer: activePushImageDrawer,
+            runtime: runtimeMap[activePushImageDrawer.appKey],
+            builtTags,
+            cliReady
+          })
+        : null}
     </Box>
   )
 }
@@ -4706,6 +5889,9 @@ function renderBuildTemplatesSection(params: {
   searchKw: string
   confirmDraft: BuildConfirmDraft | null
   activeBuilds: Record<string, ActiveBuildState>
+  activePushImageDrawer: PushImageDrawerState | null
+  runtimeMap: Record<string, AppRuntimeHealth>
+  builtTags: readonly SessionBuiltTag[]
 }) {
   const {
     snap,
@@ -4716,9 +5902,13 @@ function renderBuildTemplatesSection(params: {
     sectionOpen,
     searchKw,
     confirmDraft,
-    activeBuilds
+    activeBuilds,
+    activePushImageDrawer,
+    runtimeMap,
+    builtTags
   } = params
   const templateDetailsMap = snap.templateDetails ?? {}
+  const localLatestBuildsMap = snap.localLatestBuilds ?? {}
 
   return (
     <Box border radius="md" paddingX="sm" paddingY="xs" background="card" gap="xs" minWidth={0}>
@@ -4759,132 +5949,19 @@ function renderBuildTemplatesSection(params: {
             <Stack gap="xs">
               {templates.map((tpl) =>
                 renderBuildTemplateCard({
+                  snap,
                   tpl,
                   detail: templateDetailsMap[templateKey(tpl.templateId)],
+                  localLatestBuild: localLatestBuildsMap[templateKey(tpl.templateId)],
                   confirmDraft,
                   activeBuild: activeBuilds[templateKey(tpl.templateId)],
+                  activePushImageDrawer,
+                  runtimeMap,
+                  builtTags,
                   cliReady,
                   isLoadingTemplates
                 })
               )}
-            </Stack>
-          )}
-        </Stack>
-      </Collapsible>
-    </Box>
-  )
-}
-
-function renderPipelinesSection(params: {
-  sectionOpen: boolean
-  state: PipelinesPanelState
-  cliReady: boolean
-}) {
-  const { sectionOpen, state, cliReady } = params
-  const countPart = state.loaded ? ` (${state.items.length})` : ''
-  const pendingPart =
-    state.pendingCount && state.pendingCount > 0 ? ` · 待办 ${state.pendingCount}` : ''
-  const title = `流水线${countPart}${pendingPart}`
-
-  return (
-    <Box border radius="md" paddingX="sm" paddingY="xs" background="card" gap="xs" minWidth={0}>
-      <Collapsible
-        title={title}
-        open={sectionOpen}
-        onChange={handleTogglePipelinesSection}
-      >
-        <Stack gap="xs">
-          <Row justify="between" align="center" gap="xs" wrap>
-            <Text muted size="xs">
-              {state.pendingCount && state.pendingCount > 0
-                ? `待我审批/处理: ${state.pendingCount}`
-                : '运行中的送测 / 发布 / 变更流水线'}
-            </Text>
-            <Button
-              size="xs"
-              variant="ghost"
-              icon="refresh"
-              disabled={!cliReady || state.loading}
-              onPress={() => handleLoadPipelines(true)}
-            >
-              刷新
-            </Button>
-          </Row>
-
-          {!cliReady ? (
-            <Text muted size="xs">
-              请先安装并登录 ccloud-cli 后查看运行中流水线。
-            </Text>
-          ) : state.loading ? (
-            <Row gap="xs" align="center">
-              <Spinner label="加载运行中流水线" />
-              <Text muted size="xs">
-                正在查询运行中流水线…
-              </Text>
-            </Row>
-          ) : state.error ? (
-            <Text tone="warning" size="xs">
-              {state.error}
-            </Text>
-          ) : state.items.length === 0 ? (
-            <Text muted size="xs">
-              当前项目暂无运行中的发布或变更流水线。
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {state.items.map((item) => {
-                const nodeLabel = item.currentNode
-                  ? `${item.currentNode.title}${item.currentNode.processorName ? ` · ${item.currentNode.processorName}` : ''}`
-                  : null
-                return (
-                  <Box
-                    key={`${item.psdcloudId}:${item.pipelineId}`}
-                    background="muted"
-                    radius="sm"
-                    padding="xs"
-                    gap="xs"
-                    minWidth={0}
-                  >
-                    <Box direction="row" align="center" gap="xs" minWidth={0}>
-                      <Box shrink={false}>
-                        <Badge tone={getPipelineStateTone(item.state)}>{item.state}</Badge>
-                      </Box>
-                      <Box grow minWidth={0}>
-                        <Text size="xs" weight="medium" truncate>
-                          {item.name}
-                        </Text>
-                      </Box>
-                    </Box>
-                    <Box minWidth={0}>
-                      <Text muted size="xs" truncate>
-                        {`${nodeLabel ? `${nodeLabel} · ` : ''}#${item.pipelineId} (P${item.psdcloudId})`}
-                      </Text>
-                    </Box>
-                    <Row gap="xs" wrap align="center">
-                      {item.pipelineUrl ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          icon="open-external"
-                          tooltip={`打开流水线 #${item.pipelineId} (psdcloudId=${item.psdcloudId})`}
-                          onPress={() => openUrl(item.pipelineUrl, item.name)}
-                        >
-                          打开流水线
-                        </Button>
-                      ) : null}
-                      {item.pipelineUrl ? (
-                        <IconButton
-                          icon="copy"
-                          label={`复制流水线 #${item.pipelineId} 链接`}
-                          variant="ghost"
-                          size="xs"
-                          onPress={() => copyText(item.pipelineUrl, `流水线 #${item.pipelineId}`)}
-                        />
-                      ) : null}
-                    </Row>
-                  </Box>
-                )
-              })}
             </Stack>
           )}
         </Stack>
@@ -4947,12 +6024,11 @@ export default function Panel() {
   const loadingRoutesMap = read(loadingRoutesByApp)
   const routesOpenMap = read(routesOpenByApp)
   const activeDeployDrawer = read(deployDrawer)
+  const activePushImageDrawer = read(pushImageDrawer)
   const activeLocalDebugDrawer = read(localDebugDrawer)
   const activeDbChangeDrawer = read(dbChangeDrawer)
   const openingStudioKey = read(openingDbStudioKey)
   const dbStudioErrors = read(dbStudioErrorByRow)
-  const pipeSectionOpen = read(pipelinesSectionOpen)
-  const pipeState = read(pipelinesState)
 
   const cliReady = env?.state === 'ready'
   const detailsMap = snap?.details ?? {}
@@ -5230,7 +6306,10 @@ export default function Panel() {
                 sectionOpen,
                 searchKw,
                 confirmDraft,
-                activeBuilds
+                activeBuilds,
+                activePushImageDrawer,
+                runtimeMap,
+                builtTags
               })}
             </Stack>
           ) : (
@@ -5301,6 +6380,7 @@ export default function Panel() {
                           loadingRoutesMap,
                           routesOpenMap,
                           activeDeployDrawer,
+                          activePushImageDrawer,
                           activeLocalDebugDrawer,
                           activeDbChangeDrawer,
                           openingStudioKey,
@@ -5316,13 +6396,6 @@ export default function Panel() {
                 </Stack>
               ) : null}
 
-              {/* Feature 4: Active Release Pipelines Section (collapsed by default) */}
-              {renderPipelinesSection({
-                sectionOpen: pipeSectionOpen,
-                state: pipeState,
-                cliReady
-              })}
-
               {/* Build Templates Section */}
               {renderBuildTemplatesSection({
                 snap,
@@ -5333,7 +6406,10 @@ export default function Panel() {
                 sectionOpen,
                 searchKw,
                 confirmDraft,
-                activeBuilds
+                activeBuilds,
+                activePushImageDrawer,
+                runtimeMap,
+                builtTags
               })}
             </Stack>
           )}

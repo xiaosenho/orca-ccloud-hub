@@ -2,14 +2,15 @@
 // 1. Runtime health (`app detail`, `app pods`, `app images`) + non-PRO `app deploy`
 // 2. Local debug routing (`app get/add/disable-local-debug-config`) + local LAN IPv4 detection
 // 3. App domains & routes (`lb list-l5`, `lb list-l4`)
-// 4. Active release pipelines (`pipeline test-release-by-app`, `pipeline search`, `pipeline summary`)
-// 5. Database change pipeline (`pipeline sql-audit`, `pipeline database-change --yes`) using secure temp SQL files
+// 4. Cross-cluster Docker image push (`build image-push-parameter`, `build push-image --yes`)
+// 5. Database change pipeline (`pipeline sql-audit`, `pipeline database-change --yes`, fallback search/summary)
 // Strictly zero shell interpolation, strict allowlist parsing, and zero secret persistence.
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
   buildAugmentedEnv,
+  classifyBuildState,
   defaultExecFileRunner,
   extractJsonObject,
   isAuthRequiredError,
@@ -27,15 +28,21 @@ import type {
   AppRuntimeHealth,
   AppVersionRuntime,
   AuditDatabaseSqlResult,
+  BuildTaskSummary,
   CCloudApp,
+  ImagePushParameter,
   LocalDebugRule,
   PipelineNodeSummary,
   PipelineOverviewItem,
+  PushImageTaskMeta,
   StartDatabaseChangeResult
 } from './protocol.ts'
 import {
+  buildCCloudBuildTaskUrl,
   buildCCloudPipelineUrl,
   buildL5RouteUrl,
+  DEFAULT_CCLOUD_BUILD_ORIGIN,
+  extractUrlOrigin,
   parseValidPort,
   sanitizeExternalUrl
 } from './url.ts'
@@ -46,10 +53,11 @@ export const DEFAULT_LOCAL_DEBUG_TIMEOUT_MS = 14_000
 export const DEFAULT_ROUTES_TIMEOUT_MS = 14_000
 export const DEFAULT_PIPELINE_TIMEOUT_MS = 16_000
 export const DEFAULT_DB_CHANGE_TIMEOUT_MS = 45_000
+export const DEFAULT_IMAGE_PUSH_TIMEOUT_MS = 30_000
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
 const SAFE_VERSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
-const SAFE_IMAGE_TAG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/
+export const SAFE_IMAGE_TAG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/
 const SAFE_LOCAL_ADDR_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/
 const MAX_SQL_LENGTH = 1_048_576
 const UNSUPPORTED_LOCAL_DEBUG_RE =
@@ -855,7 +863,237 @@ export async function fetchAppRoutes(params: {
 }
 
 // ============================================================================
-// Feature 4: Active Release Pipelines (`test-release-by-app`, `search`, `summary`)
+// Feature 4: Cross-Cluster Docker Image Push (`image-push-parameter`, `push-image`)
+// ============================================================================
+
+export function parseImagePushParameterOutput(
+  rawStdout: string,
+  fallbackAppId?: string
+): ImagePushParameter | null {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const rec = data as Record<string, unknown>
+  const appId = asNonEmptyString(rec.appId) ?? fallbackAppId?.trim() ?? ''
+  if (!appId) return null
+  return {
+    appId,
+    imageName: asNonEmptyString(rec.imageName),
+    remoteRepo: asNonEmptyString(rec.remoteRepo),
+    lastParamFound: rec.lastParamFound === true
+  }
+}
+
+export async function fetchImagePushParameter(params: {
+  cliPath: string
+  appId: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  parameter: ImagePushParameter | null
+  authRequired?: boolean
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId)) {
+    return { ok: false, parameter: null, error: '无效的 appId' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    ['build', 'image-push-parameter', '--app-id', params.appId, '--request-timeout', '12'],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_RUNTIME_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, parameter: null, error: '查询推送参数已取消' }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      parameter: null,
+      authRequired: true,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      parameter: null,
+      error: res.timedOut
+        ? '查询镜像推送参数超时'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询镜像推送参数失败')
+    }
+  }
+
+  const parameter = parseImagePushParameterOutput(res.stdout, params.appId)
+  if (!parameter) {
+    return { ok: false, parameter: null, error: '无法解析 image-push-parameter 返回数据' }
+  }
+  return { ok: true, parameter }
+}
+
+export function parsePushImageTriggerOutput(
+  rawStdout: string,
+  options: {
+    pushMeta: PushImageTaskMeta
+    ccloudOrigin?: string | null
+  }
+): BuildTaskSummary | null {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const rec = data as Record<string, unknown>
+  const taskId = asFiniteNumber(rec.taskId ?? rec.id)
+  if (!isPositiveIntId(taskId)) return null
+
+  const state = asFiniteNumber(rec.state)
+  const stateDesc = asNonEmptyString(rec.stateDesc) ?? '调度中'
+  const { phase, terminal } = classifyBuildState(state ?? 0, stateDesc)
+  const origin = extractUrlOrigin(options.ccloudOrigin) ?? DEFAULT_CCLOUD_BUILD_ORIGIN
+
+  return {
+    taskId,
+    kind: 'push-image',
+    templateId: null,
+    appId: asNonEmptyString(rec.appId) ?? options.pushMeta.sourceAppId,
+    branch: null,
+    state: state ?? 0,
+    stateDesc,
+    phase,
+    terminal,
+    triggerTime: asFiniteNumber(rec.triggerTime) ?? Date.now(),
+    caller: asNonEmptyString(rec.caller),
+    image: null,
+    pushMeta: options.pushMeta,
+    error: null,
+    taskUrl: buildCCloudBuildTaskUrl({ taskId, ccloudOrigin: origin }),
+    artifactUrl: null
+  }
+}
+
+export async function runPushAppImage(params: {
+  cliPath: string
+  sourceAppId: string
+  imageTag: string
+  dstClusterId: number
+  pushMeta: PushImageTaskMeta
+  ccloudOrigin?: string | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  task: BuildTaskSummary | null
+  message: string
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanTag = params.imageTag.trim()
+
+  if (!SAFE_APP_ID_RE.test(params.sourceAppId)) {
+    return { ok: false, task: null, message: '无效的源应用 ID' }
+  }
+  if (!SAFE_IMAGE_TAG_RE.test(cleanTag)) {
+    return { ok: false, task: null, message: '无效的镜像 Tag（仅允许字母、数字及 . _ -）' }
+  }
+  if (!isPositiveIntId(params.dstClusterId)) {
+    return { ok: false, task: null, message: '无效的目标集群 ID（必须为正整数）' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'build',
+      'push-image',
+      '--yes',
+      '--app-id',
+      params.sourceAppId,
+      '--image-tag',
+      cleanTag,
+      '--dst-cluster-id',
+      String(params.dstClusterId),
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_IMAGE_PUSH_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  // Strictly NO automatic retry on timeout or network/abort interruption!
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      task: null,
+      outcomeUnknown: true,
+      message: '推送镜像请求已中断，后端可能已受理，严禁自动重试。请先核对鲸云构建记录。'
+    }
+  }
+
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      task: null,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+
+  if (res.timedOut) {
+    return {
+      ok: false,
+      task: null,
+      outcomeUnknown: true,
+      message: '推送镜像请求超时，后端可能已创建推送任务，严禁自动重试。请先核对鲸云构建记录。'
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const isNetErr = /ECONNRESET|ETIMEDOUT|socket hang up|network|EPIPE|EAI_AGAIN/i.test(combined)
+    return {
+      ok: false,
+      task: null,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? '推送镜像时发生网络中断，严禁自动重试，请先核对鲸云构建记录。'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '推送镜像失败')
+    }
+  }
+
+  const task = parsePushImageTriggerOutput(res.stdout, {
+    pushMeta: params.pushMeta,
+    ccloudOrigin: params.ccloudOrigin
+  })
+  if (!task) {
+    return {
+      ok: false,
+      task: null,
+      outcomeUnknown: true,
+      message: '推送镜像已提交但未解析到 taskId，请核对鲸云构建记录（勿盲目重试）'
+    }
+  }
+
+  return {
+    ok: true,
+    task,
+    message: `已发起镜像推送 #${task.taskId}（${cleanTag} → ${params.pushMeta.dstClusterName}）`
+  }
+}
+
+// ============================================================================
+// Pipeline Summary & DB-Change Fallback Helpers (`pipeline search`, `pipeline summary`)
 // ============================================================================
 
 function parsePipelineNode(raw: unknown): PipelineNodeSummary | null {
@@ -878,7 +1116,6 @@ export function parsePipelineSummaryRecord(
     fallbackPsdcloudId?: number | null
     ccloudOrigin?: string | null
     apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
-    sourceAppId?: string | null
   }
 ): PipelineOverviewItem | null {
   const psdcloudId = asFiniteNumber(rec.psdcloudId) ?? options?.fallbackPsdcloudId ?? null
@@ -908,14 +1145,13 @@ export function parsePipelineSummaryRecord(
     currentNode: parsePipelineNode(rec.currentNode),
     updateTime: asNonEmptyString(rec.updateTime),
     pipelineUrl,
-    source,
-    ...(options?.sourceAppId ? { sourceAppId: options.sourceAppId } : {})
+    source
   }
 }
 
 export function parsePipelineSearchOutput(
   rawStdout: string,
-  source: PipelineOverviewItem['source'] = 'my-running',
+  source: PipelineOverviewItem['source'] = 'db-change',
   options?: {
     ccloudOrigin?: string | null
     apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
@@ -938,40 +1174,6 @@ export function parsePipelineSearchOutput(
   return { count, items }
 }
 
-export function parseTestReleaseByAppOutput(
-  rawStdout: string,
-  options?: {
-    sourceAppId?: string | null
-    ccloudOrigin?: string | null
-    apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
-  }
-): PipelineOverviewItem[] {
-  const data = extractDataField(rawStdout)
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return []
-  const rec = data as Record<string, unknown>
-  const fallbackPsdcloudId = asFiniteNumber(rec.psdcloudId)
-  const sourceAppId = asNonEmptyString(rec.appId) ?? options?.sourceAppId ?? null
-  const contexts = Array.isArray(rec.contexts) ? rec.contexts : []
-
-  const items: PipelineOverviewItem[] = []
-  for (const ctx of contexts) {
-    if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) continue
-    const ctxRec = ctx as Record<string, unknown>
-    const summaryRec =
-      ctxRec.summary && typeof ctxRec.summary === 'object' && !Array.isArray(ctxRec.summary)
-        ? (ctxRec.summary as Record<string, unknown>)
-        : ctxRec
-    const item = parsePipelineSummaryRecord(summaryRec, 'app-release', {
-      fallbackPsdcloudId,
-      ccloudOrigin: options?.ccloudOrigin,
-      apps: options?.apps,
-      sourceAppId
-    })
-    if (item) items.push(item)
-  }
-  return items
-}
-
 export function parsePipelineSummaryOutput(
   rawStdout: string,
   options?: {
@@ -981,56 +1183,7 @@ export function parsePipelineSummaryOutput(
 ): PipelineOverviewItem | null {
   const data = extractDataField(rawStdout)
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null
-  return parsePipelineSummaryRecord(data as Record<string, unknown>, 'my-running', options)
-}
-
-export async function fetchTestReleaseByApp(params: {
-  cliPath: string
-  appId: string
-  ccloudOrigin?: string | null
-  apps?: readonly Pick<CCloudApp, 'clusterId' | 'appUrl'>[]
-  signal?: AbortSignal
-  timeoutMs?: number
-  execFileRunner?: ExecFileRunner
-}): Promise<{ ok: boolean; authRequired?: boolean; items: PipelineOverviewItem[]; error?: string | null }> {
-  const runner = params.execFileRunner ?? defaultExecFileRunner
-  if (!SAFE_APP_ID_RE.test(params.appId)) {
-    return { ok: false, items: [], error: '无效的 appId' }
-  }
-  const res = await runner(
-    params.cliPath,
-    ['pipeline', 'test-release-by-app', '--app-id', params.appId, '--request-timeout', '12'],
-    {
-      timeoutMs: params.timeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS,
-      signal: params.signal,
-      env: buildAugmentedEnv(params.cliPath)
-    }
-  )
-  if (res.aborted || params.signal?.aborted) return { ok: false, items: [] }
-  const combined = `${res.stderr}\n${res.stdout}`
-  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
-    return {
-      ok: false,
-      authRequired: true,
-      items: [],
-      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
-    }
-  }
-  if (res.exitCode !== 0) {
-    return {
-      ok: false,
-      items: [],
-      error: sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询应用发布流水线失败')
-    }
-  }
-  return {
-    ok: true,
-    items: parseTestReleaseByAppOutput(res.stdout, {
-      sourceAppId: params.appId,
-      ccloudOrigin: params.ccloudOrigin,
-      apps: params.apps
-    })
-  }
+  return parsePipelineSummaryRecord(data as Record<string, unknown>, 'summary', options)
 }
 
 export async function fetchPipelineSearch(params: {
@@ -1098,7 +1251,7 @@ export async function fetchPipelineSearch(params: {
       error: sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询流水线失败')
     }
   }
-  const parsed = parsePipelineSearchOutput(res.stdout, params.source ?? 'my-running', {
+  const parsed = parsePipelineSearchOutput(res.stdout, params.source ?? 'db-change', {
     ccloudOrigin: params.ccloudOrigin,
     apps: params.apps
   })

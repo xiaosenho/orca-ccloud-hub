@@ -83,6 +83,44 @@ const NO_IMAGE_TASK_CODES = new Set([
 ])
 
 /**
+ * Returns true for script-based no-image builds (`BUILD_NPM_JS_IMAGE`, `BUILD_WITHOUT_IMAGE_*`).
+ */
+export function isNoImageScriptTaskCode(taskCode: string | null | undefined): boolean {
+  const code = taskCode?.trim().toUpperCase() || ''
+  if (!code) return false
+  return code === 'BUILD_NPM_JS_IMAGE' || code.startsWith('BUILD_WITHOUT_IMAGE_')
+}
+
+/**
+ * Returns false for non-Docker-image templates (`BUILD_NPM_JS_IMAGE`, `BUILD_WITHOUT_IMAGE_*`, `BUILD_ANDROID_IMAGE`).
+ */
+export function isDockerImageTaskCode(taskCode: string | null | undefined): boolean {
+  const code = taskCode?.trim().toUpperCase() || ''
+  if (!code) return true
+  if (code === 'BUILD_NPM_JS_IMAGE' || code === 'BUILD_ANDROID_IMAGE') return false
+  if (code.startsWith('BUILD_WITHOUT_IMAGE_')) return false
+  return true
+}
+
+/**
+ * Formats a compact image digest (e.g. `sha256:be6b8e121d5c...` -> `sha256:be6b8e121d5c`).
+ */
+export function formatShortImageDigest(digest: string | null | undefined): string | null {
+  const trimmed = digest?.trim() || ''
+  if (!trimmed) return null
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx > 0) {
+    const algo = trimmed.slice(0, colonIdx)
+    const hash = trimmed.slice(colonIdx + 1)
+    if (hash.length > 12) {
+      return `${algo}:${hash.slice(0, 12)}`
+    }
+    return trimmed
+  }
+  return trimmed.length > 16 ? trimmed.slice(0, 16) : trimmed
+}
+
+/**
  * Validates that a URL is strictly http: or https:, free of control characters and
  * embedded credentials. Returns a normalized URL string or null if unsafe/invalid.
  */
@@ -276,7 +314,7 @@ export function buildCCloudTemplateUrls(params: {
       buildHistoryUrl,
       artifactUrl: sanitizeExternalUrl(ARTIFACTORY_HOME_URL),
       artifactKind: 'npm',
-      artifactLabel: '制品库'
+      artifactLabel: 'Artifactory'
     }
   }
 
@@ -286,7 +324,7 @@ export function buildCCloudTemplateUrls(params: {
       buildHistoryUrl,
       artifactUrl: sanitizeExternalUrl(HARBOR_PROJECTS_URL),
       artifactKind: 'image',
-      artifactLabel: '镜像仓'
+      artifactLabel: 'Harbor'
     }
   }
 

@@ -23,7 +23,8 @@ import {
   buildTemplateKey,
   ComprehensiveDetailsCache,
   DEFAULT_BUILD_TEMPLATES_TTL_MS,
-  DEFAULT_DETAILS_TTL_MS
+  DEFAULT_DETAILS_TTL_MS,
+  LocalBuildHistoryStore
 } from './cache.ts'
 import {
   DEFAULT_BUILD_ACTION_TIMEOUT_MS,
@@ -41,6 +42,7 @@ import {
   findCCloudCliBinary,
   isPositiveIntId,
   mergeAppDatabases,
+  parseBuildLogArtifacts,
   probeCCloudCliEnvironment,
   reconcileProjectDatabases,
   runCancelBuild,
@@ -54,6 +56,7 @@ import {
 import {
   DEFAULT_DB_CHANGE_TIMEOUT_MS,
   DEFAULT_DEPLOY_TIMEOUT_MS,
+  DEFAULT_IMAGE_PUSH_TIMEOUT_MS,
   DEFAULT_LOCAL_DEBUG_TIMEOUT_MS,
   DEFAULT_PIPELINE_TIMEOUT_MS,
   DEFAULT_ROUTES_TIMEOUT_MS,
@@ -61,18 +64,22 @@ import {
   detectLocalLanIpv4,
   fetchAppRoutes,
   fetchAppRuntimeHealth,
+  fetchImagePushParameter,
   fetchLocalDebugConfig,
   fetchPipelineSearch,
   fetchPipelineSummary,
-  fetchTestReleaseByApp,
   runAddLocalDebugConfig,
   runAppDeploy,
   runDisableLocalDebugConfig,
   runPipelineDatabaseChange,
-  runPipelineSqlAudit
+  runPipelineSqlAudit,
+  runPushAppImage,
+  SAFE_IMAGE_TAG_RE
 } from './ccloud-ops.ts'
 import {
   CCloudYamlCache,
+  computeImagePushTargetClusters,
+  getNonProCandidateAppsForBuildTemplate,
   matchYamlResourcesForApp,
   type CCloudYamlResource
 } from './ccloud-yml.ts'
@@ -88,14 +95,15 @@ import type {
   AppComprehensiveSummary,
   AppRoutesSummary,
   AppRuntimeHealth,
+  BuildTaskSummary,
   BuildTemplateDetailSummary,
   CCloudApp,
   CCloudBuildTemplate,
   CliEnvironmentStatus,
   GetAppRuntimeResult,
-  PipelineOverviewItem,
   ProjectOption,
-  ProjectSnapshot
+  ProjectSnapshot,
+  PushImageTaskMeta
 } from './protocol.ts'
 import {
   buildDbStudioFileName,
@@ -118,7 +126,6 @@ export type WorkerDependencies = {
   buildTemplatesTtlMs?: number
   runtimeTtlMs?: number
   routesTtlMs?: number
-  pipelinesTtlMs?: number
   detailsConcurrency?: number
   comprehensiveTimeoutMs?: number
   dependenciesTimeoutMs?: number
@@ -130,6 +137,7 @@ export type WorkerDependencies = {
   routesTimeoutMs?: number
   pipelineTimeoutMs?: number
   dbChangeTimeoutMs?: number
+  imagePushTimeoutMs?: number
 }
 
 let activeDeactivate: (() => void) | null = null
@@ -152,9 +160,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
   const routesTimeoutMs = deps.routesTimeoutMs ?? DEFAULT_ROUTES_TIMEOUT_MS
   const pipelineTimeoutMs = deps.pipelineTimeoutMs ?? DEFAULT_PIPELINE_TIMEOUT_MS
   const dbChangeTimeoutMs = deps.dbChangeTimeoutMs ?? DEFAULT_DB_CHANGE_TIMEOUT_MS
+  const imagePushTimeoutMs = deps.imagePushTimeoutMs ?? DEFAULT_IMAGE_PUSH_TIMEOUT_MS
   const runtimeTtlMs = deps.runtimeTtlMs ?? 60_000
   const routesTtlMs = deps.routesTtlMs ?? 5 * 60_000
-  const pipelinesTtlMs = deps.pipelinesTtlMs ?? 60_000
 
   const yamlCache = new CCloudYamlCache()
   const detailsCache = new ComprehensiveDetailsCache(orca.storage, {
@@ -165,15 +173,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     ttlMs: deps.buildTemplatesTtlMs ?? DEFAULT_BUILD_TEMPLATES_TTL_MS,
     now
   })
+  const localBuildHistory = new LocalBuildHistoryStore(orca.storage)
   const localApolloCache = new Map<string, { scannedAt: number; result: LocalApolloScanResult }>()
   const LOCAL_APOLLO_CACHE_TTL_MS = 60_000
   const runtimeCache = new Map<string, AppRuntimeHealth>()
   const runtimeInFlight = new Map<string, Promise<GetAppRuntimeResult>>()
   const routesCache = new Map<string, AppRoutesSummary>()
-  const pipelinesCache = new Map<
-    string,
-    { pipelines: PipelineOverviewItem[]; pendingCount: number | null; fetchedAt: number }
-  >()
   const ENV_ERROR_RETRY_COOLDOWN_MS = 3_000
   const workerAbort = new AbortController()
 
@@ -410,6 +415,67 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     return { blocked: false, message: '', matchedApp }
   }
 
+  function pickNewerBuildTask(
+    primary: BuildTaskSummary | null,
+    secondary: BuildTaskSummary | null
+  ): BuildTaskSummary | null {
+    if (!primary) return secondary
+    if (!secondary) return primary
+    if (secondary.taskId > primary.taskId) return secondary
+    if (primary.taskId > secondary.taskId) return primary
+    return (secondary.triggerTime ?? 0) > (primary.triggerTime ?? 0) ? secondary : primary
+  }
+
+  function collectCachedAppImageNames(apps: readonly CCloudApp[]): Map<string, string> {
+    const map = new Map<string, string>()
+    for (const app of apps) {
+      const rt = runtimeCache.get(appDetailKey(app.clusterId, app.appId))
+      const imgName = rt?.primaryVersion?.imageName?.trim()
+      if (imgName) {
+        map.set(app.appId, imgName)
+      }
+    }
+    return map
+  }
+
+  async function enrichTaskLogArtifactsIfNeeded(params: {
+    cliPath: string
+    task: BuildTaskSummary
+    taskCode?: string | null
+    signal?: AbortSignal
+  }): Promise<BuildTaskSummary> {
+    const { task } = params
+    if (
+      task.kind === 'push-image' ||
+      task.phase !== 'succeeded' ||
+      task.image !== null ||
+      task.logArtifacts
+    ) {
+      return task
+    }
+    try {
+      const logRes = await fetchBuildLog({
+        cliPath: params.cliPath,
+        taskId: task.taskId,
+        position: 0,
+        signal: params.signal,
+        timeoutMs: buildDetailTimeoutMs,
+        execFileRunner
+      })
+      const content = logRes.ok ? logRes.content : ''
+      const logArtifacts = parseBuildLogArtifacts(content, { taskCode: params.taskCode })
+      if (!logArtifacts) return task
+      return {
+        ...task,
+        logArtifacts,
+        artifactUrl: logArtifacts.downloadUrl ?? task.artifactUrl
+      }
+    } catch {
+      const fallback = parseBuildLogArtifacts('', { taskCode: params.taskCode })
+      return fallback ? { ...task, logArtifacts: fallback } : task
+    }
+  }
+
   /**
    * Pure local read of a project (0 CLI spawns, 0 disk writes).
    */
@@ -422,7 +488,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     focusedWorkspaceId: string | null
     focusedBranch: string | null
   }): Promise<ProjectSnapshot> {
-    await Promise.all([detailsCache.hydrate(), buildTemplatesCache.hydrate()])
+    await Promise.all([
+      detailsCache.hydrate(),
+      buildTemplatesCache.hydrate(),
+      localBuildHistory.hydrate()
+    ])
 
     if (!params.project || !params.gitTargetPath || !params.ccloudTargetPath) {
       return {
@@ -437,6 +507,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         buildTemplates: [],
         details: {},
         templateDetails: {},
+        localLatestBuilds: {},
         loadedAt: now()
       }
     }
@@ -486,10 +557,18 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
     }
 
     const cachedTemplateDetails: Record<string, BuildTemplateDetailSummary> = {}
+    const localLatestBuilds: Record<string, BuildTaskSummary> = {}
     for (const tpl of ccloudResult.buildTemplates) {
+      const key = buildTemplateKey(tpl.templateId)
+      const localLatest = localBuildHistory.get(tpl.templateId)
+      if (localLatest) {
+        localLatestBuilds[key] = localLatest
+      }
       const hit = buildTemplatesCache.getValid(tpl.templateId)
       if (hit) {
-        cachedTemplateDetails[buildTemplateKey(tpl.templateId)] = hit
+        const mergedLatest = pickNewerBuildTask(hit.latestBuild, localLatest)
+        cachedTemplateDetails[key] =
+          mergedLatest !== hit.latestBuild ? { ...hit, latestBuild: mergedLatest } : hit
       }
     }
 
@@ -505,6 +584,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       buildTemplates: ccloudResult.buildTemplates,
       details: cachedDetails,
       templateDetails: cachedTemplateDetails,
+      localLatestBuilds,
       loadedAt: now()
     }
   }
@@ -911,7 +991,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       ctx.signal.addEventListener('abort', onCallerAbort, { once: true })
 
       try {
-        await buildTemplatesCache.hydrate()
+        await Promise.all([buildTemplatesCache.hydrate(), localBuildHistory.hydrate()])
         let parsed = await yamlCache.readProject(canonical)
         const projectOption = catalog.projectByRealPath.get(canonical)
         if (
@@ -962,7 +1042,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           if (!input.forceRefresh) {
             const hit = buildTemplatesCache.getValid(tpl.templateId)
             if (hit) {
-              resultDetails[key] = hit
+              const localLatest = localBuildHistory.get(tpl.templateId)
+              const mergedLatest = pickNewerBuildTask(hit.latestBuild, localLatest)
+              resultDetails[key] =
+                mergedLatest !== hit.latestBuild ? { ...hit, latestBuild: mergedLatest } : hit
               continue
             }
           }
@@ -993,6 +1076,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
 
         let authInvalidated = false
         let dirtyCache = false
+        const appImageNamesByAppId = collectCachedAppImageNames(parsed.apps)
 
         await runWithConcurrency(
           toFetch,
@@ -1008,6 +1092,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
               editUrl: tpl.templateUrl,
               buildHistoryUrl: tpl.buildHistoryUrl,
               apps: parsed.apps,
+              appImageNamesByAppId,
               signal: batchAbort.signal,
               timeoutMs: buildDetailTimeoutMs,
               execFileRunner,
@@ -1024,43 +1109,36 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
             }
 
             let detail = detailOutcome.detail
-            const targetAppId = detail.matchedAppId ?? tpl.matchedAppId
 
-            // Read-only latest build lookup (only when bound to an app, since `build history` requires `--app-id`).
-            if (detailOutcome.kind === 'ok' && targetAppId && !batchAbort.signal.aborted) {
-              const hist = await fetchBuildHistoryLatest({
-                cliPath: activeCliPath,
-                appId: targetAppId,
-                templateId: tpl.templateId,
-                ccloudOrigin,
-                taskCode: detail.taskCode,
-                imageRepo: detail.imageRepo,
-                imageName: detail.imageName,
-                signal: batchAbort.signal,
-                timeoutMs: buildDetailTimeoutMs,
-                execFileRunner
-              })
-
-              if (hist.aborted || batchAbort.signal.aborted) return
-              if (hist.authRequired) {
-                authInvalidated = true
-                batchAbort.abort()
-                markUnauthenticated(
-                  activeCliPath,
-                  'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
-                )
-                return
+            // Multi-environment `build history` fallback probing:
+            // Probe same-service non-PRO candidates in priority order (`fat`/`test` -> `fatone`/`test1` -> `dev`),
+            // stopping immediately upon the first candidate with `tasks.length > 0`.
+            if (detailOutcome.kind === 'ok' && !batchAbort.signal.aborted) {
+              const candidateApps = getNonProCandidateAppsForBuildTemplate(
+                {
+                  name: detail.name,
+                  imageName: detail.imageName,
+                  imageRepo: detail.imageRepo,
+                  teamId: detail.teamId
+                },
+                parsed.apps,
+                { appImageNamesByAppId }
+              )
+              const probeAppIds: string[] = candidateApps.map((a) => a.appId)
+              const fallbackAppId = detail.matchedAppId ?? tpl.matchedAppId
+              if (probeAppIds.length === 0 && fallbackAppId) {
+                const matched = parsed.apps.find((a) => a.appId === fallbackAppId)
+                if (!matched || !isProEnvironment(matched)) {
+                  probeAppIds.push(fallbackAppId)
+                }
               }
 
-              if (hist.task) {
-                let latestBuild = hist.task
-                // Enrich latest task with read-only `build status` to surface imageTag & error summary.
-                const st = await fetchBuildStatus({
+              for (const candAppId of probeAppIds) {
+                if (batchAbort.signal.aborted || authInvalidated) break
+                const hist = await fetchBuildHistoryLatest({
                   cliPath: activeCliPath,
-                  taskId: hist.task.taskId,
+                  appId: candAppId,
                   templateId: tpl.templateId,
-                  appId: targetAppId,
-                  branch: hist.task.branch ?? detail.branch,
                   ccloudOrigin,
                   taskCode: detail.taskCode,
                   imageRepo: detail.imageRepo,
@@ -1069,15 +1147,61 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
                   timeoutMs: buildDetailTimeoutMs,
                   execFileRunner
                 })
-                if (st.ok && st.task) {
-                  latestBuild = {
-                    ...hist.task,
-                    ...st.task,
-                    triggerTime: st.task.triggerTime ?? hist.task.triggerTime,
-                    caller: st.task.caller ?? hist.task.caller
-                  }
+
+                if (hist.aborted || batchAbort.signal.aborted) return
+                if (hist.authRequired) {
+                  authInvalidated = true
+                  batchAbort.abort()
+                  markUnauthenticated(
+                    activeCliPath,
+                    'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+                  )
+                  return
                 }
-                detail = { ...detail, latestBuild }
+
+                if (hist.task) {
+                  let latestBuild = hist.task
+                  // Enrich latest task with read-only `build status` to surface imageTag & error summary.
+                  const st = await fetchBuildStatus({
+                    cliPath: activeCliPath,
+                    taskId: hist.task.taskId,
+                    kind: 'build',
+                    templateId: tpl.templateId,
+                    appId: candAppId,
+                    branch: hist.task.branch ?? detail.branch,
+                    ccloudOrigin,
+                    taskCode: detail.taskCode,
+                    imageRepo: detail.imageRepo,
+                    imageName: detail.imageName,
+                    signal: batchAbort.signal,
+                    timeoutMs: buildDetailTimeoutMs,
+                    execFileRunner
+                  })
+                  if (st.ok && st.task) {
+                    latestBuild = {
+                      ...hist.task,
+                      ...st.task,
+                      triggerTime: st.task.triggerTime ?? hist.task.triggerTime,
+                      caller: st.task.caller ?? hist.task.caller
+                    }
+                  }
+                  latestBuild = await enrichTaskLogArtifactsIfNeeded({
+                    cliPath: activeCliPath,
+                    task: latestBuild,
+                    taskCode: detail.taskCode,
+                    signal: batchAbort.signal
+                  })
+                  detail = { ...detail, latestBuild }
+                  break
+                }
+              }
+
+              // Merge locally persisted terminal build record (independent of 10-min detail TTL),
+              // ensuring standalone templates (no appId) keep their latest artifact across refreshes.
+              const localLatest = localBuildHistory.get(tpl.templateId)
+              const mergedLatest = pickNewerBuildTask(detail.latestBuild, localLatest)
+              if (mergedLatest !== detail.latestBuild) {
+                detail = { ...detail, latestBuild: mergedLatest }
               }
             }
 
@@ -1135,7 +1259,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           ok: false,
           keyword,
           templates: [],
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1165,7 +1289,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         ok: res.ok,
         keyword,
         templates: res.templates,
-        authRequired: res.authRequired,
+        ...(res.authRequired ? { authRequired: true } : {}),
         error: res.error ?? null
       }
     }),
@@ -1188,7 +1312,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           task: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1218,6 +1342,28 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         if (res.authRequired) {
           markUnauthenticated(cliRes.cliPath, res.message)
         }
+        if (res.ok && res.task && res.task.terminal) {
+          const enrichedTask = await enrichTaskLogArtifactsIfNeeded({
+            cliPath: cliRes.cliPath,
+            task: res.task,
+            taskCode: cachedDetail?.taskCode ?? null,
+            signal: controller.signal
+          })
+          res.task = enrichedTask
+          if (isPositiveIntId(input.templateId)) {
+            await localBuildHistory.hydrate()
+            localBuildHistory.set(input.templateId, enrichedTask)
+            await localBuildHistory.persist()
+          }
+          if (cachedDetail) {
+            buildTemplatesCache.set({
+              ...cachedDetail,
+              latestBuild: enrichedTask,
+              fetchedAt: now()
+            })
+            await buildTemplatesCache.persist()
+          }
+        }
         return res
       } finally {
         release()
@@ -1231,7 +1377,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           ok: false,
           transient: false,
           task: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1246,6 +1392,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         const res = await fetchBuildStatus({
           cliPath: cliRes.cliPath,
           taskId: input.taskId,
+          kind: input.kind,
           templateId: input.templateId ?? null,
           appId: input.appId ?? null,
           branch: input.branch ?? null,
@@ -1253,6 +1400,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           taskCode: input.taskCode ?? cachedDetail?.taskCode ?? null,
           imageRepo: input.imageRepo ?? cachedDetail?.imageRepo ?? null,
           imageName: input.imageName ?? cachedDetail?.imageName ?? null,
+          pushMeta: input.pushMeta ?? null,
           signal: controller.signal,
           timeoutMs: buildDetailTimeoutMs,
           execFileRunner
@@ -1262,13 +1410,30 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
         }
 
-        if (res.ok && res.task && res.task.terminal && cachedDetail) {
-          buildTemplatesCache.set({
-            ...cachedDetail,
-            latestBuild: res.task,
-            fetchedAt: now()
+        if (res.ok && res.task && input.kind !== 'push-image') {
+          res.task = await enrichTaskLogArtifactsIfNeeded({
+            cliPath: cliRes.cliPath,
+            task: res.task,
+            taskCode: input.taskCode ?? cachedDetail?.taskCode ?? null,
+            signal: controller.signal
           })
-          await buildTemplatesCache.persist()
+        }
+
+        if (res.ok && res.task && res.task.terminal && input.kind !== 'push-image') {
+          const tplId = input.templateId ?? res.task.templateId
+          if (tplId && isPositiveIntId(tplId)) {
+            await localBuildHistory.hydrate()
+            localBuildHistory.set(tplId, res.task)
+            await localBuildHistory.persist()
+          }
+          if (cachedDetail) {
+            buildTemplatesCache.set({
+              ...cachedDetail,
+              latestBuild: res.task,
+              fetchedAt: now()
+            })
+            await buildTemplatesCache.persist()
+          }
         }
 
         return res
@@ -1289,7 +1454,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           terminal: false,
           position: input.position ?? 0,
           content: '',
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1319,7 +1484,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           taskId: input.taskId,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1337,6 +1502,222 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           markUnauthenticated(cliRes.cliPath, res.message)
         }
         return res
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Cross-Cluster Docker Image Push (`image-push-parameter` + `push-image`) ---
+
+    orca.panels.handle('hub.getImagePushParameter', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.sourceAppId,
+        actionLabel: '作为镜像推送源应用'
+      })
+      if (guard.blocked || !guard.matchedApp) {
+        return {
+          ok: false,
+          parameter: null,
+          sourceAppUrl: null,
+          targetClusters: [],
+          blocked: true,
+          error: guard.message
+        }
+      }
+
+      const sourceApp = guard.matchedApp
+      const targetClusters = computeImagePushTargetClusters({
+        sourceApp,
+        apps: parsed.apps,
+        clusters: parsed.clusters
+      })
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          parameter: null,
+          sourceAppUrl: sourceApp.appUrl,
+          targetClusters,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchImagePushParameter({
+          cliPath: cliRes.cliPath,
+          appId: sourceApp.appId,
+          signal: controller.signal,
+          timeoutMs: buildDetailTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return {
+          ok: res.ok,
+          parameter: res.parameter,
+          sourceAppUrl: sourceApp.appUrl,
+          targetClusters,
+          ...(res.authRequired ? { authRequired: true } : {}),
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.pushAppImage', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      if (input.confirmed !== true) {
+        return {
+          ok: false,
+          task: null,
+          blocked: true,
+          message: '推送镜像前必须完成二次确认（confirmed=true）'
+        }
+      }
+
+      const parsed = await readProjectCCloud(canonical, catalog)
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.sourceAppId,
+        actionLabel: '跨集群推送镜像'
+      })
+      if (guard.blocked || !guard.matchedApp) {
+        return {
+          ok: false,
+          task: null,
+          blocked: true,
+          message: guard.message
+        }
+      }
+
+      const sourceApp = guard.matchedApp
+      const cleanTag = input.imageTag?.trim() ?? ''
+      if (!SAFE_IMAGE_TAG_RE.test(cleanTag)) {
+        return {
+          ok: false,
+          task: null,
+          blocked: true,
+          message: '镜像 Tag 格式无效（仅允许字母、数字及 . _ -）'
+        }
+      }
+      if (!isPositiveIntId(input.dstClusterId)) {
+        return {
+          ok: false,
+          task: null,
+          blocked: true,
+          message: '目标集群 ID 必须为正整数'
+        }
+      }
+      if (input.dstClusterId === sourceApp.clusterId) {
+        return {
+          ok: false,
+          task: null,
+          blocked: true,
+          message: `目标集群 (#${input.dstClusterId}) 不能与源应用所在集群 (#${sourceApp.clusterId}) 相同`
+        }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          task: null,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        // Hard gate: re-check `image-push-parameter` right before submitting `push-image`.
+        const paramRes = await fetchImagePushParameter({
+          cliPath: cliRes.cliPath,
+          appId: sourceApp.appId,
+          signal: controller.signal,
+          timeoutMs: buildDetailTimeoutMs,
+          execFileRunner
+        })
+        if (paramRes.authRequired) {
+          markUnauthenticated(cliRes.cliPath, paramRes.error ?? 'ccloud-cli 未登录')
+          return {
+            ok: false,
+            task: null,
+            authRequired: true,
+            message: paramRes.error ?? 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+          }
+        }
+        if (!paramRes.ok || !paramRes.parameter) {
+          return {
+            ok: false,
+            task: null,
+            message: paramRes.error ?? '提交前核验镜像推送参数失败，已取消推送'
+          }
+        }
+        if (
+          paramRes.parameter.lastParamFound !== true ||
+          !paramRes.parameter.remoteRepo ||
+          !paramRes.parameter.imageName
+        ) {
+          return {
+            ok: false,
+            task: null,
+            blocked: true,
+            lastParamMissing: true,
+            sourceAppUrl: sourceApp.appUrl,
+            message:
+              '该应用尚未在鲸云配置过镜像推送参数（lastParamFound=false），已拦截本次推送。请先前往源应用鲸云控制台完成一次推送配置。'
+          }
+        }
+
+        const dstClusterName =
+          parsed.clusters[input.dstClusterId] ??
+          parsed.apps.find((a) => a.clusterId === input.dstClusterId)?.clusterName ??
+          `Cluster ${input.dstClusterId}`
+
+        const pushMeta: PushImageTaskMeta = {
+          sourceAppId: sourceApp.appId,
+          sourceAppName: sourceApp.appName,
+          remoteRepo: paramRes.parameter.remoteRepo,
+          imageName: paramRes.parameter.imageName,
+          imageTag: cleanTag,
+          dstClusterId: input.dstClusterId,
+          dstClusterName
+        }
+
+        const ccloudOrigin =
+          input.ccloudOrigin ?? resolveCCloudBuildOrigin(parsed.apps, parsed.buildTemplates)
+
+        const pushRes = await runPushAppImage({
+          cliPath: cliRes.cliPath,
+          sourceAppId: sourceApp.appId,
+          imageTag: cleanTag,
+          dstClusterId: input.dstClusterId,
+          pushMeta,
+          ccloudOrigin,
+          signal: controller.signal,
+          timeoutMs: imagePushTimeoutMs,
+          execFileRunner
+        })
+
+        if (pushRes.authRequired) {
+          markUnauthenticated(cliRes.cliPath, pushRes.message)
+        }
+        return {
+          ...pushRes,
+          sourceAppUrl: sourceApp.appUrl
+        }
       } finally {
         release()
       }
@@ -1507,7 +1888,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       if (!cliRes.cliPath) {
         return {
           ok: false,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1534,7 +1915,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: res.ok,
           message: res.message,
-          authRequired: res.authRequired
+          ...(res.authRequired ? { authRequired: true } : {})
         }
       } finally {
         release()
@@ -1575,7 +1956,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           ok: false,
           rules: [],
           suggestedLocalIp,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1596,8 +1977,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           ok: res.ok,
           rules: res.rules,
           suggestedLocalIp,
-          unsupported: res.unsupported,
-          authRequired: res.authRequired,
+          ...(res.unsupported ? { unsupported: true } : {}),
+          ...(res.authRequired ? { authRequired: true } : {}),
           error: res.error ?? null
         }
       } finally {
@@ -1628,7 +2009,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           rules: [],
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1676,7 +2057,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           rules: [],
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1722,7 +2103,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           routes: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1747,7 +2128,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: res.ok,
           routes: res.routes,
-          authRequired: res.authRequired,
+          ...(res.authRequired ? { authRequired: true } : {}),
           error: res.error ?? null
         }
       } finally {
@@ -1755,171 +2136,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
       }
     }),
 
-    // --- Feature 4: Active Release Pipelines Overview ---
-
-    orca.panels.handle('hub.loadPipelines', async (input, ctx) => {
-      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
-      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
-
-      if (!input.forceRefresh) {
-        const cached = pipelinesCache.get(canonical)
-        if (cached && now() - cached.fetchedAt <= pipelinesTtlMs) {
-          return {
-            ok: true,
-            pipelines: cached.pipelines,
-            pendingCount: cached.pendingCount,
-            fetchedAt: cached.fetchedAt,
-            fromCache: true
-          }
-        }
-      }
-
-      const cliRes = await resolveReadyCliPath(ctx.signal)
-      if (!cliRes.cliPath) {
-        return {
-          ok: false,
-          pipelines: [],
-          pendingCount: null,
-          fetchedAt: now(),
-          fromCache: false,
-          authRequired: cliRes.authRequired,
-          error: cliRes.error ?? 'ccloud-cli 不可用'
-        }
-      }
-      const activeCliPath = cliRes.cliPath
-
-      const parsed = await readProjectCCloud(canonical, catalog)
-      const ccloudOrigin = resolveCCloudBuildOrigin(parsed.apps, parsed.buildTemplates)
-      const projectTeamIds = new Set(
-        parsed.apps.map((a) => a.teamId?.trim()).filter((id): id is string => Boolean(id))
-      )
-
-      // Candidate source apps for `test-release-by-app` (non-PRO / internal-cloud source apps first, capped to 6).
-      const candidateApps = parsed.apps
-        .filter((a) => a.envCategory === 'test' || a.clusterId === 50)
-        .slice(0, 6)
-
-      const { controller, release } = trackBuildAbort(ctx.signal)
-      try {
-        const appReleaseItems: PipelineOverviewItem[] = []
-        let authInvalidated = false
-
-        const [myRunningRes, pendingRes] = await Promise.all([
-          fetchPipelineSearch({
-            cliPath: activeCliPath,
-            states: ['RUNNING'],
-            relations: ['CREATED_BY_ME'],
-            size: 10,
-            source: 'my-running',
-            ccloudOrigin,
-            apps: parsed.apps,
-            signal: controller.signal,
-            timeoutMs: pipelineTimeoutMs,
-            execFileRunner
-          }),
-          fetchPipelineSearch({
-            cliPath: activeCliPath,
-            states: ['RUNNING'],
-            relations: ['PENDING_TO_ME'],
-            size: 1,
-            source: 'my-running',
-            ccloudOrigin,
-            apps: parsed.apps,
-            signal: controller.signal,
-            timeoutMs: pipelineTimeoutMs,
-            execFileRunner
-          }),
-          runWithConcurrency(
-            candidateApps,
-            concurrency,
-            async (app) => {
-              if (controller.signal.aborted || authInvalidated) return
-              const res = await fetchTestReleaseByApp({
-                cliPath: activeCliPath,
-                appId: app.appId,
-                ccloudOrigin,
-                apps: parsed.apps,
-                signal: controller.signal,
-                timeoutMs: pipelineTimeoutMs,
-                execFileRunner
-              })
-              if (res.authRequired) {
-                authInvalidated = true
-                controller.abort()
-                markUnauthenticated(activeCliPath, res.error ?? 'ccloud-cli 未登录')
-                return
-              }
-              if (res.ok && res.items.length > 0) {
-                appReleaseItems.push(...res.items)
-              }
-            },
-            controller.signal
-          )
-        ])
-
-        if (authInvalidated || myRunningRes.authRequired || pendingRes.authRequired) {
-          if (!authInvalidated) {
-            markUnauthenticated(
-              activeCliPath,
-              myRunningRes.error ?? pendingRes.error ?? 'ccloud-cli 登录已失效'
-            )
-          }
-          return {
-            ok: false,
-            pipelines: [],
-            pendingCount: null,
-            fetchedAt: now(),
-            fromCache: false,
-            authRequired: true,
-            error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
-          }
-        }
-
-        // Filter `CREATED_BY_ME` running pipelines cleanly where teamId matches project apps (when teamIds exist).
-        const filteredMyRunning = myRunningRes.ok
-          ? projectTeamIds.size > 0
-            ? myRunningRes.items.filter(
-                (item) => Boolean(item.teamId) && projectTeamIds.has(item.teamId!)
-              )
-            : myRunningRes.items
-          : []
-
-        // Deduplicate by composite key `${psdcloudId}:${pipelineId}` keeping psdcloudId + pipelineId paired!
-        const byCompositeKey = new Map<string, PipelineOverviewItem>()
-        for (const item of [...appReleaseItems, ...filteredMyRunning]) {
-          const k = `${item.psdcloudId}:${item.pipelineId}`
-          if (!byCompositeKey.has(k)) {
-            byCompositeKey.set(k, item)
-          }
-        }
-
-        const pipelines = [...byCompositeKey.values()].sort((a, b) => {
-          if (a.source !== b.source) {
-            return a.source === 'app-release' ? -1 : 1
-          }
-          return (b.updateTime ?? '').localeCompare(a.updateTime ?? '')
-        })
-
-        const pendingCount = pendingRes.ok ? pendingRes.count : null
-        const fetchedAt = now()
-        const ok = myRunningRes.ok || appReleaseItems.length > 0
-
-        if (ok) {
-          pipelinesCache.set(canonical, { pipelines, pendingCount, fetchedAt })
-        }
-
-        return {
-          ok,
-          pipelines,
-          pendingCount,
-          fetchedAt,
-          fromCache: false,
-          error: ok ? null : myRunningRes.error ?? '查询运行中流水线失败'
-        }
-      } finally {
-        release()
-      }
-    }),
+    // --- Pipeline Summary Lookup (for DB-Change status verification) ---
 
     orca.panels.handle('hub.getPipelineSummary', async (input, ctx) => {
       const cliRes = await resolveReadyCliPath(ctx.signal)
@@ -1927,7 +2144,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           item: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -1983,7 +2200,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           summary: 'ccloud-cli 不可用',
           warnings: [],
           details: [],
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -2063,7 +2280,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           pipelineUrl: null,
           currentSeq: null,
           warning: null,
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           message: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -2090,9 +2307,6 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         if (res.authRequired) {
           markUnauthenticated(cliRes.cliPath, res.message)
         }
-        if (res.outcome === 'started_confirmed' || res.outcome === 'started_unconfirmed') {
-          pipelinesCache.delete(canonical)
-        }
         return res
       } finally {
         release()
@@ -2108,7 +2322,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: false,
           pipelines: [],
-          authRequired: cliRes.authRequired,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
           error: cliRes.error ?? 'ccloud-cli 不可用'
         }
       }
@@ -2142,7 +2356,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         return {
           ok: res.ok,
           pipelines: res.items,
-          authRequired: res.authRequired,
+          ...(res.authRequired ? { authRequired: true } : {}),
           error: res.error ?? null
         }
       } finally {

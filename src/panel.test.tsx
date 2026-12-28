@@ -176,7 +176,7 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
         buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951',
         artifactUrl: HARBOR_PROJECTS_URL,
         artifactKind: 'image',
-        artifactLabel: '镜像仓',
+        artifactLabel: 'Harbor',
         matchedAppId: 'mars-test',
         matchedAppName: 'demo-service-test',
         matchedAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
@@ -312,9 +312,11 @@ function makeMultiEnvSnapshot(): ProjectSnapshot {
         buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=11951',
         artifactUrl: HARBOR_PROJECTS_URL,
         artifactKind: 'image',
-        artifactLabel: '镜像仓',
+        artifactLabel: 'Harbor',
         matchedAppId: 'mars-test',
         matchedAppName: 'demo-service-test',
+        matchedAppEnvName: 'test',
+        candidateAppIds: ['mars-test'],
         latestBuild: {
           taskId: 301122,
           templateId: 11951,
@@ -540,7 +542,9 @@ test('renders Build Templates section, requires inline confirmation before trigg
     url: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/11951'
   })
 
-  await view.press({ role: 'button', text: '产物页' })
+  const harborButtons = view.findAll({ role: 'button', text: 'Harbor' })
+  assert.ok(harborButtons.length >= 1)
+  await view.press(harborButtons[harborButtons.length - 1])
   assert.deepEqual(host.callsOf('shell.openExternal')[1], {
     url: HARBOR_PROJECTS_URL
   })
@@ -549,6 +553,7 @@ test('renders Build Templates section, requires inline confirmation before trigg
   await view.press({ role: 'button', text: '一键构建' })
   assert.equal(triggerInputs.length, 0)
   assert.ok(view.find({ text: /本地存在 2 处未提交改动/ }))
+  assert.ok(view.find({ label: '绑定应用' }))
 
   // Quick-switch to template default branch & toggle incremental build, then confirm
   await view.press({ role: 'button', text: '用默认分支 release' })
@@ -576,14 +581,26 @@ test('renders Build Templates section, requires inline confirmation before trigg
   // Pressing cancel invokes cancelBuild and subsequent status poll transitions to terminal succeeded banner
   await view.press({ role: 'button', text: '取消' })
   assert.equal(cancelCalledWith, 7001)
-  assert.ok(view.find({ text: /镜像: release-new999-1225/ }))
+  assert.ok(
+    view.find({
+      text: 'registry.gz.cvte.cn/encloud_test/bytello-class-mars-server:release-new999-1225'
+    })
+  )
+  assert.ok(view.find({ text: 'sha256:9999' }))
+  assert.ok(view.find({ role: 'button', text: '任务 #7001' }))
 
-  await view.press({ role: 'button', text: '复制镜像' })
+  const copyImgBtns = view.findAll({ role: 'button', text: '复制镜像' })
+  await view.press(copyImgBtns[copyImgBtns.length - 1])
   assert.equal(
     copied[copied.length - 1],
     'registry.gz.cvte.cn/encloud_test/bytello-class-mars-server:release-new999-1225'
   )
-  await view.press({ role: 'button', text: '跳转产物' })
+  const copyTagBtns = view.findAll({ role: 'button', text: '复制 Tag' })
+  await view.press(copyTagBtns[copyTagBtns.length - 1])
+  assert.equal(copied[copied.length - 1], 'release-new999-1225')
+
+  const afterHarborBtns = view.findAll({ role: 'button', text: 'Harbor' })
+  await view.press(afterHarborBtns[afterHarborBtns.length - 1])
   assert.deepEqual(
     host.callsOf('shell.openExternal')[host.callsOf('shell.openExternal').length - 1],
     { url: HARBOR_PROJECTS_URL }
@@ -1003,28 +1020,24 @@ test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag d
           error: null
         }
       }),
-      'hub.loadPipelines': () => ({
+      'hub.getImagePushParameter': () => ({
         ok: true,
-        pipelines: [
+        parameter: {
+          appId: 'mars-test',
+          imageName: 'bytello-class-mars-server',
+          remoteRepo: 'bytello-class-mars-server',
+          lastParamFound: true
+        },
+        sourceAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
+        targetClusters: [
           {
-            psdcloudId: 50,
-            pipelineId: 70608,
-            name: '【产品需求】锁机管理',
-            teamId: 't-inner',
-            teamName: 'EN-CLOUD',
-            templateName: '送测发布流程',
-            templateCode: 'TEST_AND_RELEASE_FULL_STACK',
-            state: 'RUNNING',
-            currentSeq: 2,
-            currentNode: { title: '开发', state: 'RUNNING', processorName: 'alice', nodeId: 322 },
-            updateTime: '2026-12-18T12:51:58',
-            pipelineUrl: 'http://ccloud.gz.cvte.cn/coop/pipeline/detail/70608',
-            source: 'app-release' as const
+            clusterId: 977,
+            clusterName: 'azure德国新集群',
+            isPro: true,
+            sameService: true,
+            envLabels: ['eur', 'eurInner']
           }
-        ],
-        pendingCount: 2,
-        fetchedAt: 1700000000000,
-        fromCache: false
+        ]
       }),
       'hub.auditDatabaseSql': (input) => {
         auditCalls.push(input)
@@ -1081,17 +1094,22 @@ test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag d
 
   view = await mount(panelModule, { host })
 
-  // Feature 1: Runtime health pill renders Ready + restart warning + running tag; non-PRO shows 部署 & 联调
+  // Feature 1: Runtime health pill renders Ready + restart warning + running tag; non-PRO shows 部署, 推镜像 & 联调
   assert.ok(view.find({ text: '2/2 Ready' }))
   assert.ok(view.find({ text: '重启 2' }))
   assert.ok(view.find({ text: 'old-running-tag-123' }))
-  assert.ok(view.find({ role: 'button', text: '部署' }))
+  assert.ok(view.findAll({ role: 'button', text: '部署' }).length >= 1)
+  assert.ok(view.findAll({ role: 'button', text: '推镜像' }).length >= 1)
   assert.ok(view.find({ role: 'button', text: '联调' }))
+
+  // Pipelines overview section MUST NOT exist in sidebar!
+  assert.equal(view.find({ text: /^流水线/ }), null, 'Sidebar Pipelines overview must be removed')
 
   // Trigger a build in Build Templates -> freshly built tag is pre-selected in Deploy drawer!
   await view.press({ role: 'button', text: '一键构建' })
   await view.press({ role: 'button', text: '确认构建' })
-  await view.press({ role: 'button', text: '部署' })
+  const deployBtns = view.findAll({ role: 'button', text: '部署' })
+  await view.press(deployBtns[0])
   await view.press({ role: 'button', text: '确认部署' })
   assert.equal(deployCalls.length, 1)
   assert.equal((deployCalls[0] as { imageTag: string }).imageTag, 'fresh-session-tag-999')
@@ -1112,17 +1130,12 @@ test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag d
   assert.ok(view.find({ text: 'bloom.test.bytello.com/api' }))
   assert.ok(view.find({ text: 'TCP tcp.test.bytello.com:9000 → :8080' }))
 
-  // Feature 4: Expand 流水线 -> displays running pipeline with current node
-  await view.toggle({ text: /^流水线/ })
-  assert.ok(view.find({ text: '【产品需求】锁机管理' }))
-  assert.ok(view.find({ text: /开发 · alice/ }))
-
   // Feature 6: DB Studio handoff button + toast
   await view.press({ role: 'button', text: 'DB Studio' })
   assert.equal(dbStudioCalls.length, 1)
   assert.ok(view.find({ text: '已在 DB Studio 打开 class_pro_server_test' }))
 
-  // Feature 5: DB Change drawer (CREATE INDEX warning, SQL audit, secondary confirm, STARTED_UNCONFIRMED read-only check)
+  // Feature 5: DB Change drawer (retained after removing pipelines overview!)
   await view.press({ role: 'button', text: '库变更' })
   await view.type({ label: '变更 SQL' }, 'CREATE INDEX idx_bad ON t_demo(a);', { replace: true })
   assert.ok(view.find({ text: /ALTER TABLE \.\.\. ADD INDEX/ }))
@@ -1140,10 +1153,11 @@ test('Features 1-6 UI: runtime pill, PRO hides deploy/debug, session-built tag d
   assert.equal(statusCheckCalled, true)
   assert.ok(view.find({ text: /DBA审批/ }))
 
-  // PRO Hard Guard in UI: switching to PRO · eur MUST hide BOTH 部署 and 联调!
+  // PRO Hard Guard in UI: switching to PRO · eur MUST hide 部署, 推镜像 and 联调 on the app card!
   await view.press({ role: 'button', text: 'PRO · eur' })
-  assert.equal(view.find({ role: 'button', text: '部署' }), null)
   assert.equal(view.find({ role: 'button', text: '联调' }), null)
+  // App card row has 0 部署/推镜像 buttons (only build template artifact strip has its own bound non-PRO buttons)
+  assert.equal(view.findAll({ role: 'button', text: '推镜像' }).length, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -1273,6 +1287,196 @@ test('DB Studio handoff failure surfaces inline error under DB row and dev pill 
     text: '当前 Orca 宿主不支持 editor.open，无法自动跳转到 DB Studio'
   })
   assert.ok(matches.length >= 2, 'Error must appear both in top Callout notice and inline under DB row')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('Push-image UI: lastParamFound=false blocks with CCloud jump link, standalone/non-image hides 推镜像, and image:null push succeeds cleanly', async () => {
+  const snap = makeMultiEnvSnapshot()
+  // Add a standalone NPM build template with no-image notice to verify boundary (NO 推镜像 button!)
+  snap.buildTemplates.push({
+    templateId: 14999,
+    name: 'standalone-sdk-npm',
+    teamId: 't-inner',
+    teamName: 'EN-CLOUD',
+    buildName: 'NpmJsBuild',
+    taskCode: 'BUILD_NPM_JS_IMAGE',
+    branch: 'release',
+    imageRepo: null,
+    imageName: null,
+    gitlabUrl: null,
+    templateUrl: 'http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/14999',
+    buildHistoryUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999',
+    artifactUrl: 'https://artifactory.gz.cvte.cn/',
+    artifactKind: 'npm',
+    artifactLabel: 'Artifactory',
+    matchedAppId: null,
+    matchedAppName: null,
+    matchedAppUrl: null,
+    source: 'config'
+  })
+  snap.localLatestBuilds = {
+    '14999': {
+      taskId: 88100,
+      templateId: 14999,
+      appId: null,
+      branch: 'release',
+      state: 50,
+      stateDesc: '成功',
+      phase: 'succeeded',
+      terminal: true,
+      triggerTime: 1700000000000,
+      caller: 'dev',
+      image: null,
+      logArtifacts: {
+        downloadUrl: null,
+        apkList: [],
+        publishUrls: [],
+        noImageNotice: '无镜像构建已完成，产物由构建脚本发布，可查看构建日志'
+      },
+      error: null,
+      taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?templateId=14999&taskId=88100',
+      artifactUrl: 'https://artifactory.gz.cvte.cn/'
+    }
+  }
+
+  let paramFound = false
+  const pushCalls: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'hub.listProjects': {
+        projects: [projMars],
+        focusedWorkspaceId: 'ws-mars',
+        focusedBranch: 'feature/v2.8.5',
+        cliStatus: readyEnv
+      },
+      'hub.checkEnvironment': readyEnv,
+      'hub.loadProject': snap,
+      'hub.loadAppDetails': {
+        projectPath: projMars.path,
+        requestToken: 't',
+        cancelled: false,
+        details: snap.details,
+        cliStatus: readyEnv
+      },
+      'hub.loadBuildTemplates': {
+        projectPath: projMars.path,
+        requestToken: 'tpl',
+        cancelled: false,
+        templateDetails: snap.templateDetails,
+        cliStatus: readyEnv
+      },
+      'hub.getAppRuntime': {
+        ok: true,
+        runtime: {
+          appId: 'mars-test',
+          clusterId: 50,
+          versions: [],
+          primaryVersion: null,
+          pods: [],
+          totalRestarts: 0,
+          unreadyPods: 0,
+          images: [{ tag: 'release-a1b2c3-1225', buildTime: 1700000000000 }],
+          fetchedAt: 1700000000000,
+          fromCache: true,
+          error: null
+        }
+      },
+      'hub.getImagePushParameter': () => ({
+        ok: true,
+        parameter: paramFound
+          ? {
+              appId: 'mars-test',
+              imageName: 'bytello-class-mars-server',
+              remoteRepo: 'bytello-class-mars-server',
+              lastParamFound: true
+            }
+          : {
+              appId: 'mars-test',
+              imageName: null,
+              remoteRepo: null,
+              lastParamFound: false
+            },
+        sourceAppUrl: 'http://ccloud.gz.cvte.cn/project/apps?appid=mars-test',
+        targetClusters: [
+          {
+            clusterId: 977,
+            clusterName: 'azure德国新集群',
+            isPro: true,
+            sameService: true,
+            envLabels: ['eur', 'eurInner']
+          }
+        ]
+      }),
+      'hub.pushAppImage': (input) => {
+        pushCalls.push(input)
+        return {
+          ok: true,
+          message: '已发起镜像推送 #91001',
+          task: {
+            taskId: 91001,
+            kind: 'push-image' as const,
+            templateId: null,
+            appId: 'mars-test',
+            branch: null,
+            state: 50,
+            stateDesc: '成功',
+            phase: 'succeeded' as const,
+            terminal: true,
+            triggerTime: 1700000000000,
+            caller: 'dev',
+            image: null,
+            pushMeta: {
+              sourceAppId: 'mars-test',
+              sourceAppName: 'demo-service-test',
+              remoteRepo: 'bytello-class-mars-server',
+              imageName: 'bytello-class-mars-server',
+              imageTag: input.imageTag,
+              dstClusterId: 977,
+              dstClusterName: 'azure德国新集群'
+            },
+            error: null,
+            taskUrl: 'http://ccloud.gz.cvte.cn/coop/build-template?taskId=91001',
+            artifactUrl: null
+          }
+        }
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+
+  // Standalone NPM template displays no-image notice + Artifactory, and adds 0 extra 推镜像 buttons
+  assert.ok(view.find({ text: '无镜像构建已完成，产物由构建脚本发布，可查看构建日志' }))
+  assert.ok(view.findAll({ role: 'button', text: 'Artifactory' }).length >= 1)
+  // Exactly 2 推镜像 buttons: Entry 1 on non-PRO app card + Entry 2 on Docker template 11951 (NOT on NPM 14999!)
+  const pushBtns = view.findAll({ role: 'button', text: '推镜像' })
+  assert.equal(pushBtns.length, 2)
+
+  // Case A: lastParamFound=false -> hard-blocked with explicit CCloud console jump link
+  await view.press(pushBtns[0])
+  assert.ok(view.find({ text: /lastParamFound=false/ }))
+  assert.ok(view.find({ role: 'button', text: '前往鲸云配置' }))
+  assert.equal(view.find({ role: 'button', text: '下一步：确认推送' }), null)
+  assert.equal(pushCalls.length, 0)
+
+  // Close drawer, enable lastParamFound=true, and test Entry 2 (from Docker artifact strip) + secondary confirm + image:null success banner!
+  await view.press({ label: '关闭推镜像抽屉' })
+  paramFound = true
+  const pushBtns2 = view.findAll({ role: 'button', text: '推镜像' })
+  await view.press(pushBtns2[1])
+  assert.ok(view.find({ text: /目标仓库: bytello-class-mars-server\/bytello-class-mars-server/ }))
+  await view.press({ role: 'button', text: '下一步：确认推送' })
+  assert.equal(pushCalls.length, 0, 'Must require secondary confirmation before calling pushAppImage')
+  assert.ok(view.find({ text: /二次确认：跨集群推送 Docker 镜像/ }))
+  await view.press({ role: 'button', text: '确认推送镜像' })
+  assert.equal(pushCalls.length, 1)
+  assert.ok(
+    view.find({
+      text: '已推送 bytello-class-mars-server/bytello-class-mars-server:release-a1b2c3-1225 → azure德国新集群 (#977)'
+    })
+  )
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

@@ -9,9 +9,12 @@ import type {
   AppDatabaseInfo,
   BuildArtifactKind,
   BuildImageArtifact,
+  BuildLogArtifacts,
+  BuildTaskKind,
   BuildTaskPhase,
   BuildTaskSummary,
-  BuildTemplateDetailSummary
+  BuildTemplateDetailSummary,
+  PushImageTaskMeta
 } from './protocol.ts'
 import { buildFullImageRef, sanitizeApolloAppId, sanitizeExternalUrl } from './url.ts'
 
@@ -24,6 +27,10 @@ export const DEFAULT_BUILD_TEMPLATES_TTL_MS = 10 * 60 * 1000 // 10 minutes
 export const BUILD_TEMPLATES_STORAGE_KEY = 'ccloud-hub:build-templates-v1'
 const TEMPLATE_CACHE_SCHEMA_VERSION = 1
 const MAX_CACHED_TEMPLATES = 80
+
+export const LOCAL_BUILD_HISTORY_STORAGE_KEY = 'ccloud-hub:local-build-history-v1'
+const LOCAL_BUILD_HISTORY_SCHEMA_VERSION = 1
+const MAX_LOCAL_BUILD_HISTORY = 120
 
 export function appDetailKey(clusterId: number, appId: string): string {
   return `${clusterId}:${appId}`
@@ -41,6 +48,11 @@ type StoredEnvelope = {
 type StoredTemplatesEnvelope = {
   v: 1
   entries: Record<string, BuildTemplateDetailSummary>
+}
+
+type StoredLocalBuildHistoryEnvelope = {
+  v: 1
+  entries: Record<string, BuildTaskSummary>
 }
 
 function sanitizeStoredDatabase(raw: unknown): AppDatabaseInfo | null {
@@ -156,12 +168,72 @@ function sanitizeStoredPhase(raw: unknown): BuildTaskPhase {
   return 'unknown'
 }
 
+function sanitizeStoredLogArtifacts(raw: unknown): BuildLogArtifacts | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const downloadUrl = sanitizeExternalUrl(r.downloadUrl)
+  const apkList = Array.isArray(r.apkList)
+    ? r.apkList
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim().slice(0, 200))
+        .slice(0, 12)
+    : []
+  const publishUrls = Array.isArray(r.publishUrls)
+    ? r.publishUrls
+        .map((x) => sanitizeExternalUrl(x))
+        .filter((x): x is string => Boolean(x))
+        .slice(0, 8)
+    : []
+  const noImageNotice =
+    typeof r.noImageNotice === 'string' && r.noImageNotice.trim()
+      ? r.noImageNotice.trim().slice(0, 220)
+      : null
+  if (!downloadUrl && apkList.length === 0 && publishUrls.length === 0 && !noImageNotice) {
+    return null
+  }
+  return { downloadUrl, apkList, publishUrls, noImageNotice }
+}
+
+function sanitizeStoredPushMeta(raw: unknown): PushImageTaskMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const sourceAppId = typeof r.sourceAppId === 'string' ? r.sourceAppId.trim() : ''
+  const sourceAppName = typeof r.sourceAppName === 'string' ? r.sourceAppName.trim() : ''
+  const remoteRepo = typeof r.remoteRepo === 'string' ? r.remoteRepo.trim() : ''
+  const imageName = typeof r.imageName === 'string' ? r.imageName.trim() : ''
+  const imageTag = typeof r.imageTag === 'string' ? r.imageTag.trim() : ''
+  const dstClusterId =
+    typeof r.dstClusterId === 'number' && Number.isInteger(r.dstClusterId) && r.dstClusterId > 0
+      ? r.dstClusterId
+      : 0
+  const dstClusterName = typeof r.dstClusterName === 'string' ? r.dstClusterName.trim() : ''
+  if (!sourceAppId || !remoteRepo || !imageName || !imageTag || !dstClusterId) return null
+  return {
+    sourceAppId,
+    sourceAppName: sourceAppName || sourceAppId,
+    remoteRepo,
+    imageName,
+    imageTag,
+    dstClusterId,
+    dstClusterName: dstClusterName || `Cluster ${dstClusterId}`
+  }
+}
+
+function sanitizeStoredKind(raw: unknown): BuildTaskKind | undefined {
+  if (raw === 'build' || raw === 'push-image') return raw
+  return undefined
+}
+
 function sanitizeStoredBuildTask(raw: unknown): BuildTaskSummary | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
   if (typeof r.taskId !== 'number' || !Number.isInteger(r.taskId) || r.taskId <= 0) return null
+  const kind = sanitizeStoredKind(r.kind)
+  const logArtifacts = sanitizeStoredLogArtifacts(r.logArtifacts)
+  const pushMeta = sanitizeStoredPushMeta(r.pushMeta)
   return {
     taskId: r.taskId,
+    ...(kind ? { kind } : {}),
     templateId:
       typeof r.templateId === 'number' && Number.isInteger(r.templateId) && r.templateId > 0
         ? r.templateId
@@ -176,6 +248,8 @@ function sanitizeStoredBuildTask(raw: unknown): BuildTaskSummary | null {
       typeof r.triggerTime === 'number' && Number.isFinite(r.triggerTime) ? r.triggerTime : null,
     caller: typeof r.caller === 'string' && r.caller.trim() ? r.caller.trim() : null,
     image: sanitizeStoredBuildImage(r.image),
+    ...(logArtifacts ? { logArtifacts } : {}),
+    ...(pushMeta ? { pushMeta } : {}),
     error: typeof r.error === 'string' && r.error.trim() ? r.error.trim().slice(0, 220) : null,
     taskUrl: sanitizeExternalUrl(r.taskUrl),
     artifactUrl: sanitizeExternalUrl(r.artifactUrl)
@@ -226,6 +300,17 @@ function sanitizeStoredTemplateDetail(raw: unknown): BuildTemplateDetailSummary 
       typeof r.matchedAppName === 'string' && r.matchedAppName.trim()
         ? r.matchedAppName.trim()
         : null,
+    ...(typeof r.matchedAppEnvName === 'string' && r.matchedAppEnvName.trim()
+      ? { matchedAppEnvName: r.matchedAppEnvName.trim() }
+      : {}),
+    ...(Array.isArray(r.candidateAppIds)
+      ? {
+          candidateAppIds: r.candidateAppIds
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+            .slice(0, 16)
+        }
+      : {}),
     latestBuild: sanitizeStoredBuildTask(r.latestBuild),
     fetchedAt: r.fetchedAt,
     fromCache: true,
@@ -406,6 +491,104 @@ export class BuildTemplatesCache {
     if (this.memory.size <= MAX_CACHED_TEMPLATES) return
     const sorted = [...this.memory.entries()].sort((a, b) => a[1].fetchedAt - b[1].fetchedAt)
     const excess = this.memory.size - MAX_CACHED_TEMPLATES
+    for (let i = 0; i < excess; i++) {
+      this.memory.delete(sorted[i][0])
+    }
+  }
+}
+
+/**
+ * Durable per-template store of the latest locally triggered terminal build task & artifact summary.
+ * Independent of the 10-minute `BuildTemplatesCache` TTL so standalone template builds (no `appId`)
+ * retain their latest produced artifact across refreshes and project switches.
+ */
+export class LocalBuildHistoryStore {
+  private readonly memory = new Map<string, BuildTaskSummary>()
+  private hydrated = false
+  private readonly storage: StorageApi
+
+  constructor(storage: StorageApi) {
+    this.storage = storage
+  }
+
+  async hydrate(): Promise<void> {
+    if (this.hydrated) return
+    this.hydrated = true
+    try {
+      const raw = await this.storage.get(LOCAL_BUILD_HISTORY_STORAGE_KEY)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+      const env = raw as Partial<StoredLocalBuildHistoryEnvelope>
+      if (
+        env.v !== LOCAL_BUILD_HISTORY_SCHEMA_VERSION ||
+        !env.entries ||
+        typeof env.entries !== 'object'
+      ) {
+        return
+      }
+      for (const [key, item] of Object.entries(env.entries)) {
+        const clean = sanitizeStoredBuildTask(item)
+        if (!clean || !clean.terminal) continue
+        this.memory.set(key, clean)
+      }
+    } catch {
+      // Ignore corrupt/unavailable storage.
+    }
+  }
+
+  get(templateId: number): BuildTaskSummary | null {
+    const entry = this.memory.get(buildTemplateKey(templateId))
+    if (!entry) return null
+    return {
+      ...entry,
+      image: entry.image ? { ...entry.image } : null,
+      ...(entry.logArtifacts
+        ? {
+            logArtifacts: {
+              ...entry.logArtifacts,
+              apkList: [...entry.logArtifacts.apkList],
+              publishUrls: [...entry.logArtifacts.publishUrls]
+            }
+          }
+        : {})
+    }
+  }
+
+  set(templateId: number, task: BuildTaskSummary): void {
+    if (!task.terminal || task.kind === 'push-image') return
+    const clean = sanitizeStoredBuildTask({ ...task, templateId })
+    if (!clean) return
+    const key = buildTemplateKey(templateId)
+    const prev = this.memory.get(key)
+    if (prev && prev.taskId > clean.taskId && (prev.triggerTime ?? 0) > (clean.triggerTime ?? 0)) {
+      return
+    }
+    this.memory.set(key, clean)
+    this.prune()
+  }
+
+  async persist(): Promise<void> {
+    this.prune()
+    const entries: Record<string, BuildTaskSummary> = {}
+    for (const [key, value] of this.memory.entries()) {
+      entries[key] = value
+    }
+    const payload: StoredLocalBuildHistoryEnvelope = {
+      v: LOCAL_BUILD_HISTORY_SCHEMA_VERSION,
+      entries
+    }
+    try {
+      await this.storage.set(LOCAL_BUILD_HISTORY_STORAGE_KEY, payload as unknown as JsonValue)
+    } catch {
+      // Best-effort persistence.
+    }
+  }
+
+  private prune(): void {
+    if (this.memory.size <= MAX_LOCAL_BUILD_HISTORY) return
+    const sorted = [...this.memory.entries()].sort(
+      (a, b) => (a[1].triggerTime ?? a[1].taskId) - (b[1].triggerTime ?? b[1].taskId)
+    )
+    const excess = this.memory.size - MAX_LOCAL_BUILD_HISTORY
     for (let i = 0; i < excess; i++) {
       this.memory.delete(sorted[i][0])
     }

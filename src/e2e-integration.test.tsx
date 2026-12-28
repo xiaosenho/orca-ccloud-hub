@@ -144,6 +144,8 @@ const ALL_HUB_METHODS: readonly string[] = [
   'hub.getBuildStatus',
   'hub.getBuildLog',
   'hub.cancelBuild',
+  'hub.getImagePushParameter',
+  'hub.pushAppImage',
   'hub.initCcloudConfig',
   'hub.copyText',
   'hub.getAppRuntime',
@@ -152,7 +154,6 @@ const ALL_HUB_METHODS: readonly string[] = [
   'hub.addLocalDebugConfig',
   'hub.disableLocalDebugConfig',
   'hub.getAppRoutes',
-  'hub.loadPipelines',
   'hub.getPipelineSummary',
   'hub.auditDatabaseSql',
   'hub.startDatabaseChange',
@@ -237,11 +238,32 @@ async function mountRealWorkerAndPanel(options: {
     }
   }
 
+  const assertStrictJsonValue = (val: unknown, trail = 'root'): void => {
+    if (val === null || typeof val === 'string' || typeof val === 'boolean') return
+    if (typeof val === 'number') {
+      assert.ok(Number.isFinite(val), `Non-finite number at ${trail}`)
+      return
+    }
+    if (Array.isArray(val)) {
+      val.forEach((item, i) => assertStrictJsonValue(item, `${trail}[${i}]`))
+      return
+    }
+    if (typeof val === 'object') {
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        assert.notEqual(v, undefined, `Orca IPC rejects undefined value at ${trail}.${k}`)
+        assertStrictJsonValue(v, `${trail}.${k}`)
+      }
+      return
+    }
+    assert.fail(`Non-JSON value (${typeof val}) at ${trail}`)
+  }
+
   const bridgedRequests: MockRequests = {}
   for (const method of ALL_HUB_METHODS) {
     bridgedRequests[method] = (async (input: unknown) => {
       const rawRes = await worker.request(method as never, input as never)
-      // Simulate real Orca JSON IPC serialization between worker and panel
+      // Enforce Orca's strict JSON-value IPC invariant (zero `undefined` property values!)
+      assertStrictJsonValue(rawRes, method)
       const res = JSON.parse(JSON.stringify(rawRes))
       // Deliver any events posted by the worker during this request (e.g. hub.detailsUpdated)
       if (panelRef) {
@@ -713,4 +735,236 @@ test('Worker resilience: runtime in-flight coalescing, abort-isolated ensureEnvS
   assert.equal(rtA.runtime?.primaryVersion?.availableReplicas, 2)
   assert.equal(rtB.runtime?.primaryVersion?.availableReplicas, 2)
   assert.equal(appDetailCalls, 1, 'Concurrent runtime calls must coalesce in worker')
+})
+
+test('E2E worker+panel: pipelines overview removed with DB-change retained, build target app switch, lastParamFound=false gate & push-image image:null success', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-e2e-push-'))
+  tempDirs.push(tmp)
+  const repoDir = path.join(tmp, 'encloud-cbank')
+  await mkdir(path.join(repoDir, '.git'), { recursive: true })
+  await writeFile(
+    path.join(repoDir, '.git', 'config'),
+    `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/encloud-cbank.git\n`
+  )
+  await writeFile(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/test\n')
+  await writeFile(
+    path.join(repoDir, '.ccloud.yml'),
+    `version: 1
+apps:
+  - appId: dubbo-pro
+    appName: encloud-courseware-bank-dubbo-provider
+    teamId: tid-pro
+    teamName: EN-Web
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+    appUrl: http://ccloud.cvte.com/project/apps?appid=dubbo-pro
+  - appId: dubbo-fat
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    teamName: EN-CLOUD
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-fat
+  - appId: dubbo-dev
+    appName: encloud-courseware-bank-dubbo-provider-test
+    teamId: tid-inner
+    teamName: EN-CLOUD
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=dubbo-dev
+  - appId: sched-fat
+    appName: encloud-cbank-schedule-server-test
+    teamId: tid-inner
+    teamName: EN-CLOUD
+    clusterId: 50
+    envType: fat
+    envName: fat
+    displayName: fat
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=sched-fat
+buildTemplates:
+  - templateId: "5236"
+    name: encloud-cbank-dubbo-provider
+    buildHistoryUrl: http://ccloud.gz.cvte.cn/coop/build-template?templateId=5236
+    editUrl: http://ccloud.gz.cvte.cn/coop/build-template/detail/edit/5236
+clusters:
+  - id: 50
+    name: 内网集群
+  - id: 101
+    name: 阿里云新集群
+resources:
+  MySQL:
+    - resourceType: MySQL
+      clusterId: 50
+      instanceId: 33624
+      resourceId: 3142
+      name: resource_library
+      identity: resource_library
+      masterHost: encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com
+      teamId: tid-inner
+`
+  )
+
+  const cliCalls: string[][] = []
+  let allowPushParam = false
+
+  const execFileRunner: ExecFileRunner = async (file, args) => {
+    if (file === 'git') {
+      return { stdout: '## test...origin/test\n', stderr: '', exitCode: 0 }
+    }
+    cliCalls.push([...args])
+    if (args[0] === '--version') return { stdout: '2.2.1\n', stderr: '', exitCode: 0 }
+    if (args[0] === 'team') return { stdout: '{"data":[]}', stderr: '', exitCode: 0 }
+    if (args[0] === 'app' && args[1] === 'comprehensive') {
+      return { stdout: JSON.stringify({ data: { appType: 'Java', accessInfo: {} } }), stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'observe' && args[1] === 'dependencies') {
+      return { stdout: JSON.stringify({ data: { dependencies: [] } }), stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'app' && args[1] === 'detail') {
+      return { stdout: JSON.stringify({ data: { versions: [] } }), stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'app' && args[1] === 'pods') {
+      return { stdout: JSON.stringify({ data: [] }), stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'app' && args[1] === 'images') {
+      return {
+        stdout: JSON.stringify({ data: [{ tag: 'test-e2e-1228', buildTime: 1798200000000 }] }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'build-template' && args[1] === 'detail') {
+      return {
+        stdout: JSON.stringify({
+          data: {
+            templateId: 5236,
+            teamId: 'tid-inner',
+            name: 'encloud-cbank-dubbo-provider',
+            buildName: 'MavenJarBuild',
+            taskCode: 'BUILD_MAVEN_JAR_IMAGE',
+            branch: 'test',
+            imageRepo: 'encloud_cbank_test',
+            imageName: 'encloud-courseware-bank-dubbo-provider'
+          }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'build' && args[1] === 'history') {
+      const appId = args[args.indexOf('--app-id') + 1]
+      if (appId === 'dubbo-fat') {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              appId,
+              tplId: 5236,
+              tasks: [{ taskId: 2833665, state: 50, stateDesc: '成功', appId }]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: JSON.stringify({ data: { appId, tplId: 5236, tasks: [] } }), stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'build' && args[1] === 'status') {
+      const taskId = Number(args[args.indexOf('--task-id') + 1])
+      if (taskId === 2833665) {
+        return {
+          stdout: JSON.stringify({
+            data: {
+              taskId,
+              state: 50,
+              stateDesc: '成功',
+              image: {
+                imageRepo: 'encloud_cbank_test',
+                imageName: 'encloud-courseware-bank-dubbo-provider',
+                imageTag: 'test-e2e-1228',
+                imageDigest: 'sha256:abcdef0123456789'
+              }
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return {
+        stdout: JSON.stringify({ data: { taskId, state: 50, stateDesc: '成功', image: null, error: null } }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'build' && args[1] === 'image-push-parameter') {
+      const appId = args[args.indexOf('--app-id') + 1]
+      return {
+        stdout: JSON.stringify({
+          data: allowPushParam
+            ? {
+                appId,
+                imageName: 'encloud-courseware-bank-dubbo-provider',
+                remoteRepo: 'encloud_cbank',
+                lastParamFound: true
+              }
+            : { appId, imageName: null, remoteRepo: null, lastParamFound: false }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    if (args[0] === 'build' && args[1] === 'push-image') {
+      return {
+        stdout: JSON.stringify({ data: { taskId: 88009, state: 50, stateDesc: '成功' } }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+    return { stdout: '{}', stderr: '', exitCode: 0 }
+  }
+
+  const { panel, flushPosts } = await mountRealWorkerAndPanel({
+    repoDir,
+    execFileRunner
+  })
+
+  // 1. Pipelines overview is gone, while build template 5236 bound accurately to dubbo-fat (never sched-fat)
+  assert.equal(panel.find({ text: /^流水线/ }), null)
+  assert.ok(
+    panel.find({
+      text: 'registry.gz.cvte.cn/encloud_cbank_test/encloud-courseware-bank-dubbo-provider:test-e2e-1228'
+    })
+  )
+  assert.ok(panel.find({ text: 'sha256:abcdef012345' }))
+
+  // 2. Open push-image from Docker artifact strip when lastParamFound=false -> hard-blocked!
+  const pushBtns = panel.findAll({ role: 'button', text: '推镜像' })
+  await panel.press(pushBtns[pushBtns.length - 1])
+  await flushPosts()
+  assert.ok(panel.find({ text: /lastParamFound=false/ }))
+  assert.equal(cliCalls.filter((c) => c[1] === 'push-image').length, 0)
+
+  // 3. Re-open with lastParamFound=true -> secondary confirmation -> push-image succeeds cleanly with image: null!
+  await panel.press({ label: '关闭推镜像抽屉' })
+  allowPushParam = true
+  const pushBtnsAfter = panel.findAll({ role: 'button', text: '推镜像' })
+  await panel.press(pushBtnsAfter[pushBtnsAfter.length - 1])
+  await flushPosts()
+  await panel.press({ role: 'button', text: '下一步：确认推送' })
+  await panel.press({ role: 'button', text: '确认推送镜像' })
+  await flushPosts()
+  assert.equal(cliCalls.filter((c) => c[1] === 'push-image').length, 1)
+  assert.ok(
+    panel.find({
+      text: '已推送 encloud_cbank/encloud-courseware-bank-dubbo-provider:test-e2e-1228 → 阿里云新集群 (#101)'
+    })
+  )
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
 })

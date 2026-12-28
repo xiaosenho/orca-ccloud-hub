@@ -9,7 +9,8 @@ import type {
   CCloudBuildTemplate,
   CCloudConfigStatus,
   DatabaseEngine,
-  EnvCategory
+  EnvCategory,
+  ImagePushClusterCandidate
 } from './protocol.ts'
 import {
   buildCCloudTemplateUrls,
@@ -17,6 +18,7 @@ import {
   extractUrlOrigin,
   formatDatabaseAddress,
   formatDatabaseCopyTarget,
+  isProEnvironment,
   parseValidPort,
   sanitizeExternalUrl
 } from './url.ts'
@@ -61,8 +63,38 @@ const GENERIC_SLUG_SUFFIXES = new Set([
   'prod'
 ])
 
+/**
+ * Service-role discriminating tokens that MUST be preserved when matching build templates
+ * to applications (e.g. `dubbo`/`provider` vs `mq`/`consumer` vs `schedule` vs `api`).
+ */
+export const SERVICE_ROLE_TOKENS = new Set([
+  'dubbo',
+  'provider',
+  'mq',
+  'consumer',
+  'schedule',
+  'worker',
+  'job',
+  'api',
+  'admin',
+  'gateway'
+])
+
 const GENERIC_TOKENS = new Set([
-  ...GENERIC_SLUG_SUFFIXES,
+  'server',
+  'service',
+  'svc',
+  'app',
+  'backend',
+  'test',
+  'dev',
+  'fat',
+  'fatone',
+  'sit',
+  'uat',
+  'pre',
+  'pro',
+  'prod',
   'cloud',
   'web',
   'node',
@@ -73,13 +105,11 @@ const GENERIC_TOKENS = new Set([
   'common',
   'base',
   'main',
-  'admin',
   'manage',
   'manager',
   'platform',
   'system',
   'center',
-  'gateway',
   'client',
   'front',
   'frontend',
@@ -93,6 +123,8 @@ const GENERIC_TOKENS = new Set([
   'online',
   'offline'
 ])
+
+const DB_DISTINCTIVE_STOPWORDS = new Set([...GENERIC_TOKENS, ...SERVICE_ROLE_TOKENS])
 
 export const KNOWN_ENV_SUFFIXES = new Set([
   'dev',
@@ -445,83 +477,345 @@ function normalizeTemplateMatchKey(raw: string): string {
   return slug || (cleaned || raw).trim().toLowerCase()
 }
 
-function appPreferenceScore(app: CCloudApp): number {
-  // Build templates live on the inner/test CCloud (cluster 50 / ccloud.gz.cvte.cn),
-  // so prefer matching test apps on cluster 50 first for `build history` & app-bound builds.
+export function appPreferenceScore(app: CCloudApp): number {
+  // Build templates live on the inner/test CCloud (cluster 50 / ccloud.gz.cvte.cn).
+  // Prefer cluster 50 + non-PRO environments in order: fat/test (+5) > fatone/test1 (+3) > dev (+2).
   let score = 0
   if (app.clusterId === 50) score += 20
   if (app.envCategory === 'test') score += 10
-  if (app.envName.toLowerCase() === 'dev') score += 4
-  if (app.envName.toLowerCase() === 'fat' || app.envName.toLowerCase() === 'test') score += 3
+  const envName = app.envName.trim().toLowerCase()
+  const displayName = app.displayName.trim().toLowerCase()
+  if (envName === 'fat' || envName === 'test' || displayName === 'fat' || displayName === 'test') {
+    score += 5
+  } else if (
+    envName === 'fatone' ||
+    envName === 'test1' ||
+    displayName === 'fatone' ||
+    displayName === 'test1'
+  ) {
+    score += 3
+  } else if (envName === 'dev' || displayName === 'dev') {
+    score += 2
+  }
   return score
 }
 
-/**
- * Matches a build template to its best corresponding CCloud app in the same repository
- * (preferring test/inner cluster 50 apps where CCloud builds execute).
- * Returns `null` when no confident match exists (standalone template build).
- */
-export function matchAppForBuildTemplate(
-  template: Pick<CCloudBuildTemplate, 'name' | 'imageName' | 'teamId'>,
-  apps: readonly CCloudApp[]
-): CCloudApp | null {
-  if (apps.length === 0) return null
-
-  const tplKeys = new Set<string>()
-  for (const candidate of [template.name, template.imageName]) {
-    if (!candidate?.trim()) continue
-    tplKeys.add(candidate.trim().toLowerCase())
-    tplKeys.add(normalizeTemplateMatchKey(candidate))
+function extractRoleTokens(tokens: Iterable<string>): Set<string> {
+  const roles = new Set<string>()
+  for (const t of tokens) {
+    if (SERVICE_ROLE_TOKENS.has(t)) roles.add(t)
   }
+  return roles
+}
+
+function hasConflictingServiceRoles(
+  rolesA: ReadonlySet<string>,
+  rolesB: ReadonlySet<string>
+): boolean {
+  if (rolesA.size === 0 || rolesB.size === 0) return false
+  for (const r of rolesA) {
+    if (rolesB.has(r)) return false
+  }
+  return true
+}
+
+export type RankedTemplateAppCandidate = {
+  app: CCloudApp
+  serviceScore: number
+  totalScore: number
+}
+
+/**
+ * Ranks all candidate CCloud apps for a build template using:
+ * 1. Exact runtime/app-detail `imageName` alignment (when provided)
+ * 2. Exact `template.imageName` / `template.name` match against `app.appName`
+ * 3. Prefix/substring and distinctive-token + service-role-token match (rejecting cross-role mismatches)
+ * 4. `imageRepo` affinity + `teamId` + `appPreferenceScore` (`fat`/`test` > `fatone`/`test1` > `dev`)
+ */
+export function rankCandidateAppsForBuildTemplate(
+  template: Pick<CCloudBuildTemplate, 'name' | 'imageName' | 'teamId'> & {
+    imageRepo?: string | null
+  },
+  apps: readonly CCloudApp[],
+  options?: {
+    appImageNamesByAppId?: ReadonlyMap<string, string>
+  }
+): RankedTemplateAppCandidate[] {
+  if (apps.length === 0) return []
+
+  const imageNameKeys = new Set<string>()
+  if (template.imageName?.trim()) {
+    imageNameKeys.add(template.imageName.trim().toLowerCase())
+    imageNameKeys.add(normalizeTemplateMatchKey(template.imageName))
+  }
+
+  const nameKeys = new Set<string>()
+  if (template.name?.trim()) {
+    nameKeys.add(template.name.trim().toLowerCase())
+    nameKeys.add(normalizeTemplateMatchKey(template.name))
+  }
+
+  const allTplKeys = new Set<string>([...imageNameKeys, ...nameKeys])
   const tplTokens = new Set(
-    [...tplKeys]
+    [...allTplKeys]
       .flatMap((k) => k.split('_'))
       .filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
   )
+  const tplRoles = extractRoleTokens(tplTokens)
+  const normImageRepo = template.imageRepo?.trim()
+    ? normalizeTemplateMatchKey(template.imageRepo)
+    : ''
+  const rawImageRepoLower = template.imageRepo?.trim().toLowerCase() ?? ''
 
-  let best: { app: CCloudApp; score: number } | null = null
+  const ranked: RankedTemplateAppCandidate[] = []
 
   for (const app of apps) {
     const rawAppName = app.appName.trim().toLowerCase()
     const appKey = normalizeTemplateMatchKey(app.appName)
-    let score = 0
+    const appTokens = appKey.split('_').filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
+    const appRoles = extractRoleTokens(appTokens)
 
-    if (tplKeys.has(rawAppName) || tplKeys.has(appKey)) {
-      score = 100
-    } else {
-      for (const k of tplKeys) {
+    const runtimeImgRaw = options?.appImageNamesByAppId?.get(app.appId)?.trim() ?? ''
+    const runtimeImgNorm = runtimeImgRaw ? normalizeTemplateMatchKey(runtimeImgRaw) : ''
+    const runtimeImgExact =
+      Boolean(runtimeImgRaw) &&
+      imageNameKeys.size > 0 &&
+      (imageNameKeys.has(runtimeImgRaw.toLowerCase()) || imageNameKeys.has(runtimeImgNorm))
+
+    let serviceScore = 0
+
+    if (runtimeImgExact) {
+      serviceScore = 130
+    } else if (imageNameKeys.has(rawAppName) || imageNameKeys.has(appKey)) {
+      serviceScore = 115
+    } else if (nameKeys.has(rawAppName) || nameKeys.has(appKey)) {
+      serviceScore = 100
+    } else if (!hasConflictingServiceRoles(tplRoles, appRoles)) {
+      for (const k of allTplKeys) {
         if (k.length < 4 || appKey.length < 4) continue
         if (k.startsWith(`${appKey}_`) || appKey.startsWith(`${k}_`)) {
-          score = Math.max(score, 85)
+          serviceScore = Math.max(serviceScore, 85)
         } else if (k.includes(appKey) || appKey.includes(k)) {
-          score = Math.max(score, 75)
+          serviceScore = Math.max(serviceScore, 75)
+        }
+      }
+
+      if (serviceScore === 0 && tplTokens.size > 0) {
+        let overlap = 0
+        let roleOverlap = 0
+        for (const t of appTokens) {
+          if (tplTokens.has(t)) {
+            overlap++
+            if (SERVICE_ROLE_TOKENS.has(t)) roleOverlap++
+          }
+        }
+        if (overlap >= 2 || (overlap === 1 && appTokens.length === 1 && tplTokens.size === 1)) {
+          serviceScore = 60 + overlap * 5 + roleOverlap * 12
         }
       }
     }
 
-    if (score === 0 && tplTokens.size > 0) {
-      const appTokens = appKey.split('_').filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
-      let overlap = 0
-      for (const t of appTokens) {
-        if (tplTokens.has(t)) overlap++
-      }
-      if (overlap >= 2 || (overlap === 1 && appTokens.length === 1 && tplTokens.size === 1)) {
-        score = 60 + overlap * 5
-      }
-    }
-
-    if (score > 0) {
+    if (serviceScore > 0) {
+      let totalScore = serviceScore
       if (template.teamId && app.teamId && template.teamId === app.teamId) {
-        score += 12
+        totalScore += 12
       }
-      score += appPreferenceScore(app)
-      if (!best || score > best.score) {
-        best = { app, score }
+      if (normImageRepo) {
+        const projNorm = app.projectName ? normalizeTemplateMatchKey(app.projectName) : ''
+        if (normImageRepo === appKey || (projNorm && normImageRepo === projNorm)) {
+          totalScore += 6
+        }
+        if (/(?:^|[-_])(test|fat|dev)$/.test(rawImageRepoLower) && app.envCategory === 'test') {
+          totalScore += 2
+        }
       }
+      totalScore += appPreferenceScore(app)
+      ranked.push({ app, serviceScore, totalScore })
     }
   }
 
-  return best ? best.app : null
+  ranked.sort(
+    (a, b) =>
+      b.totalScore - a.totalScore ||
+      b.serviceScore - a.serviceScore ||
+      a.app.appId.localeCompare(b.app.appId)
+  )
+  return ranked
+}
+
+/**
+ * Returns same-service non-PRO candidate apps for a build template, ordered by
+ * priority (`fat`/`test` -> `fatone`/`test1` -> `dev` -> other non-PRO).
+ */
+export function getNonProCandidateAppsForBuildTemplate(
+  template: Pick<CCloudBuildTemplate, 'name' | 'imageName' | 'teamId'> & {
+    imageRepo?: string | null
+  },
+  apps: readonly CCloudApp[],
+  options?: {
+    appImageNamesByAppId?: ReadonlyMap<string, string>
+  }
+): CCloudApp[] {
+  const rankedNonPro = rankCandidateAppsForBuildTemplate(template, apps, options).filter(
+    (r) => !isProEnvironment(r.app)
+  )
+  if (rankedNonPro.length === 0) return []
+
+  const top = rankedNonPro[0]!
+  const topKey = normalizeTemplateMatchKey(top.app.appName)
+  const seen = new Set<string>()
+  const result: CCloudApp[] = []
+
+  for (const item of rankedNonPro) {
+    const itemKey = normalizeTemplateMatchKey(item.app.appName)
+    const sameLogicalService = itemKey === topKey
+    const nearTopScore = item.serviceScore >= top.serviceScore - 5
+    if (!sameLogicalService && !nearTopScore) continue
+    if (seen.has(item.app.appId)) continue
+    seen.add(item.app.appId)
+    result.push(item.app)
+  }
+
+  return result
+}
+
+/**
+ * Matches a build template to its best corresponding CCloud app in the same repository
+ * (preferring test/inner cluster 50 apps where CCloud builds execute, `fat`/`test` > `fatone`/`test1` > `dev`).
+ * Returns `null` when no confident match exists (standalone template build).
+ */
+export function matchAppForBuildTemplate(
+  template: Pick<CCloudBuildTemplate, 'name' | 'imageName' | 'teamId'> & {
+    imageRepo?: string | null
+  },
+  apps: readonly CCloudApp[],
+  options?: {
+    appImageNamesByAppId?: ReadonlyMap<string, string>
+  }
+): CCloudApp | null {
+  const ranked = rankCandidateAppsForBuildTemplate(template, apps, options)
+  return ranked[0]?.app ?? null
+}
+
+function isSameLogicalServiceForPush(sourceApp: CCloudApp, otherApp: CCloudApp): boolean {
+  const srcKey = normalizeTemplateMatchKey(sourceApp.appName)
+  const otherKey = normalizeTemplateMatchKey(otherApp.appName)
+  if (srcKey === otherKey) return true
+
+  const srcTokens = srcKey.split('_').filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
+  const otherTokens = otherKey.split('_').filter((t) => t.length >= 2 && !GENERIC_TOKENS.has(t))
+  const srcRoles = extractRoleTokens(srcTokens)
+  const otherRoles = extractRoleTokens(otherTokens)
+  if (hasConflictingServiceRoles(srcRoles, otherRoles)) return false
+
+  const srcSet = new Set(srcTokens)
+  let overlap = 0
+  let roleOverlap = 0
+  for (const t of otherTokens) {
+    if (srcSet.has(t)) {
+      overlap++
+      if (SERVICE_ROLE_TOKENS.has(t)) roleOverlap++
+    }
+  }
+  if (roleOverlap > 0 && overlap >= 2) return true
+  return overlap >= 2 && srcRoles.size === 0 && otherRoles.size === 0
+}
+
+/**
+ * Aggregates cross-cluster Docker image push target candidates from the repo's `.ccloud.yml`:
+ * 1. Same-service apps on other clusters (first priority)
+ * 2. Other repo apps on other clusters
+ * 3. Remaining clusters from `.ccloud.yml` `clusters:` map
+ * Strictly excludes `sourceApp.clusterId` and flags production (`isPro`) clusters clearly.
+ */
+export function computeImagePushTargetClusters(params: {
+  sourceApp: CCloudApp
+  apps: readonly CCloudApp[]
+  clusters: Readonly<Record<number, string>>
+}): ImagePushClusterCandidate[] {
+  const { sourceApp, apps, clusters } = params
+  const byCluster = new Map<
+    number,
+    {
+      clusterId: number
+      clusterName: string
+      isPro: boolean
+      sameService: boolean
+      hasRepoApp: boolean
+      order: number
+      envLabels: string[]
+      seenEnvLabels: Set<string>
+    }
+  >()
+
+  let orderCounter = 0
+  for (const app of apps) {
+    if (app.clusterId === sourceApp.clusterId) continue
+    if (!Number.isInteger(app.clusterId) || app.clusterId <= 0) continue
+
+    const isSameSvc = isSameLogicalServiceForPush(sourceApp, app)
+    const appIsPro = isProEnvironment(app)
+    const label = app.displayName?.trim() || app.envName?.trim() || app.envType
+
+    let entry = byCluster.get(app.clusterId)
+    if (!entry) {
+      entry = {
+        clusterId: app.clusterId,
+        clusterName: clusters[app.clusterId] ?? app.clusterName ?? `Cluster ${app.clusterId}`,
+        isPro: appIsPro,
+        sameService: isSameSvc,
+        hasRepoApp: true,
+        order: orderCounter++,
+        envLabels: [],
+        seenEnvLabels: new Set()
+      }
+      byCluster.set(app.clusterId, entry)
+    } else {
+      if (appIsPro) entry.isPro = true
+      if (isSameSvc) entry.sameService = true
+    }
+
+    if (label && !entry.seenEnvLabels.has(label)) {
+      entry.seenEnvLabels.add(label)
+      entry.envLabels.push(label)
+    }
+  }
+
+  const extraClusterIds = Object.keys(clusters)
+    .map((k) => Number(k))
+    .filter((id) => Number.isInteger(id) && id > 0 && id !== sourceApp.clusterId && !byCluster.has(id))
+    .sort((a, b) => a - b)
+
+  for (const clusterId of extraClusterIds) {
+    const clusterName = clusters[clusterId] ?? `Cluster ${clusterId}`
+    const inferredPro =
+      /(?:pro|生产|阿里云新|azure|腾讯云.*pro|火山)/i.test(clusterName) &&
+      !/(?:测试|内网|模拟)/i.test(clusterName)
+    byCluster.set(clusterId, {
+      clusterId,
+      clusterName,
+      isPro: inferredPro,
+      sameService: false,
+      hasRepoApp: false,
+      order: orderCounter++,
+      envLabels: [],
+      seenEnvLabels: new Set()
+    })
+  }
+
+  return [...byCluster.values()]
+    .sort((a, b) => {
+      if (a.sameService !== b.sameService) return a.sameService ? -1 : 1
+      if (a.hasRepoApp !== b.hasRepoApp) return a.hasRepoApp ? -1 : 1
+      return a.order - b.order
+    })
+    .map(({ clusterId, clusterName, isPro, sameService, envLabels }) => ({
+      clusterId,
+      clusterName,
+      isPro,
+      sameService,
+      envLabels
+    }))
 }
 
 export function expandAppEnvTokens(
@@ -613,7 +907,7 @@ function buildCandidateStems(inputs: Array<string | null | undefined>): {
     ) {
       const nextLen = trimmedParts.length - 1
       const candidate = trimmedParts.slice(0, nextLen).join('_')
-      if (nextLen === 1 && (candidate.length < 7 || GENERIC_TOKENS.has(candidate))) {
+      if (nextLen === 1 && (candidate.length < 7 || DB_DISTINCTIVE_STOPWORDS.has(candidate))) {
         break
       }
       trimmedParts.pop()
@@ -625,7 +919,7 @@ function buildCandidateStems(inputs: Array<string | null | undefined>): {
 
     if (parts.length >= 2) {
       const last = parts[parts.length - 1]
-      if (last.length >= 7 && !GENERIC_TOKENS.has(last)) {
+      if (last.length >= 7 && !DB_DISTINCTIVE_STOPWORDS.has(last)) {
         distinctiveTokens.add(last)
       }
     }
