@@ -1885,3 +1885,426 @@ clusters:
     await rm(tmp, { recursive: true, force: true })
   }
 })
+
+test('Feature 1b: canary status/start/control, app version create/delete, traffic weights, PRO guard, validation, auth and runtime cache invalidation', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-canary-'))
+  try {
+    const repoDir = await createTempRepo(tmp, 'canary-demo', {
+      gitConfig: `[remote "origin"]\n\turl = git@gitlab.gz.cvte.cn:t/canary-demo.git\n`,
+      ccloudYml: `version: 1
+apps:
+  - appId: app-dev-1
+    appName: canary-demo-server-test
+    teamId: team-inner
+    teamName: EN-CLOUD
+    clusterId: 50
+    envType: dev
+    envName: dev
+    displayName: dev
+    appUrl: http://ccloud.gz.cvte.cn/project/apps?appid=app-dev-1
+  - appId: app-pro-1
+    appName: canary-demo-server
+    teamId: team-pro
+    teamName: EN-Web
+    clusterId: 101
+    envType: pro
+    envName: pro
+    displayName: pro
+    appUrl: http://ccloud.cvte.com/project/apps?appid=app-pro-1
+`
+    })
+
+    const allCalls: string[][] = []
+    const runtimeDetailCalls: string[][] = []
+    let authExpired = false
+    const execFileRunner: ExecFileRunner = async (_file, args) => {
+      allCalls.push([...args])
+      if (args[0] === '--version') return { stdout: '2.2.1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'team' && args[1] === 'list') {
+        return { stdout: '{"data":[]}', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'app' && args[1] === 'detail') {
+        runtimeDetailCalls.push([...args])
+        return {
+          stdout: JSON.stringify({
+            data: {
+              versions: [
+                {
+                  appVersionId: 'ver-1',
+                  versionNum: 1,
+                  versionName: 'v1',
+                  scenario: 'RELEASE',
+                  trafficState: 'ENABLE',
+                  trafficWeight: 100,
+                  replicaNum: 2,
+                  availableReplicas: 2,
+                  unavailableReplicas: 0,
+                  imageName: 'canary-demo',
+                  imageTag: 'dev-tag-1'
+                }
+              ]
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'pods') {
+        return {
+          stdout: JSON.stringify({
+            data: [{ podName: 'p1', appVersionId: 'ver-1', phase: 'Running', ready: true, restartCount: 0 }]
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'images') {
+        return {
+          stdout: JSON.stringify({ data: [{ tag: 'dev-tag-1', buildTime: 1700000001000 }] }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'app' && args[1] === 'canary-status') {
+        if (authExpired) {
+          return { stdout: '', stderr: '[AUTH_REQUIRED] 登录已失效', exitCode: 1 }
+        }
+        if (args.includes('--job-id')) {
+          return {
+            stdout: JSON.stringify({
+              data: {
+                jobId: 501,
+                status: 'RUNNING',
+                retainAppVersionId: 'ver-1',
+                canaryAppVersionId: 'ver-2',
+                executions: [{ step: 1, trafficWeight: 10, status: 'DONE' }],
+                log: 'canary running'
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '', stderr: '当前应用没有进行中的 canary 发布', exitCode: 1 }
+      }
+      if (args[0] === 'app' && args[1] === 'canary') {
+        return {
+          stdout: JSON.stringify({ data: { jobId: 601, canaryAppVersionId: 'ver-canary-9' } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (
+        args[0] === 'app' &&
+        ['canary-pause', 'canary-resume', 'canary-step-up', 'canary-cancel'].includes(args[1])
+      ) {
+        return { stdout: JSON.stringify({ data: { jobId: 501 } }), stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'app' && args[1] === 'new-app-version') {
+        return { stdout: JSON.stringify({ data: { appVersionId: 'abcdef1234567890' } }), stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'app' && args[1] === 'delete-app-version') {
+        return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'app' && args[1] === 'traffic') {
+        return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '', exitCode: 0 }
+      }
+      return { stdout: '{}', stderr: '', exitCode: 0 }
+    }
+
+    const host = mockHost({
+      results: {
+        'project.list': {
+          projects: [{ id: 'p1', name: 'canary-demo', kind: 'git', hostId: 'local', path: repoDir }],
+          truncated: false
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-1',
+              kind: 'worktree',
+              name: 'main',
+              project: 'canary-demo',
+              projectId: 'p1',
+              path: repoDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'main',
+          terminals: []
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: (orca) => {
+          activateWithDeps(orca, {
+            findBinary: async () => '/usr/local/bin/ccloud-cli',
+            execFileRunner,
+            now: () => 1_700_000_000_000
+          })
+        }
+      },
+      { host }
+    )
+
+    const base = { projectPath: repoDir, appId: 'app-dev-1', clusterId: 50 }
+
+    // hub.getCanaryStatus: no active job, then active job parsing
+    const idle = await worker.request('hub.getCanaryStatus', base)
+    assert.equal(idle.ok, true)
+    assert.equal(idle.active, false)
+    assert.equal(idle.status, null)
+
+    const active = await worker.request('hub.getCanaryStatus', { ...base, jobId: 501 })
+    assert.equal(active.ok, true)
+    assert.equal(active.active, true)
+    assert.equal(active.status?.jobId, 501)
+    assert.equal(active.status?.status, 'RUNNING')
+    assert.equal(active.status?.canaryAppVersion?.appVersionId, 'ver-2')
+    assert.equal(active.status?.executions[0]?.trafficWeight, 10)
+    assert.equal(active.status?.log, 'canary running')
+    const statusCall = allCalls.filter((a) => a[1] === 'canary-status').pop() ?? []
+    assert.ok(statusCall.includes('--job-id') && statusCall.includes('501'))
+
+    // Mutating RPCs MUST hard-block PRO even when caller spoofs envCategory/envType/envName
+    const spoof = { envCategory: 'test', envType: 'dev', envName: 'dev' }
+    const mutatingBefore = allCalls.filter((a) =>
+      ['canary', 'canary-pause', 'canary-resume', 'canary-step-up', 'canary-cancel', 'new-app-version', 'delete-app-version', 'traffic'].includes(a[1])
+    ).length
+    const proBlockedCases: Array<[string, Record<string, unknown>]> = [
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'dev-tag-1', replicas: 2 }],
+      ['hub.controlCanary', { action: 'pause', jobId: 501 }],
+      ['hub.createAppVersion', { imageTag: 'dev-tag-1', replicas: 2 }],
+      ['hub.deleteAppVersion', { appVersionId: 'ver-old' }],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 70 }, { appVersionId: 'ver-2', weight: 30 }] }]
+    ]
+    for (const [rpc, extra] of proBlockedCases) {
+      const res = await worker.request(rpc, { projectPath: repoDir, appId: 'app-pro-1', clusterId: 101, ...spoof, ...extra })
+      assert.equal(res.ok, false, `${rpc} PRO blocked ok=false`)
+      assert.equal(res.blocked, true, `${rpc} PRO blocked flag`)
+      assert.ok(String(res.message ?? '').includes('生产环境（PRO'), `${rpc} blocked message mentions PRO`)
+    }
+    const mutatingAfter = allCalls.filter((a) =>
+      ['canary', 'canary-pause', 'canary-resume', 'canary-step-up', 'canary-cancel', 'new-app-version', 'delete-app-version', 'traffic'].includes(a[1])
+    ).length
+    assert.equal(mutatingAfter, mutatingBefore, 'PRO-blocked mutating RPCs must not spawn CLI')
+
+    // Client-side validation errors must not spawn CLI mutations
+    const invalidCases: Array<[string, Record<string, unknown>, string]> = [
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'dev-tag-1', replicas: 2, trafficSteps: '1,120' }, '流量阶梯'],
+      ['hub.startCanary', { retainAppVersionId: 'bad id', imageTag: 'dev-tag-1', replicas: 2 }, '有效的旧版本'],
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'bad tag', replicas: 2 }, '无效的镜像 Tag'],
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'dev-tag-1', replicas: 0 }, '副本数'],
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'dev-tag-1', replicas: 2, intervalSecond: 0 }, '间隔秒数'],
+      ['hub.controlCanary', { action: 'explode' as 'pause', jobId: 501 }, '无效的灰发控制动作'],
+      ['hub.controlCanary', { action: 'pause', jobId: -5 }, '无效的 jobId'],
+      ['hub.createAppVersion', { imageTag: 'bad tag', replicas: 2 }, '无效的镜像 Tag'],
+      ['hub.createAppVersion', { imageTag: 'dev-tag-1', replicas: 1001 }, '副本数'],
+      ['hub.deleteAppVersion', { appVersionId: 'bad id' }, '无效的 appVersionId'],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 70 }, { appVersionId: 'ver-2', weight: 20 }] }, '合计必须为 100（当前 90）'],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 50 }, { appVersionId: 'ver-1', weight: 50 }] }, '不能重复'],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 100 }] }, '恰好包含两个'],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 101 }, { appVersionId: 'ver-2', weight: 0 }] }, '0-100 的整数']
+    ]
+    for (const [rpc, extra, expected] of invalidCases) {
+      const res = await worker.request(rpc, { ...base, ...extra })
+      assert.equal(res.ok, false, `${rpc} invalid input rejected`)
+      assert.ok(String(res.message ?? '').includes(expected), `${rpc} error mentions "${expected}" (got: ${res.message})`)
+    }
+    assert.equal(
+      allCalls.filter((a) =>
+        ['canary', 'canary-pause', 'canary-resume', 'canary-step-up', 'canary-cancel', 'new-app-version', 'delete-app-version', 'traffic'].includes(a[1])
+      ).length,
+      mutatingBefore,
+      'invalid RPC inputs must not spawn CLI mutations'
+    )
+
+    // hub.startCanary success: --yes, normalized traffic steps, parsed IDs
+    const started = await worker.request('hub.startCanary', {
+      ...base,
+      retainAppVersionId: 'ver-1',
+      imageTag: 'dev-tag-1',
+      replicas: 3,
+      trafficSteps: '20,10',
+      intervalSecond: 15,
+      canaryAppVersionId: 'ver-pre-3'
+    })
+    assert.equal(started.ok, true)
+    assert.equal(started.jobId, 601)
+    assert.equal(started.canaryAppVersionId, 'ver-canary-9')
+    assert.ok(started.message.includes('已创建灰发发布 #601'))
+    const startCall = allCalls.filter((a) => a[1] === 'canary').pop() ?? []
+    assert.deepEqual(startCall.slice(0, 19), [
+      'app',
+      'canary',
+      '--yes',
+      '--app-id',
+      'app-dev-1',
+      '--cluster-id',
+      '50',
+      '--retain-app-version-id',
+      'ver-1',
+      '--image-tag',
+      'dev-tag-1',
+      '--replicas',
+      '3',
+      '--traffic-steps',
+      '10,20,100',
+      '--interval-second',
+      '15',
+      '--canary-app-version-id',
+      'ver-pre-3'
+    ])
+
+    // hub.controlCanary: pause has no --yes; other control actions require --yes
+    const controlCases: Array<['pause' | 'resume' | 'step-up' | 'cancel', string, boolean, string]> = [
+      ['pause', 'canary-pause', false, '暂停灰发'],
+      ['resume', 'canary-resume', true, '恢复灰发'],
+      ['step-up', 'canary-step-up', true, '推进灰发阶梯'],
+      ['cancel', 'canary-cancel', true, '取消灰发']
+    ]
+    for (const [action, command, expectYes, label] of controlCases) {
+      const res = await worker.request('hub.controlCanary', { ...base, action, jobId: 501 })
+      assert.equal(res.ok, true, `controlCanary ${action} ok`)
+      assert.equal(res.jobId, 501)
+      assert.ok(res.message.includes(label), `controlCanary ${action} message label`)
+      const call = allCalls.filter((a) => a[1] === command).pop() ?? []
+      assert.equal(call[2] === '--yes', expectYes, `controlCanary ${action} --yes flag`)
+      assert.ok(call.includes('--job-id') && call.includes('501'), `controlCanary ${action} jobId flag`)
+    }
+
+    // hub.createAppVersion: pre flag only for PRE_RELEASE
+    const createdRelease = await worker.request('hub.createAppVersion', {
+      ...base,
+      imageTag: 'dev-tag-1',
+      replicas: 2
+    })
+    assert.equal(createdRelease.ok, true)
+    assert.equal(createdRelease.appVersionId, 'abcdef1234567890')
+    assert.ok(createdRelease.message.includes('发布版本（RELEASE）'))
+    assert.ok(createdRelease.message.includes('abcdef12'))
+    const releaseCall = allCalls.filter((a) => a[1] === 'new-app-version').pop() ?? []
+    assert.deepEqual(releaseCall.slice(0, 14), [
+      'app',
+      'new-app-version',
+      '--yes',
+      '--app-id',
+      'app-dev-1',
+      '--cluster-id',
+      '50',
+      '--replicas',
+      '2',
+      '--image-tag',
+      'dev-tag-1',
+      '--request-timeout',
+      '25'
+    ])
+    assert.ok(!releaseCall.includes('--pre'))
+
+    const createdPre = await worker.request('hub.createAppVersion', {
+      ...base,
+      imageTag: 'dev-tag-1',
+      replicas: 2,
+      pre: true
+    })
+    assert.equal(createdPre.ok, true)
+    assert.ok(createdPre.message.includes('预发版本（PRE_RELEASE）'))
+    const preCall = allCalls.filter((a) => a[1] === 'new-app-version').pop() ?? []
+    assert.ok(preCall.includes('--pre'))
+
+    // hub.deleteAppVersion
+    const deleted = await worker.request('hub.deleteAppVersion', { ...base, appVersionId: 'abcdef1234567890' })
+    assert.equal(deleted.ok, true)
+    assert.ok(deleted.message.includes('已删除应用版本 abcdef12'))
+    const deleteCall = allCalls.filter((a) => a[1] === 'delete-app-version').pop() ?? []
+    assert.deepEqual(deleteCall.slice(0, 12), [
+      'app',
+      'delete-app-version',
+      '--yes',
+      '--app-id',
+      'app-dev-1',
+      '--cluster-id',
+      '50',
+      '--app-version-id',
+      'abcdef1234567890',
+      '--request-timeout',
+      '25'
+    ])
+
+    // hub.setAppTraffic
+    const trafficRes = await worker.request('hub.setAppTraffic', {
+      ...base,
+      traffic: [{ appVersionId: 'ver-1', weight: 70 }, { appVersionId: 'ver-2', weight: 30 }]
+    })
+    assert.equal(trafficRes.ok, true)
+    assert.ok(trafficRes.message.includes('ver-1=70%'))
+    assert.ok(trafficRes.message.includes('ver-2=30%'))
+    const trafficCall = allCalls.filter((a) => a[1] === 'traffic').pop() ?? []
+    assert.deepEqual(trafficCall.slice(0, 14), [
+      'app',
+      'traffic',
+      '--yes',
+      '--app-id',
+      'app-dev-1',
+      '--cluster-id',
+      '50',
+      '--traffic',
+      'ver-1=70,ver-2=30',
+      '--traffic-type',
+      'WEIGHT',
+      '--request-timeout',
+      '25'
+    ])
+
+    // Each successful mutation invalidates the runtime cache
+    const runtimeMutations: Array<[string, Record<string, unknown>]> = [
+      ['hub.startCanary', { retainAppVersionId: 'ver-1', imageTag: 'dev-tag-1', replicas: 2 }],
+      ['hub.controlCanary', { action: 'resume', jobId: 501 }],
+      ['hub.createAppVersion', { imageTag: 'dev-tag-1', replicas: 2 }],
+      ['hub.deleteAppVersion', { appVersionId: 'ver-old' }],
+      ['hub.setAppTraffic', { traffic: [{ appVersionId: 'ver-1', weight: 50 }, { appVersionId: 'ver-2', weight: 50 }] }]
+    ]
+    for (const [rpc, extra] of runtimeMutations) {
+      const warm = await worker.request('hub.getAppRuntime', base)
+      assert.equal(warm.ok, true, `getAppRuntime before ${rpc}`)
+      const cached = await worker.request('hub.getAppRuntime', base)
+      assert.equal(cached.runtime?.fromCache, true, `runtime cached before ${rpc}`)
+      const detailBefore = runtimeDetailCalls.length
+      const res = await worker.request(rpc, { ...base, ...extra })
+      assert.equal(res.ok, true, `${rpc} succeeds for cache invalidation check`)
+      const after = await worker.request('hub.getAppRuntime', base)
+      assert.ok(after.ok && after.runtime?.fromCache !== true, `${rpc} invalidates runtime cache`)
+      assert.equal(runtimeDetailCalls.length, detailBefore + 1, `${rpc} forces runtime refetch`)
+    }
+
+    // [AUTH_REQUIRED] 401 marks CLI unauthenticated and subsequent RPCs short-circuit without spawning CLI
+    authExpired = true
+    const statusSpawnsBefore = allCalls.filter((a) => a[1] === 'canary-status').length
+    const authFail = await worker.request('hub.getCanaryStatus', base)
+    assert.equal(authFail.ok, false)
+    assert.equal(authFail.authRequired, true)
+    assert.ok(String(authFail.error ?? '').includes('登录已失效'))
+    const statusSpawnsAfterFail = allCalls.filter((a) => a[1] === 'canary-status').length
+    assert.equal(statusSpawnsAfterFail, statusSpawnsBefore + 1)
+    const authShortCircuit = await worker.request('hub.getCanaryStatus', base)
+    assert.equal(authShortCircuit.ok, false)
+    assert.equal(authShortCircuit.authRequired, true)
+    assert.equal(
+      allCalls.filter((a) => a[1] === 'canary-status').length,
+      statusSpawnsAfterFail,
+      'Unauthenticated status must short-circuit subsequent CLI calls'
+    )
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,777 @@
+import { spawn } from 'node:child_process'
+import { writeFile, mkdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const quick = process.argv.includes('--quick')
+const outDir = process.env.AUDIT_SHOT_DIR || join(tmpdir(), 'ccloud-hub-audit-shots')
+const port = Number(process.env.HARNESS_PORT || (quick ? 9600 + (process.pid % 300) : 9450))
+const cdpPort = Number(process.env.CDP_PORT || (quick ? 9300 + (process.pid % 300) : 9224))
+const profileDir = process.env.AUDIT_PROFILE || join(tmpdir(), quick ? `ccloud-hub-audit-chrome-${process.pid}` : 'ccloud-hub-audit-chrome')
+await mkdir(outDir, { recursive: true })
+const failures = []
+const passes = []
+const check = (cond, label, extra) => {
+  if (cond) passes.push(label)
+  else { failures.push({ label, extra }); console.log('FAIL:', label, extra !== undefined ? JSON.stringify(extra).slice(0, 500) : '') }
+}
+
+const server = spawn(process.execPath, [join(here, 'server.mjs')], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HARNESS_PORT: String(port) } })
+await new Promise((resolve, reject) => {
+  server.stdout.on('data', d => { if (String(d).includes('harness http')) resolve() })
+  server.stderr.on('data', d => process.stderr.write(d))
+  server.on('exit', code => reject(new Error(`server exited ${code}`)))
+})
+const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
+  '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+  `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profileDir}`,
+  'about:blank'
+], { stdio: 'ignore' })
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+let targets
+for (let i = 0; i < 60; i++) {
+  try { targets = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then(r => r.json()); if (targets.length) break } catch {}
+  await sleep(100)
+}
+const target = targets.find(t => t.type === 'page')
+const ws = new WebSocket(target.webSocketDebuggerUrl)
+await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
+let nextId = 1
+const pending = new Map()
+let consoleErrors = []
+ws.onmessage = ev => {
+  const msg = JSON.parse(ev.data)
+  if (msg.id) {
+    const p = pending.get(msg.id); pending.delete(msg.id)
+    if (msg.error) p?.reject(new Error(msg.error.message)); else p?.resolve(msg.result)
+  } else if (msg.method === 'Runtime.exceptionThrown') {
+    consoleErrors.push('exception: ' + (msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text))
+  } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+    consoleErrors.push('console.error: ' + msg.params.args.map(a => a.value ?? a.description).join(' '))
+  }
+}
+function send(method, params = {}) {
+  const id = nextId++
+  ws.send(JSON.stringify({ id, method, params }))
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }))
+}
+async function evalJs(expression) {
+  const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' ' + (r.exceptionDetails.exception?.description || ''))
+  return r.result?.value
+}
+await send('Page.enable'); await send('Runtime.enable')
+const baseUrl = `http://127.0.0.1:${port}/harness.html`
+async function waitReady(maxLoops = 40) {
+  for (let i = 0; i < maxLoops; i++) {
+    const ready = await evalJs(`Boolean(document.querySelector('.content') && !document.querySelector('.skeleton'))`)
+    if (ready) return true
+    await sleep(100)
+  }
+  return false
+}
+async function load(width, height, dark, mode = 'ok') {
+  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false })
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] })
+  await send('Page.navigate', { url: `${baseUrl}?mode=${mode}` })
+  await sleep(200)
+  await evalJs(`localStorage.clear(); location.href = ${JSON.stringify(`${baseUrl}?mode=${mode}`)}; true`)
+  await sleep(420)
+  await waitReady()
+  if (dark) await evalJs(`document.documentElement.classList.add('dark'); true`)
+  await sleep(160)
+}
+async function loadKeep(width, height, dark, mode = 'ok') {
+  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false })
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] })
+  await send('Page.navigate', { url: `${baseUrl}?mode=${mode}` })
+  await sleep(200)
+  await waitReady()
+  if (dark) await evalJs(`document.documentElement.classList.add('dark'); true`)
+  await sleep(160)
+}
+async function capture(name) {
+  const shot = await send('Page.captureScreenshot', { format: 'png' })
+  await writeFile(`${outDir}/${name}.png`, Buffer.from(shot.data, 'base64'))
+}
+const measure = `(() => {
+  const vw = window.innerWidth
+  const offenders = []
+  const skip = el => el.closest('.env-tabs') || el.closest('.build-log') || el.closest('.drawer') || el.classList.contains('toast')
+  for (const el of document.querySelectorAll('body *')) {
+    const cs = getComputedStyle(el)
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue
+    const r = el.getBoundingClientRect()
+    if (r.width === 0 || r.height === 0) continue
+    if (r.right > vw + 0.75 || r.left < -0.75) {
+      if (!skip(el)) offenders.push({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0,60) : '', left: +r.left.toFixed(1), right: +r.right.toFixed(1), sw: el.scrollWidth, cw: el.clientWidth, text: (el.textContent||'').slice(0,30) })
+    }
+  }
+  const content = document.querySelector('.content')
+  const drawer = document.querySelector('.drawer')
+  const pop = document.querySelector('.popover')
+  const ellipsisSel = '.project-select, .branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-target, .image-tag, .image-full, .image-digest, .build-log-toggle span, .build-log-meta > span, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge'
+  const missingTitles = [...document.querySelectorAll(ellipsisSel)].filter(el => {
+    const cs = getComputedStyle(el)
+    if (cs.display === 'none' || cs.visibility === 'hidden' || !el.textContent.trim()) return false
+    return !el.getAttribute('title')
+  }).map(el => ({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0, 40) : '', text: el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 50) })).slice(0, 8)
+  return {
+    missingTitles, vw,
+    docSW: document.documentElement.scrollWidth, docCW: document.documentElement.clientWidth,
+    bodySW: document.body.scrollWidth, bodyCW: document.body.clientWidth,
+    contentSW: content?.scrollWidth, contentCW: content?.clientWidth,
+    offenders: offenders.slice(0, 10),
+    drawerSW: drawer?.scrollWidth, drawerCW: drawer?.clientWidth,
+    popSW: pop?.scrollWidth, popCW: pop?.clientWidth,
+    popRight: pop ? Math.round(pop.getBoundingClientRect().right) : null,
+    drawerOverflow: drawer ? [...drawer.querySelectorAll('*')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right > vw + 0.75 && !el.closest('.log') && !el.closest('pre') }).slice(0,5).map(el => ({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0,40) : '', right: +el.getBoundingClientRect().right.toFixed(1) })) : []
+  }
+})()`
+const overflowOf = m => m.docSW > m.docCW || m.bodySW > m.bodyCW || (m.contentSW || 0) > (m.contentCW || 0) || m.offenders.length > 0 || (m.drawerSW || 0) > (m.drawerCW || 0) || (m.popSW || 0) > (m.popCW || 0) || m.drawerOverflow.length > 0 || (m.popRight !== null && m.popRight > m.vw + 0.75)
+async function checkMeasure(label, allowTitles = false) {
+  const m = await evalJs(measure)
+  check(!overflowOf(m), `overflow: ${label}`, m)
+  if (!allowTitles) check((m.missingTitles?.length || 0) === 0, `titles: ${label}`, m.missingTitles)
+  return m
+}
+const click = sel => evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.click(); return true })()`)
+const wait = ms => sleep(ms)
+
+
+async function tokensSnapshot() {
+  return evalJs(`(() => {
+    const root = getComputedStyle(document.documentElement)
+    const probe = v => { const d = document.createElement('div'); d.style.color = 'var(' + v + ')'; document.body.appendChild(d); const c = getComputedStyle(d).color; d.remove(); return c }
+    return { scale: root.getPropertyValue('--hub-font-scale').trim(), inlineMono: document.documentElement.style.getPropertyValue('--hub-mono'),
+      success: probe('--hub-success'), warn: probe('--hub-warn'), dev: probe('--hub-dev'), fat: probe('--hub-fat'), logBg: probe('--hub-log-bg'),
+      bodyFont: getComputedStyle(document.body).fontFamily, bodySize: getComputedStyle(document.body).fontSize, bodyColor: getComputedStyle(document.body).color,
+      classes: document.documentElement.className }
+  })()`)
+}
+async function runTypographyChecks(tag, width, dark) {
+  await click('.env-tabs .env-tab.env-fat'); await wait(200)
+  const initial = await evalJs(`(() => { const root = getComputedStyle(document.documentElement); const probe = document.createElement('pre'); probe.className = 'log'; probe.textContent = 'x'; document.body.appendChild(probe); const logFont = getComputedStyle(probe).fontFamily; probe.remove(); return { scale: root.getPropertyValue('--hub-font-scale').trim(), inlineMono: document.documentElement.style.getPropertyValue('--hub-mono'), bodySize: parseFloat(getComputedStyle(document.body).fontSize), bodyFont: getComputedStyle(document.body).fontFamily, logFont } })()`)
+  check(initial.scale === '1' && Math.abs(initial.bodySize - 13) < 0.05, `typography default scale ${tag}`, initial)
+  check(initial.inlineMono === '' && !/EditorMonoTest/.test(initial.bodyFont), `typography default mono ${tag}`, initial)
+  await evalJs(`window.__setTypography({ cssFontFamily: '"EditorMonoTest", monospace' }); true`); await wait(120)
+  const monoSet = await evalJs(`(() => { const probe = document.createElement('pre'); probe.className = 'log'; document.body.appendChild(probe); const logFont = getComputedStyle(probe).fontFamily; probe.remove(); const code = document.querySelector('.db-copy code'); return { inlineMono: document.documentElement.style.getPropertyValue('--hub-mono'), logFont, codeFont: code ? getComputedStyle(code).fontFamily : '', bodyFont: getComputedStyle(document.body).fontFamily } })()`)
+  check(/EditorMonoTest/.test(monoSet.inlineMono) && /EditorMonoTest/.test(monoSet.logFont) && /EditorMonoTest/.test(monoSet.codeFont), `typography mono follows editor font ${tag}`, monoSet)
+  check(!/EditorMonoTest/.test(monoSet.bodyFont), `typography ui font stays sans ${tag}`, monoSet)
+  await evalJs(`window.__setTypography({ fontSize: 9 }); true`); await wait(120)
+  const small = await evalJs(`(() => { const probe = document.createElement('pre'); probe.className = 'log'; document.body.appendChild(probe); const o = { scale: getComputedStyle(document.documentElement).getPropertyValue('--hub-font-scale').trim(), bodySize: parseFloat(getComputedStyle(document.body).fontSize), logSize: parseFloat(getComputedStyle(probe).fontSize) }; probe.remove(); return o })()`)
+  check(small.scale === '0.8' && Math.abs(small.bodySize - 10.4) < 0.05 && Math.abs(small.logSize - 8.8) < 0.05, `typography scale clamps low ${tag}`, small)
+  await evalJs(`window.__setTypography({ fontSize: 26 }); true`); await wait(140)
+  const big = await evalJs(`(() => { const probe = document.createElement('pre'); probe.className = 'log'; document.body.appendChild(probe); const o = { scale: getComputedStyle(document.documentElement).getPropertyValue('--hub-font-scale').trim(), bodySize: parseFloat(getComputedStyle(document.body).fontSize), logSize: parseFloat(getComputedStyle(probe).fontSize) }; probe.remove(); return o })()`)
+  check(big.scale === '1.5' && Math.abs(big.bodySize - 19.5) < 0.05 && Math.abs(big.logSize - 16.5) < 0.05, `typography scale clamps high ${tag}`, big)
+  await checkMeasure(`typo1.5 services ${tag}`)
+  await capture(`typo-scale15-services-${tag}`)
+  await click('.selected-env-body [data-menu]'); await wait(130)
+  await checkMeasure(`typo1.5 menu ${tag}`)
+  await capture(`typo-scale15-menu-${tag}`)
+  await evalJs(`document.querySelector('.popover [data-drawer="runtime"]').click(); true`); await wait(320)
+  await checkMeasure(`typo1.5 runtime ${tag}`)
+  await capture(`typo-scale15-runtime-${tag}`)
+  await click('.drawer [data-close="drawer"]'); await wait(90)
+  await click('[data-tab="builds"]'); await wait(460)
+  await checkMeasure(`typo1.5 builds ${tag}`)
+  await capture(`typo-scale15-builds-${tag}`)
+  await evalJs(`window.__setTypography({ cssFontFamily: '', fontSize: 13 }); true`); await wait(130)
+  const reset = await evalJs(`(() => { const probe = document.createElement('pre'); probe.className = 'log'; document.body.appendChild(probe); const o = { scale: getComputedStyle(document.documentElement).getPropertyValue('--hub-font-scale').trim(), inlineMono: document.documentElement.style.getPropertyValue('--hub-mono'), bodySize: parseFloat(getComputedStyle(document.body).fontSize), logFont: getComputedStyle(probe).fontFamily }; probe.remove(); o.cssMono = getComputedStyle(document.documentElement).getPropertyValue('--hub-mono').trim(); return o })()`)
+  check(reset.scale === '1' && reset.inlineMono === '' && Math.abs(reset.bodySize - 13) < 0.05 && !/EditorMonoTest/.test(reset.logFont) && reset.cssMono.includes('ui-monospace'), `typography resets ${tag}`, reset)
+  await click('[data-tab="services"]'); await wait(200)
+}
+async function runThemeCheck(tag, dark) {
+  const before = await tokensSnapshot()
+  await evalJs(`window.__setTheme(${JSON.stringify(dark ? 'light' : 'dark')}); true`); await wait(80)
+  const after = await tokensSnapshot()
+  check(after.classes.includes(dark ? 'light' : 'dark') && after.success !== before.success && after.warn !== before.warn && after.dev !== before.dev && after.fat !== before.fat && after.logBg !== before.logBg, `theme event updates tokens ${tag}`, { before, after })
+  await evalJs(`window.__setTheme(${JSON.stringify(dark ? 'dark' : 'light')}); true`); await wait(80)
+  const restored = await tokensSnapshot()
+  check(restored.success === before.success && restored.warn === before.warn && restored.dev === before.dev && restored.fat === before.fat && restored.bodyColor === before.bodyColor, `theme event restores tokens ${tag}`, { before, restored })
+}
+async function runStorageChecks(tag, width, dark) {
+  await click('[data-env="prod"]'); await wait(140)
+  await evalJs(`(() => { const el = document.querySelector('#search'); el.value = 'demo-cloud'; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+  await wait(230)
+  const stored = await evalJs(`(() => { const all = JSON.parse(localStorage.getItem('__orca_storage_mock__') || '{}'); const settings = all['ccloud-hub:webview:v4']; const found = settings ? Object.entries(settings).find(([k, v]) => v && v.env === 'prod' && v.search === 'demo-cloud' && v.tab === 'services') : null; return { hasSettings: Boolean(settings), found: found ? { path: found[0], env: found[1].env, search: found[1].search, tab: found[1].tab } : null, selected: settings?.__selected ?? null } })()`)
+  check(stored.hasSettings && stored.found?.env === 'prod' && stored.found?.search === 'demo-cloud' && stored.found?.tab === 'services', `storage persisted via orca.storage ${tag}`, stored)
+  await loadKeep(width, 820, dark)
+  const restored = await evalJs(`({ search: document.querySelector('#search')?.value, envProd: document.querySelector('[data-env="prod"]')?.getAttribute('aria-pressed'), tab: document.querySelector('.tabs [role="tab"][aria-selected="true"]')?.dataset.tab })`)
+  check(restored.search === 'demo-cloud' && restored.envProd === 'true' && restored.tab === 'services', `storage restores ui after reload ${tag}`, restored)
+  await evalJs(`(() => { const sel = document.querySelector('#project-select'); sel.value = '/tmp/other-project'; sel.dispatchEvent(new Event('change', { bubbles: true })); return true })()`)
+  for (let i = 0; i < 30; i++) {
+    const loaded = await evalJs(`Boolean(window.__requests.some(r => r.name === 'hub.loadProject' && r.input && r.input.mode === 'manual' && r.input.path === '/tmp/other-project')) && !document.querySelector('.skeleton')`)
+    if (loaded) break
+    await wait(100)
+  }
+  await wait(240)
+  const switched = await evalJs(`(() => { const all = JSON.parse(localStorage.getItem('__orca_storage_mock__') || '{}'); const settings = all['ccloud-hub:webview:v4']; const req = window.__requests.filter(r => r.name === 'hub.loadProject').slice(-1)[0]?.input; return { req, selected: settings?.__selected, project: document.querySelector('#project-select')?.value } })()`)
+  check(switched.req?.mode === 'manual' && switched.req?.path === '/tmp/other-project' && switched.selected === '/tmp/other-project' && switched.project === '/tmp/other-project', `storage selected project switch ${tag}`, switched)
+  await click('[data-tab="builds"]'); await wait(480)
+  const beforeReload = await evalJs(`(() => { const all = JSON.parse(localStorage.getItem('__orca_storage_mock__') || '{}'); const settings = all['ccloud-hub:webview:v4']; return { selected: settings?.__selected, tab: settings?.['/tmp/other-project']?.tab } })()`)
+  check(beforeReload.selected === '/tmp/other-project' && beforeReload.tab === 'builds', `storage tab persisted for other project ${tag}`, beforeReload)
+  await loadKeep(width, 820, dark)
+  const afterReload = await evalJs(`({ project: document.querySelector('#project-select')?.value, tab: document.querySelector('.tabs [role="tab"][aria-selected="true"]')?.dataset.tab })`)
+  check(afterReload.project === '/tmp/other-project' && afterReload.tab === 'builds', `storage restores selected project + tab ${tag}`, afterReload)
+}
+async function runAdditional(tag, width, dark) {
+  await runTypographyChecks(tag, width, dark)
+  await runThemeCheck(tag, dark)
+  await runStorageChecks(tag, width, dark)
+}
+async function runPushSuccessFlow() {
+  await load(360, 820, false)
+  await click('.selected-env-body [data-menu]'); await wait(100)
+  await click('.popover [data-drawer="push"]'); await wait(280)
+  await evalJs(`(() => { const sel = document.querySelector('.drawer form[data-form="push"] [name="dstClusterId"]'); sel.value = '101'; document.querySelector('.drawer form[data-form="push"]').requestSubmit(); return true })()`); await wait(110)
+  const confirm = await evalJs(`({ open: Boolean(document.querySelector('.modal')), label: document.querySelector('.modal [data-confirm]')?.textContent, detail: document.querySelector('.modal .danger-copy')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+  check(confirm.open && confirm.label === '确认推送' && confirm.detail?.includes('[正式]') && confirm.focused, 'push confirm label + modal focus', confirm)
+  await click('.modal [data-confirm]'); await wait(270)
+  const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; return { toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null, title: document.querySelector('.drawer-title strong')?.textContent, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), text: d?.textContent?.replace(/\s+/g, ' ').slice(0, 160) } })()`)
+  check(pushTask.title === '任务状态与日志' && pushTask.hasRefresh && pushTask.toastShow && pushTask.toastAbove && pushTask.toastBottom <= pushTask.drawerTop + 1 && pushTask.toastTop >= 0, 'push task toast above drawer', pushTask)
+  await click('.drawer [data-refresh-task]'); await wait(270)
+  const done = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); return { snippet: text?.slice(-260), success: Boolean(text && text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)')), callout: [...(d?.querySelectorAll('.notice.success') || [])].some(n => n.textContent.includes('已推送')), noNoImage: !text?.includes('无镜像构建已完成') } })()`)
+  check(done.success && done.callout && done.noNoImage, 'push success callout without noImage hint', done)
+  await click('.drawer [data-close="drawer"]'); await wait(80)
+}
+async function runRuntimeRetryFlow() {
+  await load(360, 820, false)
+  await evalJs(`window.__runtimeFailures = 2; window.__requests = []; true`)
+  await click('.service.expanded .env-tab.env-dev'); await wait(320)
+  const pill = await evalJs(`({ text: document.querySelector('.health-pill')?.textContent, cls: document.querySelector('.health-pill')?.className, active: document.querySelector('.env-tab[aria-pressed="true"]')?.textContent, reqs: window.__requests.filter(r => r.name === 'hub.getAppRuntime').map(r => r.input) })`)
+  check(pill.text?.includes('异常 · 重试') && pill.cls?.includes('is-unhealthy'), 'runtime failure shows retry pill', pill)
+  await click('.health-pill'); await wait(300)
+  const firstDrawer = await evalJs(`({ error: document.querySelector('.drawer .notice.error')?.textContent?.replace(/\s+/g, ' '), retry: Boolean(document.querySelector('.drawer [data-reload-drawer="runtime"]')), pods: document.querySelectorAll('.drawer .pod-card').length, reqs: window.__requests.filter(r => r.name === 'hub.getAppRuntime').map(r => r.input) })`)
+  check(Boolean(firstDrawer.error) && firstDrawer.retry && firstDrawer.pods === 0, 'runtime drawer error offers retry', firstDrawer)
+  check(firstDrawer.reqs.some(r => r.forceRefresh === true), 'runtime drawer request forceRefresh', firstDrawer.reqs)
+  await click('.drawer [data-reload-drawer="runtime"]'); await wait(330)
+  const retried = await evalJs(`({ error: Boolean(document.querySelector('.drawer .notice.error')), pods: document.querySelectorAll('.drawer .pod-card').length, last: window.__requests.filter(r => r.name === 'hub.getAppRuntime').slice(-1)[0]?.input })`)
+  check(!retried.error && retried.pods === 2 && retried.last?.forceRefresh === true, 'runtime retry succeeds with forceRefresh', retried)
+  await click('.drawer [data-reload-drawer="runtime"]'); await wait(300)
+  const refreshed = await evalJs(`({ pods: document.querySelectorAll('.drawer .pod-card').length, last: window.__requests.filter(r => r.name === 'hub.getAppRuntime').slice(-1)[0]?.input })`)
+  check(refreshed.pods === 2 && refreshed.last?.forceRefresh === true, 'runtime drawer refresh uses forceRefresh', refreshed)
+  await click('.drawer [data-close="drawer"]'); await wait(80)
+}
+async function runUnsupportedDebugFlow() {
+  await load(360, 820, false)
+  const app = { appId: 'ffff000011112222333344445555666677778888', appName: 'sandbox-api-test', clusterId: 77, clusterName: '外部集群', teamId: 't1', teamName: 'Other', projectId: 'p', projectName: 'demo', envName: 'dev', envType: 'dev', displayName: 'dev', envCategory: 'test', appUrl: 'https://external.example.com/app', databases: [] }
+  await evalJs(`window.__extraApps = [${JSON.stringify(app)}]; window.__extraDetails = { '77:${app.appId}': { clusterName: '外部集群', databases: [] } }; true`)
+  await click('[data-action="refresh"]'); await wait(480)
+  await evalJs(`(() => { const el = document.querySelector('#search'); el.value = 'sandbox'; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`); await wait(200)
+  const found = await evalJs(`({ cards: document.querySelectorAll('.service').length, collapsed: document.querySelectorAll('.service.collapsed .collapsed-service[data-service="sandbox-api"]').length, expanded: document.querySelectorAll('.service.expanded').length })`)
+  check(found.cards === 1 && found.collapsed === 1 && found.expanded === 0, 'unsupported app grouped collapsed', found)
+  await click('.service.collapsed .collapsed-service'); await wait(220)
+  await click('.selected-env-body [data-menu]'); await wait(110)
+  const menu = await evalJs(`(() => { const btn = document.querySelector('.popover [data-drawer="debug"]'); return { exists: Boolean(btn), disabled: btn?.disabled, title: btn?.title, text: btn?.textContent?.trim() } })()`)
+  check(menu.exists && menu.disabled && /仅内网/.test(menu.title || '') && menu.text.includes('当前环境不支持'), 'unsupported local debug menu disabled with reason', menu)
+  await evalJs(`(() => { const btn = document.querySelector('.popover [data-drawer="debug"]'); btn.disabled = false; btn.click(); return true })()`); await wait(180)
+  const drawer = await evalJs(`({ title: document.querySelector('.drawer-title strong')?.textContent, text: document.querySelector('.drawer')?.textContent?.replace(/\s+/g, ' ') })`)
+  check(drawer.title === '本地调试' && drawer.text?.includes('当前环境不支持本地调试'), 'unsupported local debug drawer notice', drawer)
+  await click('.drawer [data-close="drawer"]'); await wait(80)
+}
+async function runMultiProFlow() {
+  await load(360, 820, false)
+  const base = { appName: 'demo-cloud-schedule-server-pro', clusterId: 102, clusterName: '集群B', teamId: 't', teamName: 'Demo-Team', projectId: 'p', projectName: 'demo', envName: 'pro', envType: 'pro', displayName: 'PRO', envCategory: 'prod', appUrl: 'http://ccloud.cvte.com/project/apps?appid=x', databases: [] }
+  const a = { ...base, appId: 'aaa2010000000000000000000000000000000001', clusterId: 102 }
+  const b = { ...base, appId: 'bbb2020000000000000000000000000000000002', clusterId: 103 }
+  await evalJs(`window.__extraApps = [${JSON.stringify(a)}, ${JSON.stringify(b)}]; window.__extraDetails = { '102:${a.appId}': { clusterName: '集群B', databases: [] }, '103:${b.appId}': { clusterName: '集群B', databases: [] } }; true`)
+  await click('[data-action="refresh"]'); await wait(480)
+  const labels = await evalJs(`(() => { const card = document.querySelector('.service.expanded'); return { title: card?.querySelector('.service-title-button')?.textContent, tabs: [...(card?.querySelectorAll('.env-tab') || [])].map(el => el.textContent.trim()) } })()`)
+  const proLabels = (labels.tabs || []).filter(t => t.startsWith('PRO'))
+  check(labels.title?.includes('demo-cloud-schedule-server') && proLabels.length === 3 && proLabels.includes('PRO · 阿里云新集群') && proLabels.includes('PRO · 集群B') && proLabels.includes('PRO · #bbb202'), 'multi PRO labels disambiguated by cluster then appId', labels)
+}
+async function runPopoverFlipFlow() {
+  await load(360, 460, false)
+  await evalJs(`(() => { const cards = [...document.querySelectorAll('.service.collapsed .collapsed-service')]; const last = cards[cards.length - 1]; last.click(); return true })()`)
+  await wait(260)
+  await evalJs(`(() => { const c = document.getElementById('panel-content'); c.scrollTop = c.scrollHeight; return true })()`); await wait(150)
+  await evalJs(`document.querySelector('.selected-env-body [data-menu]').click(); true`); await wait(150)
+  const pop = await evalJs(`(() => { const el = document.querySelector('.popover'); if (!el) return null; const r = el.getBoundingClientRect(); return { up: el.classList.contains('is-up'), top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), innerH: window.innerHeight, innerW: window.innerWidth } })()`)
+  check(Boolean(pop && pop.up && pop.top >= -1 && pop.bottom <= pop.innerH + 1), 'popover flips up near bottom', pop)
+  await checkMeasure('popover-up')
+}
+async function runDraftPreservationFlow() {
+  await load(360, 820, false)
+  await click('[data-tab="builds"]'); await wait(460)
+  const tokens = await evalJs(`(() => { const req = window.__requests.filter(r => r.name === 'hub.loadAppDetails').slice(-1)[0]?.input || {}; return { requestToken: req.requestToken, projectPath: req.projectPath } })()`)
+  check(Boolean(tokens.requestToken && tokens.projectPath), 'draft setup token captured', tokens)
+  await evalJs(`(() => { const el = document.querySelector('#template-keyword'); el.value = 'bank-ui-draft'; el.dispatchEvent(new Event('input', { bubbles: true })); el.focus(); const c = document.getElementById('panel-content'); c.scrollTop = 160; return true })()`)
+  await wait(140)
+  const beforeBuild = await evalJs(`(() => { const c = document.getElementById('panel-content'); return { scrollTop: c.scrollTop, active: document.activeElement?.id, value: document.querySelector('#template-keyword')?.value } })()`)
+  check(beforeBuild.active === 'template-keyword' && beforeBuild.value === 'bank-ui-draft', 'draft setup focused input', beforeBuild)
+  await evalJs(`(() => { const base = window.__envelope.result.result.templateDetails['9003']; window.__emit('plugin:hub.buildTemplatesUpdated', { projectPath: ${JSON.stringify(tokens.projectPath)}, requestToken: ${JSON.stringify(tokens.requestToken)}, templateDetails: { '9003': { ...base, matchedAppName: 'demo-cloud-schedule-server-DRAFT-EVENT' } } }); return true })()`)
+  await wait(200)
+  const afterBuild = await evalJs(`(() => { const c = document.getElementById('panel-content'); const card = document.querySelector('.build-card[data-template-id="9003"]'); return { scrollTop: c.scrollTop, active: document.activeElement?.id, value: document.querySelector('#template-keyword')?.value, changed: Boolean(card?.textContent?.includes('DRAFT-EVENT')) } })()`)
+  check(afterBuild.changed, 'buildTemplatesUpdated re-renders changed content', afterBuild)
+  check(afterBuild.value === 'bank-ui-draft' && afterBuild.active === 'template-keyword' && Math.abs(afterBuild.scrollTop - beforeBuild.scrollTop) <= 2, 'buildTemplatesUpdated preserves draft/focus/scroll', { beforeBuild, afterBuild })
+  await click('[data-tab="services"]'); await wait(240)
+  await click('.selected-env-body [data-menu]'); await wait(100)
+  await click('.popover [data-drawer="databases"]'); await wait(220)
+  await click('.drawer [data-db-change]'); await wait(160)
+  const tokens2 = await evalJs(`(() => { const req = window.__requests.filter(r => r.name === 'hub.loadAppDetails').slice(-1)[0]?.input || {}; return { requestToken: req.requestToken, projectPath: req.projectPath } })()`)
+  await evalJs(`(() => { const ta = document.querySelector('.drawer [name="sql"]'); ta.value = 'ALTER TABLE demo ADD COLUMN draft_col INT'; ta.dispatchEvent(new Event('input', { bubbles: true })); ta.focus(); const d = document.querySelector('.drawer'); d.scrollTop = Math.min(90, Math.max(0, d.scrollHeight - d.clientHeight)); return true })()`)
+  await wait(340)
+  const beforeDb = await evalJs(`(() => { const d = document.querySelector('.drawer'); return { scrollTop: d.scrollTop, max: d.scrollHeight - d.clientHeight, active: document.activeElement?.name, value: document.querySelector('.drawer [name="sql"]')?.value, key: document.querySelector('.drawer form[data-form="db-change"]')?.dataset.key, target: document.querySelector('.drawer .kv')?.textContent } })()`)
+  check(beforeDb.active === 'sql' && String(beforeDb.value || '').includes('draft_col'), 'db-change draft setup', beforeDb)
+  await evalJs(`(() => { const key = ${JSON.stringify(beforeDb.key)}; const base = window.__envelope.result.result.details[key]; if (!base) return false; const updated = { ...base, databases: (base.databases || []).map(db => ({ ...db, identity: (db.identity || 'db') + '-draftv2' })) }; window.__emit('plugin:hub.detailsUpdated', { projectPath: ${JSON.stringify(tokens2.projectPath)}, requestToken: ${JSON.stringify(tokens2.requestToken)}, details: { [key]: updated } }); return true })()`)
+  await wait(200)
+  const afterDb = await evalJs(`(() => { const d = document.querySelector('.drawer'); return { scrollTop: d.scrollTop, active: document.activeElement?.name, value: document.querySelector('.drawer [name="sql"]')?.value, text: d?.textContent?.replace(/\s+/g, ' '), target: document.querySelector('.drawer .kv')?.textContent } })()`)
+  check(String(afterDb.text || '').includes('draftv2'), 'detailsUpdated re-renders drawer content', afterDb)
+  check(afterDb.value === beforeDb.value && afterDb.active === 'sql' && Math.abs(afterDb.scrollTop - beforeDb.scrollTop) <= 2, 'detailsUpdated preserves drawer draft/focus/scroll', { beforeDb, afterDb })
+  await click('.drawer [data-close="drawer"]'); await wait(80)
+}
+async function runLightExtras() {
+  await load(360, 820, false)
+  // confirm busy/disabled + modal focus trap
+  await click('.deploy-button'); await wait(280)
+  await evalJs(`window.__hangMutation = 'hub.deployApp'; window.__hangCalls = 0; window.__mutations = []; true`)
+  await evalJs(`document.querySelector('.drawer form[data-form="deploy"]').requestSubmit(); true`); await wait(120)
+  const confirmOpen = await evalJs(`({ open: Boolean(document.querySelector('.modal')), label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+  check(confirmOpen.open && confirmOpen.label === '确认发布' && confirmOpen.focused, 'modal opens with focus inside', confirmOpen)
+  const modalTrap = await evalJs(`(() => { const modal = document.querySelector('.modal'); const items = [...modal.querySelectorAll('button:not(:disabled)')]; const last = items[items.length - 1]; last.focus(); last.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })); return { count: items.length, wrapped: document.activeElement === items[0], firstText: items[0]?.textContent?.trim() } })()`)
+  check(modalTrap.count >= 2 && modalTrap.wrapped, 'modal tab trap wraps', modalTrap)
+  await evalJs(`document.querySelector('.modal [data-confirm]').click(); true`); await wait(60)
+  await evalJs(`document.querySelector('.modal [data-confirm]')?.click(); true`); await wait(120)
+  const busy = await evalJs(`({ calls: window.__hangCalls || 0, modalOpen: Boolean(document.querySelector('.modal')), confirmDisabled: document.querySelector('.modal [data-confirm]')?.disabled, confirmText: document.querySelector('.modal [data-confirm]')?.textContent, cancelDisabled: document.querySelector('.modal [data-close="modal"]')?.disabled, mutations: window.__mutations.filter(m => m.name === 'hub.deployApp').length })`)
+  check(busy.calls === 1 && busy.modalOpen && busy.confirmDisabled && busy.confirmText === '处理中…' && busy.cancelDisabled && busy.mutations === 1, 'confirm modal busy disables actions', busy)
+  await evalJs(`window.__resolveHang && window.__resolveHang(); true`); await wait(280)
+  const afterBusy = await evalJs(`({ modalOpen: Boolean(document.querySelector('.modal')), polling: Boolean(document.querySelector('.drawer [data-stop-deploy-poll]')), notice: document.querySelector('.drawer .notice')?.textContent?.replace(/\s+/g, ' '), mutations: window.__mutations.filter(m => m.name === 'hub.deployApp').length })`)
+  check(!afterBusy.modalOpen && afterBusy.polling && afterBusy.notice?.includes('滚动更新轮询中') && afterBusy.mutations === 1, 'confirm completes and starts deploy polling', afterBusy)
+  await evalJs(`window.__hangMutation = ''; true`)
+  await click('.drawer [data-close="drawer"]'); await wait(90)
+  // build tag normalization + session build star
+  await evalJs(`window.__setTemplateImage(9003, { imageTag: ':20261229.1', fullImageRef: 'registry.example/demo-service::20261229.1' }); true`)
+  await click('[data-action="refresh"]'); await wait(520)
+  await click('[data-tab="builds"]'); await wait(480)
+  const buildFix = await evalJs(`(() => { const card = document.querySelector('.build-card[data-template-id="9003"]'); if (!card) return null; return { tag: card.querySelector('.image-tag')?.textContent, full: card.querySelector('.image-full')?.textContent, copies: [...card.querySelectorAll('[data-copy]')].map(e => ({ text: e.textContent.trim(), value: e.dataset.copy })) } })()`)
+  check(buildFix && buildFix.tag === '20261229.1' && buildFix.full === 'registry.example/demo-service:20261229.1', 'build tag/full ref colon cleanup', buildFix)
+  check(buildFix?.copies.some(c => c.text === '复制 Tag' && c.value === '20261229.1') && buildFix?.copies.some(c => c.text === '复制镜像' && c.value === 'registry.example/demo-service:20261229.1'), 'build copy actions use normalized values', buildFix)
+  await click('.build-card[data-template-id="9003"] [data-build]'); await wait(170)
+  const buildModal = await evalJs(`({ branch: document.querySelector('.modal [name="buildBranch"]')?.value, defaultText: document.querySelector('.modal .branch-default-row')?.textContent?.trim(), defaultBtn: document.querySelector('.modal [data-build-default-branch]')?.dataset.buildDefaultBranch, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+  check(buildModal.branch === 'test' && buildModal.defaultBtn === 'test' && buildModal.defaultText?.includes('test') && buildModal.focused, 'build modal defaults to template branch', buildModal)
+  await click('.modal [data-close="modal"]'); await wait(100)
+  // toast hides on tab switch
+  await click('.build-card[data-template-id="9003"] .copy-full'); await wait(130)
+  const toastShown = await evalJs(`({ show: document.getElementById('toast').classList.contains('show'), text: document.getElementById('toast').textContent })`)
+  await click('[data-tab="services"]'); await wait(110)
+  const toastHidden = await evalJs(`({ show: document.getElementById('toast').classList.contains('show') })`)
+  check(toastShown.show && toastShown.text === '已复制到剪贴板' && !toastHidden.show, 'toast hides on tab switch', { toastShown, toastHidden })
+  // deploy drawer session build star
+  await wait(240)
+  await click('.deploy-button'); await wait(320)
+  const deployStar = await evalJs(`({ options: [...document.querySelectorAll('.drawer [name="imageTag"] option')].map(o => ({ value: o.value, text: o.textContent })) })`)
+  check(deployStar.options.some(o => o.value === '20261229.1' && o.text.includes('★ 本次构建 · 20261229.1')), 'deploy drawer offers session build star', deployStar)
+  await click('.drawer [data-close="drawer"]'); await wait(90)
+  // toast above drawer geometry
+  await click('.selected-env-body [data-menu]'); await wait(100)
+  await click('.popover [data-drawer="runtime"]'); await wait(320)
+  await click('.drawer .copy-row [data-copy]'); await wait(140)
+  const toastPos = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d.getBoundingClientRect(); return { show: t.classList.contains('show'), above: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: Math.round(dr.top) } })()`)
+  check(toastPos.show && toastPos.above && toastPos.toastBottom <= toastPos.drawerTop + 1 && toastPos.toastTop >= 0, 'toast stays above drawer', toastPos)
+  await click('.drawer [data-close="drawer"]'); await wait(90)
+  const afterClose = await evalJs(`({ show: document.getElementById('toast').classList.contains('show') })`)
+  check(!afterClose.show, 'toast hidden on drawer close', afterClose)
+}
+async function runQuick() {
+  consoleErrors = []
+  await load(360, 820, false)
+  await checkMeasure('services quick')
+  const info = await evalJs(`(() => {
+    const probe = v => { const d = document.createElement('div'); d.style.color = 'var(' + v + ')'; document.body.appendChild(d); const c = getComputedStyle(d).color; d.remove(); return c }
+    const parse = c => { if (c.startsWith('color(')) { const m = (c.match(/[\\d.]+/g) || []).map(Number); return [m[0] * 255, m[1] * 255, m[2] * 255] } return (c.match(/[\\d.]+/g) || []).map(Number).slice(0, 3) }
+    const lum = ([r,g,b]) => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }; return 0.2126*f(r) + 0.7152*f(g) + 0.0722*f(b) }
+    const ratio = (a, b) => { const la = lum(parse(a)), lb = lum(parse(b)); return +((Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05)).toFixed(2) }
+    const card = probe('--orca-card'), bg = probe('--orca-background')
+    return {
+      expanded: document.querySelectorAll('.service.expanded').length, collapsed: document.querySelectorAll('.service.collapsed').length,
+      contrast: { success: ratio(probe('--hub-success'), card), warn: ratio(probe('--hub-warn'), card), dev: ratio(probe('--hub-dev'), card), fat: ratio(probe('--hub-fat'), card), danger: ratio(probe('--orca-destructive'), card), log: ratio(probe('--hub-log-fg'), probe('--hub-log-bg')), fgBg: ratio(probe('--orca-foreground'), bg) },
+      ariaLives: [...document.querySelectorAll('[aria-live]')].map(el => el.id || el.tagName),
+      tabControls: [...document.querySelectorAll('.tabs [role="tab"]')].map(t => t.getAttribute('aria-controls')),
+      db: document.querySelector('.db-summary code')?.textContent
+    }
+  })()`)
+  check(info.expanded === 1 && info.collapsed === 4, 'quick services expanded', info)
+  for (const [k, v] of Object.entries(info.contrast)) check(v >= 4.5, `quick contrast ${k}`, { ratio: v, all: info.contrast })
+  check(info.ariaLives.length === 1 && info.ariaLives[0] === 'toast' && info.tabControls.every(c => c === 'panel-content'), 'quick aria wiring', info)
+  check(String(info.db || '').includes(':3472/demo_app_db'), 'quick db target', info)
+  await runTypographyChecks('quick', 360, false)
+  await runThemeCheck('quick', false)
+  await runStorageChecks('quick', 360, false)
+  await runPushSuccessFlow()
+  await runRuntimeRetryFlow()
+  await runLightExtras()
+}
+
+if (quick) {
+  await runQuick()
+} else {
+for (const dark of [false, true]) {
+  for (const width of [360, 300]) {
+    const tag = `${dark ? 'dark' : 'light'}-${width}`
+    consoleErrors = []
+    await load(width, 820, dark)
+    // services
+    await checkMeasure(`services ${tag}`)
+    const serviceInfo = await evalJs(`(() => {
+      const bodyStyle = getComputedStyle(document.body)
+      const rootStyle = getComputedStyle(document.documentElement)
+      const sans = rootStyle.getPropertyValue('--orca-font-sans').trim()
+      const mono = rootStyle.getPropertyValue('--orca-font-mono').trim()
+      const logEl = document.querySelector('.log')
+      const probe = v => { const d = document.createElement('div'); d.style.color = 'var(' + v + ')'; document.body.appendChild(d); const c = getComputedStyle(d).color; d.remove(); return c }
+      const rootEl = document.documentElement
+      rootEl.style.setProperty('--orca-font-sans', '"InjectedSans"')
+      rootEl.style.setProperty('--orca-font-mono', '"InjectedMono"')
+      const bodyUsesSans = getComputedStyle(document.body).fontFamily.includes('InjectedSans')
+      const probeMono = document.createElement('div'); probeMono.className = 'log'; document.body.appendChild(probeMono)
+      const monoUsesMono = getComputedStyle(probeMono).fontFamily.includes('InjectedMono'); probeMono.remove()
+      rootEl.style.removeProperty('--orca-font-sans'); rootEl.style.removeProperty('--orca-font-mono')
+      const parse = c => { if (c.startsWith('color(')) { const m = (c.match(/[\\d.]+/g) || []).map(Number); return [m[0] * 255, m[1] * 255, m[2] * 255] } return (c.match(/[\\d.]+/g) || []).map(Number).slice(0, 3) }
+      const lum = ([r,g,b]) => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }; return 0.2126*f(r) + 0.7152*f(g) + 0.0722*f(b) }
+      const ratio = (a, b) => { const la = lum(parse(a)), lb = lum(parse(b)); return +((Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05)).toFixed(2) }
+      const bg = probe('--orca-background'), fg = probe('--orca-foreground'), card = probe('--orca-card'), muted = probe('--orca-muted-foreground'), primary = probe('--orca-primary'), destructive = probe('--orca-destructive'), success = probe('--hub-success'), warn = probe('--hub-warn'), dev = probe('--hub-dev'), fat = probe('--hub-fat'), logFg = probe('--hub-log-fg'), logBg = probe('--hub-log-bg'), pop = probe('--orca-popover')
+      const health = document.querySelector('.health-pill')
+      const tabs = [...document.querySelectorAll('.tabs [role="tab"]')]
+      const panel = document.getElementById('panel-content')
+      return {
+        fontSynced: bodyUsesSans && monoUsesMono, monoVar: mono.length > 0,
+        bodyFont: bodyStyle.fontFamily.slice(0, 40), sans: sans.slice(0, 40),
+        expandedCount: document.querySelectorAll('.service.expanded').length,
+        collapsedCount: document.querySelectorAll('.service.collapsed').length,
+        envTabs: document.querySelectorAll('.env-tab').length,
+        healthText: health?.textContent?.trim(), healthClass: health?.className,
+        dbText: document.querySelector('.db-summary')?.textContent?.replace(/\\s+/g, ' ').trim(),
+        deployDisabled: Boolean(document.querySelector('.deploy-button')?.disabled),
+        repoCard: Boolean(document.querySelector('.repo-card')), repoActions: document.querySelectorAll('.repo-actions .button').length, apolloButtons: document.querySelectorAll('.apollo-strip button').length,
+        contrast: { fgBg: ratio(fg,bg), cardFg: ratio(fg,card), mutedBg: ratio(muted,bg), primaryBg: ratio(primary,bg), destructiveBg: ratio(destructive,bg), successCard: ratio(success,card), warnCard: ratio(warn,card), devCard: ratio(dev,card), fatCard: ratio(fat,card), dangerCard: ratio(destructive,card), logFgBg: ratio(logFg,logBg), fgPop: ratio(fg,pop) },
+        cssSuccess: getComputedStyle(document.documentElement).getPropertyValue('--hub-success').trim().slice(0, 30),
+        tabControls: tabs.map(t => (t.id || '') + ':' + t.getAttribute('aria-controls')),
+        panelRole: panel?.getAttribute('role'), panelLabelledby: panel?.getAttribute('aria-labelledby'),
+        ariaLives: [...document.querySelectorAll('[aria-live]')].map(el => el.id || el.tagName),
+        scale: rootStyle.getPropertyValue('--hub-font-scale').trim(), bodySize: bodyStyle.fontSize
+      }
+    })()`)
+    check(serviceInfo.fontSynced, `font synced ${tag}`, serviceInfo)
+    check(serviceInfo.apolloButtons === 1, `single shared Apollo ${tag}`, { apolloButtons: serviceInfo.apolloButtons })
+    check(serviceInfo.expandedCount === 1 && serviceInfo.collapsedCount >= 3, `one expanded service ${tag}`, serviceInfo)
+    check(serviceInfo.tabControls.length === 2 && serviceInfo.tabControls.every(t => t.endsWith(':panel-content')), `tabs aria-controls ${tag}`, serviceInfo.tabControls)
+    check(serviceInfo.panelRole === 'tabpanel' && serviceInfo.panelLabelledby === 'tab-services', `panel tabpanel semantics ${tag}`, { role: serviceInfo.panelRole, labelledby: serviceInfo.panelLabelledby })
+    check(serviceInfo.ariaLives.length === 1 && serviceInfo.ariaLives[0] === 'toast', `aria-live only toast ${tag}`, serviceInfo.ariaLives)
+    check(serviceInfo.scale === '1' && Math.abs(parseFloat(serviceInfo.bodySize) - 13) < 0.05, `default font scale ${tag}`, { scale: serviceInfo.scale, bodySize: serviceInfo.bodySize })
+    check(serviceInfo.healthText?.includes('/2'), `health counts ${tag}`, serviceInfo)
+    check(String(serviceInfo.dbText || '').includes('demo-test-mysql-master-3472.db.example.invalid:3472/demo_app_db'), `db target ${tag}`, serviceInfo)
+    for (const [k, v] of Object.entries(serviceInfo.contrast)) check(v >= 4.5, `contrast ${k} ${tag}`, { ratio: v, all: serviceInfo.contrast })
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`services-${tag}`)
+    await click('.service.expanded .service-title-button'); await wait(140)
+    const collapsedState = await evalJs(`({ expanded: document.querySelectorAll('.service.expanded').length, collapsed: document.querySelectorAll('.service.collapsed').length })`)
+    check(collapsedState.expanded === 0 && collapsedState.collapsed === 5, `first service collapsible ${tag}`, collapsedState)
+    await click('.service.collapsed .collapsed-service'); await wait(200)
+    const reExpanded = await evalJs(`({ expanded: document.querySelectorAll('.service.expanded').length, title: document.querySelector('.service.expanded .service-title-button')?.textContent, tabs: document.querySelectorAll('.service.expanded .env-tab').length })`)
+    check(reExpanded.expanded === 1 && reExpanded.title?.includes('demo-cloud-schedule-server') && reExpanded.tabs >= 4, `first service re-expands ${tag}`, reExpanded)
+    // switch active env to fatone? click second env-fat? check active env triggers runtime
+    const envSwitch = await evalJs(`(() => { const tabs = [...document.querySelectorAll('.env-tabs .env-tab')]; const target = tabs.find(t => t.textContent.includes('FATONE')) || tabs[1]; target.click(); return { clicked: target.textContent, before: target.getAttribute('aria-pressed') } })()`)
+    await wait(240)
+    const afterSwitch = await evalJs(`({ active: document.querySelector('.env-tab[aria-pressed="true"]')?.textContent, key: document.querySelector('.env-card')?.dataset.appKey })`)
+    check(afterSwitch.active && afterSwitch.active.includes('FATONE'), `active env switch ${tag}`, { envSwitch, afterSwitch })
+    await click('.env-tabs .env-tab.env-fat')
+    await wait(180)
+    // menu
+    await click('.selected-env-body [data-menu]')
+    await wait(100)
+    const menuInfo = await evalJs(`({ groups: [...document.querySelectorAll('.popover-group-title')].map(e => e.textContent), items: [...document.querySelectorAll('.popover [role="menuitem"]')].map(e => ({ text: e.textContent.trim(), disabled: e.disabled })), hasDeployInMenu: Boolean(document.querySelector('.popover [data-drawer="deploy"]')) })`)
+    check(menuInfo.groups.join(',') === '入口,运维,变更', `menu groups ${tag}`, menuInfo)
+    check(menuInfo.items.some(i => i.text.includes('应用日志')), `menu app logs ${tag}`, menuInfo)
+    check(menuInfo.items.some(i => i.text.includes('推送镜像') && !i.disabled), `menu push enabled ${tag}`, menuInfo)
+    check(!menuInfo.hasDeployInMenu && menuInfo.items.filter(i => i.text.includes('发布')).length === 0, `no duplicate deploy in menu ${tag}`, menuInfo)
+    await checkMeasure(`menu ${tag}`)
+    if (tag === 'light-360') await capture(`menu-${tag}`)
+    // drawers via menu
+    for (const [type, label] of [['databases', 'databases'], ['routes', 'routes'], ['push', 'push'], ['debug', 'debug'], ['runtime', 'runtime'], ['versions', 'versions'], ['canary', 'canary']]) {
+      if (!(await evalJs(`Boolean(document.querySelector('.popover [data-drawer="${type}"]'))`))) {
+        await click('.selected-env-body [data-menu]'); await wait(80)
+      }
+      await click(`.popover [data-drawer="${type}"]`)
+      await wait(300)
+      const m = await checkMeasure(`drawer-${type} ${tag}`)
+      const info = await evalJs(`({
+        title: document.querySelector('.drawer-title strong')?.textContent,
+        loading: Boolean(document.querySelector('.drawer .skeleton')),
+        error: document.querySelector('.drawer .notice.error')?.textContent?.trim().slice(0,80),
+        text: document.querySelector('.drawer')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 120)
+      })`)
+      check(info.title && !info.loading && !info.error, `drawer ${type} loaded ${tag}`, info)
+      if (type === 'routes') check(await evalJs(`Boolean(document.querySelector('.drawer [data-open]'))`), `routes open link ${tag}`)
+      if (type === 'debug') {
+        const dbg = await evalJs(`({ localAddr: document.querySelector('.drawer [name="localAddr"]')?.value, rules: document.querySelectorAll('.drawer .kv').length, enableBtns: document.querySelectorAll('.drawer [data-debug-enable]').length, disableBtns: document.querySelectorAll('.drawer [data-debug-disable]').length })`)
+        check(dbg.localAddr === '192.168.1.30:8080', `debug localAddr prefill ${tag}`, dbg)
+        check(dbg.rules === 2 && dbg.enableBtns === 1 && dbg.disableBtns === 1, `debug rules state ${tag}`, dbg)
+        await click('.drawer [data-debug-enable]'); await wait(100)
+        const modal = await evalJs(`({ open: Boolean(document.querySelector('.modal')), title: document.querySelector('.modal h2')?.textContent, detail: document.querySelector('.modal .danger-copy')?.textContent, label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+        check(modal.open && modal.title.includes('启用本地调试') && modal.label === '确认启用' && modal.focused, `debug enable confirm ${tag}`, modal)
+        await click('.modal [data-confirm]'); await wait(180)
+        const enabled = await evalJs(`({ enableBtns: document.querySelectorAll('.drawer [data-debug-enable]').length, disableBtns: document.querySelectorAll('.drawer [data-debug-disable]').length, mutations: window.__mutations.map(m => m.name) })`)
+        check(enabled.enableBtns === 0 && enabled.disableBtns === 2, `debug enable applied ${tag}`, enabled)
+        if (tag === 'light-360') await capture(`debug-${tag}`)
+      }
+      if (type === 'push') {
+        const push = await evalJs(`({ form: Boolean(document.querySelector('.drawer form[data-form="push"]')), options: [...document.querySelectorAll('.drawer [name="dstClusterId"] option')].map(o => o.textContent), tags: [...document.querySelectorAll('.drawer [name="imageTag"] option')].map(o => o.value), notice: document.querySelector('.drawer .notice')?.textContent })`)
+        check(push.form && push.options.some(o => o.includes('[正式] ccloud-pro')), `push targets ${tag}`, push)
+        check(push.tags.length >= 2, `push tag choices ${tag}`, push)
+        await evalJs(`(() => { const sel = document.querySelector('.drawer form[data-form="push"] [name="dstClusterId"]'); sel.value = '101'; document.querySelector('.drawer form[data-form="push"]').requestSubmit(); return true })()`); await wait(100)
+        const confirm = await evalJs(`({ open: Boolean(document.querySelector('.modal')), detail: document.querySelector('.modal .danger-copy')?.textContent, label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+        check(confirm.open && confirm.detail.includes('[正式]') && confirm.label === '确认推送' && confirm.focused, `push confirm ${tag}`, confirm)
+        await click('.modal [data-confirm]'); await wait(250)
+        const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; return { title: document.querySelector('.drawer-title strong')?.textContent, sub: document.querySelector('.drawer-title small')?.textContent, text: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 160), log: d?.querySelector('.log')?.textContent?.slice(0, 30), mutations: window.__mutations.filter(m => m.name === 'hub.pushAppImage').length, invalid: window.__invalidParams, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null } })()`)
+        check(pushTask.title === '任务状态与日志' && pushTask.text.includes('推送来源') && pushTask.log.includes('line1') && pushTask.hasRefresh, `push task drawer ${tag}`, pushTask)
+        check(pushTask.toastShow && pushTask.toastAbove && pushTask.toastBottom <= pushTask.drawerTop + 1 && pushTask.toastTop >= 0, `push toast above drawer ${tag}`, pushTask)
+        if (tag === 'light-360') await capture(`push-task-${tag}`)
+        await click('.drawer [data-refresh-task]'); await wait(260)
+        const pushDone = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); return { text, success: text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)'), callout: [...(d?.querySelectorAll('.notice.success') || [])].some(n => n.textContent.includes('已推送')), noNoImage: !text.includes('无镜像构建已完成'), hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')) } })()`)
+        check(pushDone.success && pushDone.callout && pushDone.noNoImage && pushDone.hasRefresh, `push success callout ${tag}`, pushDone)
+        if (tag === 'light-360') await capture(`push-done-${tag}`)
+        await click('.drawer [data-close="drawer"]'); await wait(80)
+        // gate
+        await evalJs(`window.__pushGate = true; true`)
+        await click('.selected-env-body [data-menu]'); await wait(80); await click('.popover [data-drawer="push"]'); await wait(250)
+        const gated = await evalJs(`({ text: document.querySelector('.drawer')?.textContent?.replace(/\\s+/g, ' ').slice(0, 180), hasForm: Boolean(document.querySelector('.drawer form[data-form="push"]')), configBtn: Boolean(document.querySelector('.drawer [data-open]')) })`)
+        check(gated.text.includes('镜像推送参数未配置，已拦截') && !gated.hasForm && gated.configBtn, `push gate ${tag}`, gated)
+        if (tag === 'light-360') await capture(`push-gated-${tag}`)
+        await evalJs(`window.__pushGate = false; true`)
+      }
+      if (type === 'runtime') {
+        const rt = await evalJs(`({ pods: document.querySelectorAll('.drawer .pod-card').length, links: document.querySelectorAll('.drawer .section .actions [data-open]').length, text: document.querySelector('.drawer').textContent.replace(/\\s+/g, ' ').slice(0, 200) })`)
+        check(rt.pods === 2 && rt.links >= 2, `runtime drawer content ${tag}`, rt)
+      }
+      if (type === 'databases') {
+        const dbs = await evalJs(`({ sections: document.querySelectorAll('.drawer .section').length, target: document.querySelector('.drawer .copy-row code')?.textContent, changeBtn: Boolean(document.querySelector('.drawer [data-db-change]')) })`)
+        check(dbs.sections >= 1 && dbs.target?.includes(':3472/demo_app_db') && dbs.changeBtn, `databases drawer ${tag}`, dbs)
+        if (tag === 'light-360' || tag === 'dark-300') await capture(`databases-${tag}`)
+      }
+      if (type === 'versions') {
+        const vs = await evalJs(`({ cards: document.querySelectorAll('.drawer .version-card').length, create: Boolean(document.querySelector('.drawer form[data-form="create-version"]')), traffic: Boolean(document.querySelector('.drawer form[data-form="traffic"]')), deployBtns: document.querySelectorAll('.drawer [data-version-deploy]').length })`)
+        check(vs.cards === 3 && vs.create && vs.traffic && vs.deployBtns === 3, `versions drawer ${tag}`, vs)
+      }
+      if (type === 'canary') {
+        const cy = await evalJs(`({ form: Boolean(document.querySelector('.drawer form[data-form="start-canary"]')), text: document.querySelector('.drawer').textContent.replace(/\\s+/g, ' ').slice(0, 100) })`)
+        check(cy.form, `canary drawer ${tag}`, cy)
+      }
+      if (type === 'debug' && tag === 'light-360') await capture(`debug-done-${tag}`)
+      await click('.drawer [data-close="drawer"]'); await wait(80)
+    }
+    // deploy drawer + polling + stop
+    await click('.deploy-button'); await wait(260)
+    await checkMeasure(`drawer-deploy ${tag}`)
+    const dep = await evalJs(`({ form: Boolean(document.querySelector('.drawer form[data-form="deploy"]')), versionText: document.querySelector('.drawer [name="appVersionId"]')?.selectedOptions?.[0]?.textContent, tagText: document.querySelector('.drawer [name="imageTag"]')?.selectedOptions?.[0]?.textContent, options: [...document.querySelectorAll('.drawer [name="imageTag"] option')].map(o => o.textContent) })`)
+    check(dep.form && dep.versionText?.includes('v2') && dep.tagText?.includes('20261228.1'), `deploy drawer ${tag}`, dep)
+    if (tag === 'light-360') await capture(`deploy-${tag}`)
+    await evalJs(`document.querySelector('.drawer form[data-form="deploy"]').requestSubmit(); true`); await wait(100)
+    const depConfirm = await evalJs(`({ open: Boolean(document.querySelector('.modal')), title: document.querySelector('.modal h2')?.textContent, detail: document.querySelector('.modal .danger-copy')?.textContent, label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+    check(depConfirm.open && depConfirm.title.includes('确认发布到非 PRO 环境') && depConfirm.label === '确认发布' && depConfirm.focused, `deploy confirm ${tag}`, depConfirm)
+    await click('.modal [data-confirm]'); await wait(180)
+    const depPoll = await evalJs(`({ open: Boolean(document.querySelector('.drawer form[data-form="deploy"]')), notice: document.querySelector('.drawer .notice')?.textContent?.replace(/\\s+/g, ' '), stop: Boolean(document.querySelector('.drawer [data-stop-deploy-poll]')), invalid: window.__invalidParams })`)
+    check(depPoll.open && depPoll.notice.includes('滚动更新轮询中') && depPoll.stop, `deploy polling notice ${tag}`, depPoll)
+    await click('.drawer [data-stop-deploy-poll]'); await wait(100)
+    const depStop = await evalJs(`({ stop: Boolean(document.querySelector('.drawer [data-stop-deploy-poll]')), text: document.querySelector('.drawer .notice')?.textContent?.replace(/\\s+/g, ' ') })`)
+    check(!depStop.stop && depStop.text.includes('已停止自动轮询'), `deploy stop polling ${tag}`, depStop)
+    await click('.drawer [data-close="drawer"]'); await wait(80)
+    // db-change drawer (fat)
+    await evalJs(`window.__mutations = []; window.__auditCalls = []; true`)
+    await click('.selected-env-body [data-menu]'); await wait(80); await click('.popover [data-drawer="databases"]'); await wait(200)
+    await click('.drawer [data-db-change]'); await wait(120)
+    await checkMeasure(`drawer-db-change ${tag}`)
+    const dbc0 = await evalJs(`({ title: document.querySelector('.drawer-title strong')?.textContent, auditDisabled: document.querySelector('.drawer [data-db-audit]')?.disabled, submitDisabled: document.querySelector('.drawer form[data-form="db-change"] button[type="submit"]')?.disabled, needDba: document.querySelector('.drawer [name="needDbaApproval"]')?.checked, verifyStep: Boolean(document.querySelector('.drawer [name="verifyStep"]')) })`)
+    check(dbc0.title === '数据库变更' && dbc0.auditDisabled && dbc0.submitDisabled && !dbc0.needDba && dbc0.verifyStep, `db-change initial ${tag}`, dbc0)
+    await evalJs(`(() => { const ta = document.querySelector('.drawer [name="sql"]'); ta.focus(); ta.value = 'CREATE INDEX idx_demo ON demo_table (name)'; ta.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+    await wait(320)
+    const dbc1 = await evalJs(`({ warning: document.querySelector('.drawer')?.textContent?.includes('检测到 CREATE INDEX 语句'), auditDisabled: document.querySelector('.drawer [data-db-audit]')?.disabled, focused: document.activeElement?.name, sql: document.querySelector('.drawer [name="sql"]')?.value })`)
+    check(dbc1.warning && !dbc1.auditDisabled && dbc1.focused === 'sql' && dbc1.sql.includes('CREATE INDEX'), `db-change create index warning + focus ${tag}`, dbc1)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`db-change-${tag}`)
+    await click('.drawer [data-db-audit]'); await wait(220)
+    const dbc2 = await evalJs(`({ auditCalls: window.__auditCalls.length, payload: window.__auditCalls[0], pass: document.querySelector('.drawer .notice.success')?.textContent?.replace(/\\s+/g,' ').trim().slice(0,80), submitDisabled: document.querySelector('.drawer form[data-form="db-change"] button[type="submit"]')?.disabled })`)
+    check(dbc2.auditCalls === 1 && dbc2.pass?.includes('SQL 预审通过') && dbc2.submitDisabled === false, `db-change audit pass ${tag}`, dbc2)
+    if (tag === 'light-360') await capture(`db-change-audited-${tag}`)
+    await evalJs(`document.querySelector('.drawer form[data-form="db-change"]').requestSubmit(); true`); await wait(100)
+    const dbc3 = await evalJs(`({ open: Boolean(document.querySelector('.modal')), title: document.querySelector('.modal h2')?.textContent, detail: document.querySelector('.modal .danger-copy')?.textContent, confirmDisabled: document.querySelector('.modal [data-confirm]')?.disabled, label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+    check(dbc3.open && dbc3.title.includes('确认创建数据库变更') && !dbc3.confirmDisabled && dbc3.label === '确认创建变更' && dbc3.focused, `db-change confirm ${tag}`, dbc3)
+    await click('.modal [data-confirm]'); await wait(260)
+    const dbc4 = await evalJs(`({ finalized: document.querySelector('.drawer')?.textContent?.includes('已提交，禁止重复提交'), submitDisabled: document.querySelector('.drawer form[data-form="db-change"] button[type="submit"]')?.disabled, taDisabled: document.querySelector('.drawer [name="sql"]')?.disabled, mutations: window.__mutations.filter(m => m.name === 'hub.startDatabaseChange').length, payload: window.__mutations.find(m => m.name === 'hub.startDatabaseChange')?.input, pipeline: document.querySelector('.drawer')?.textContent?.includes('#777') || document.querySelector('.drawer')?.textContent?.includes('流水线 #777') })`)
+    check(dbc4.finalized && dbc4.submitDisabled && dbc4.taDisabled && dbc4.mutations === 1 && dbc4.payload?.needDbaApproval === false && dbc4.payload?.confirmed === true, `db-change submitted + locked ${tag}`, dbc4)
+    await click('.drawer [data-db-status]'); await wait(220)
+    const dbc5 = await evalJs(`({ text: document.querySelector('.drawer')?.textContent?.replace(/\\s+/g,' ').slice(-240), hasPipeline: Boolean(document.querySelector('.drawer .version-card')) })`)
+    check(dbc5.hasPipeline && dbc5.text.includes('执行 SQL'), `db-change status check ${tag}`, dbc5)
+    if (tag === 'light-360') await capture(`db-change-done-${tag}`)
+    await click('.drawer [data-close="drawer"]'); await wait(80)
+    // builds tab
+    await evalJs(`window.__logCalls = 0; true`)
+    await click('[data-tab="builds"]'); await wait(420)
+    const builds = await evalJs(`({ cards: document.querySelectorAll('.build-card').length, collapsed: document.querySelectorAll('.build-log-box.is-collapsed').length, pre: document.querySelectorAll('.build-log').length, logCalls: window.__logCalls, tagText: [...document.querySelectorAll('.image-tag')].map(e => e.textContent), pushBtns: document.querySelectorAll('[data-push-template]').length, search: Boolean(document.querySelector('#template-keyword')), dots: document.querySelectorAll('.tabs .tab-dot').length, copyLabels: [...document.querySelectorAll('.build-card [data-copy]')].map(e => e.textContent.trim()), tagCopyLabels: [...document.querySelectorAll('.build-card .copy-full')].map(e => e.textContent.trim()), imageCopyLabels: [...document.querySelectorAll('.build-card .build-links [data-copy]')].map(e => e.textContent.trim()) })`)
+    check(builds.cards === 4 && builds.collapsed === 4 && builds.pre === 0 && builds.logCalls === 0 && builds.pushBtns >= 1, `builds collapsed lazy ${tag}`, builds)
+    check(builds.dots === 0, `build tab dot only for running ${tag}`, builds)
+    check(builds.tagText.length >= 4 && builds.tagText.every(t => t && !t.startsWith(':')), `build tags normalized ${tag}`, builds.tagText)
+    check(builds.tagCopyLabels.length >= 4 && builds.tagCopyLabels.every(t => t === '复制 Tag') && builds.imageCopyLabels.length >= 4 && builds.imageCopyLabels.every(t => t === '复制镜像') && !builds.copyLabels.includes('复制完整值'), `build copy labels consistent ${tag}`, builds)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`builds-${tag}`)
+    await click('[data-build-log]'); await wait(220)
+    const buildsOpen = await evalJs(`({ open: document.querySelectorAll('.build-log-box:not(.is-collapsed)').length, logCalls: window.__logCalls, logHasLine1: document.querySelector('.build-log')?.textContent?.includes('line1'), logMax: getComputedStyle(document.querySelector('.build-log')).maxHeight })`)
+    check(buildsOpen.open === 1 && buildsOpen.logCalls === 1 && buildsOpen.logHasLine1, `build log open ${tag}`, buildsOpen)
+    // template search
+    await evalJs(`(() => { const el = document.querySelector('#template-keyword'); el.value = 'core'; el.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('[data-action="search-templates"]').click(); return true })()`)
+    await wait(300)
+    const search = await evalJs(`({ cards: document.querySelectorAll('.build-card').length, extra: Boolean(document.querySelector('[data-template-id="9999"]')), lastSearch: window.__lastTemplateSearch, loadReq: window.__requests.filter(r => r.name === 'hub.loadBuildTemplates').slice(-1)[0]?.input, toast: document.getElementById('toast')?.textContent, err: document.querySelector('.content .meta')?.textContent })`)
+    check(search.extra && search.lastSearch?.keyword === 'core' && (search.loadReq?.extraTemplateIds || []).includes(9999), `template search merge ${tag}`, search)
+    await click('[data-build]'); await wait(140)
+    const modal = await evalJs(`({ open: Boolean(document.querySelector('.modal')), branch: document.querySelector('.modal [name="buildBranch"]')?.value, defaultText: document.querySelector('.modal .branch-default-row')?.textContent?.trim(), defaultBtn: document.querySelector('.modal [data-build-default-branch]')?.dataset.buildDefaultBranch, title: document.querySelector('.modal h2')?.textContent, options: document.querySelector('.modal [name="buildAppId"]')?.options?.length, listOptions: document.querySelectorAll('.modal .combo-option').length, incremental: document.querySelector('.modal [name="incremental"]')?.checked, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
+    check(modal.open && modal.branch === 'test' && modal.defaultBtn === 'test' && modal.defaultText?.includes('test') && modal.options >= 1 && modal.listOptions >= 1 && modal.focused, `build modal default branch ${tag}`, modal)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`build-modal-${tag}`)
+    await evalJs(`document.querySelector('.modal form[data-form="build"]').requestSubmit(); true`); await wait(220)
+    const buildSubmit = await evalJs(`({ closed: !document.querySelector('.modal'), lastTrigger: window.__lastTrigger, toast: document.getElementById('toast')?.textContent, invalid: window.__invalidParams, dot: document.querySelectorAll('.tabs .tab-dot').length })`)
+    check(buildSubmit.closed && buildSubmit.lastTrigger?.branch === modal.branch && buildSubmit.invalid === 0 && buildSubmit.dot === 1, `build submit ${tag}`, { buildSubmit, expectedBranch: modal.branch })
+    // focus trap + escape restore
+    await click('[data-tab="services"]'); await wait(200)
+    const focusTest = await evalJs(`(() => {
+      const trigger = document.querySelector('.selected-env-body [data-menu]') || document.querySelector('.health-pill')
+      trigger.focus(); trigger.click(); return true
+    })()`)
+    await wait(80)
+    await click('.popover [data-drawer="routes"]'); await wait(200)
+    const trap = await evalJs(`(() => {
+      const drawer = document.querySelector('.drawer')
+      const items = [...drawer.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')]
+      const last = items[items.length - 1]; last.focus()
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+      return { count: items.length, wrappedToFirst: document.activeElement === items[0], firstTag: document.activeElement?.tagName }
+    })()`)
+    check(trap.wrappedToFirst, `focus trap wrap ${tag}`, trap)
+    await evalJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`); await wait(120)
+    const esc = await evalJs(`({ drawerClosed: !document.querySelector('.drawer'), active: document.activeElement?.getAttribute('data-menu') !== null || document.activeElement?.className })`)
+    check(esc.drawerClosed, `escape closes drawer ${tag}`, esc)
+    if (tag === 'light-360') {
+      // focus return to trigger after open/close via real focus
+      const restored = await evalJs(`(() => {
+        const trigger = document.querySelector('.selected-env-body [data-menu]')
+        trigger.focus(); trigger.click(); return Boolean(document.querySelector('.popover'))
+      })()`)
+      await wait(80)
+      await click('.popover [data-drawer="routes"]'); await wait(180)
+      await evalJs(`document.querySelector('.drawer [data-close="drawer"]').focus(); document.querySelector('.drawer [data-close="drawer"]').click(); true`); await wait(120)
+      const activeAfter = await evalJs(`({ menuBtnFocused: document.activeElement?.hasAttribute('data-menu'), cls: document.activeElement?.className })`)
+      check(restored && activeAfter.menuBtnFocused, `focus restored to trigger`, activeAfter)
+    }
+    // PRO env state
+    await click('.env-tabs .env-tab.env-pro'); await wait(260)
+    const pro = await evalJs(`({
+      active: document.querySelector('.env-tab[aria-pressed="true"]')?.textContent,
+      deployDisabled: Boolean(document.querySelector('.deploy-button')?.disabled),
+      deployText: document.querySelector('.deploy-button')?.textContent,
+      dbText: document.querySelector('.db-summary')?.textContent?.replace(/\\s+/g, ' ').trim(),
+      consoleDisabled: Boolean(document.querySelector('.hero-button.primary')?.disabled)
+    })`)
+    check(pro.deployDisabled && pro.deployText.includes('PRO 禁止发布'), `pro deploy disabled ${tag}`, pro)
+    check(String(pro.dbText || '').includes('demo-pro-polardb-rwsplit.rds.example.invalid:3306/demo_app_db'), `pro db summary ${tag}`, pro)
+    await click('.selected-env-body [data-menu]'); await wait(90)
+    const proMenu = await evalJs(`({ items: [...document.querySelectorAll('.popover [role="menuitem"]')].map(e => ({ t: e.textContent.trim(), d: e.disabled })), debug: document.querySelector('.popover [data-drawer="debug"]')?.disabled, push: document.querySelector('.popover [data-drawer="push"]')?.disabled, canary: document.querySelector('.popover [data-drawer="canary"]')?.textContent.trim(), versions: Boolean(document.querySelector('.popover [data-drawer="versions"]')) })`)
+    check(proMenu.debug && proMenu.push && proMenu.canary.includes('只读') && proMenu.versions, `pro menu blocks ${tag}`, proMenu)
+    await checkMeasure(`pro-menu ${tag}`)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`pro-menu-${tag}`)
+    await click('.popover [data-drawer="versions"]'); await wait(220)
+    const proVersions = await evalJs(`({ notice: document.querySelector('.drawer .notice strong')?.textContent, allDisabled: [...document.querySelectorAll('.drawer [data-version-delete], .drawer [data-version-deploy], .drawer form[data-form="create-version"] button[type="submit"], .drawer form[data-form="traffic"] button[type="submit"]')].every(b => b.disabled), count: document.querySelectorAll('.drawer .version-card').length })`)
+    check(proVersions.notice?.includes('PRO 环境只读') && proVersions.allDisabled, `pro versions readonly ${tag}`, proVersions)
+    await checkMeasure(`pro-versions ${tag}`)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`pro-versions-${tag}`)
+    await click('.drawer [data-close="drawer"]'); await wait(80)
+    // PRO db-change
+    await click('.selected-env-body [data-menu]'); await wait(80); await click('.popover [data-drawer="databases"]'); await wait(180)
+    const proDbList = await evalJs(`({ sections: document.querySelectorAll('.drawer .section').length, changeBtns: document.querySelectorAll('.drawer [data-db-change]').length, studioBtns: document.querySelectorAll('.drawer [data-db-studio]').length, more: document.querySelectorAll('.drawer details.db-more').length, moreOpen: document.querySelector('.drawer details.db-more')?.open, moreSummary: document.querySelector('.drawer details.db-more > summary')?.textContent?.trim(), firstTitle: document.querySelector('.drawer .section .section-title')?.textContent, firstTarget: document.querySelector('.drawer .section .copy-row code')?.textContent, restTitle: document.querySelector('.drawer details.db-more .section-title')?.textContent, restTarget: document.querySelector('.drawer details.db-more .copy-row code')?.textContent })`)
+    check(proDbList.sections === 2 && proDbList.changeBtns === 1 && proDbList.studioBtns === 1, `pro databases list ${tag}`, proDbList)
+    check(proDbList.more === 1 && proDbList.moreOpen === false && proDbList.moreSummary === '其余数据库/缓存（1）', `pro databases rest collapsed ${tag}`, proDbList)
+    check(String(proDbList.firstTitle || '').includes('PolarDB') && String(proDbList.firstTarget || '').includes(':3306/demo_app_db'), `pro databases sql first ${tag}`, proDbList)
+    check(String(proDbList.restTitle || '').includes('Redis') && proDbList.restTarget === 'demo-redis-cluster-1.cache.example.invalid' && !String(proDbList.restTarget).includes('/'), `redis target host without slash ${tag}`, proDbList)
+    await click('.drawer [data-db-change]'); await wait(120)
+    const proDbc = await evalJs(`({ proNotice: document.querySelector('.drawer')?.textContent?.includes('PRO 环境数据库变更（高危）'), dbaChecked: document.querySelector('.drawer [name="needDbaApproval"]')?.checked, dbaDisabled: document.querySelector('.drawer [name="needDbaApproval"]')?.disabled, target: document.querySelector('.drawer .kv')?.textContent?.replace(/\\s+/g,' ').slice(0,120) })`)
+    check(proDbc.proNotice && proDbc.dbaChecked && proDbc.dbaDisabled, `pro db-change forced DBA ${tag}`, proDbc)
+    await checkMeasure(`pro-db-change ${tag}`)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`pro-db-change-${tag}`)
+    await evalJs(`(() => { const ta = document.querySelector('.drawer [name="sql"]'); ta.value = 'ALTER TABLE t ADD COLUMN c INT'; ta.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+    await wait(260)
+    await click('.drawer [data-db-audit]'); await wait(200)
+    const proAudit = await evalJs(`({ payload: window.__auditCalls.slice(-1)[0], pass: document.querySelector('.drawer .notice.success')?.textContent?.includes('SQL 预审通过') })`)
+    check(proAudit.payload?.needDbaApproval === true && proAudit.pass, `pro db-change audit payload DBA true ${tag}`, proAudit)
+    await click('.drawer [data-close="drawer"]'); await wait(80)
+    // PRO canary readonly
+    await click('.selected-env-body [data-menu]'); await wait(80)
+    await evalJs(`window.__canaryMode = 'active'; true`)
+    await click('.popover [data-drawer="canary"]'); await wait(260)
+    const proCanary = await evalJs(`({ notice: document.querySelector('.drawer .notice strong')?.textContent, controls: document.querySelectorAll('.drawer [data-canary-control]').length, allDisabled: [...document.querySelectorAll('.drawer [data-canary-control]')].every(b => b.disabled), hasCreate: Boolean(document.querySelector('.drawer form[data-form="start-canary"]')), executions: document.querySelectorAll('.drawer .execution-card').length })`)
+    check(proCanary.notice?.includes('PRO 环境只读') && proCanary.controls === 4 && proCanary.allDisabled && !proCanary.hasCreate && proCanary.executions === 2, `pro canary readonly ${tag}`, proCanary)
+    await checkMeasure(`pro-canary ${tag}`)
+    await click('.drawer [data-close="drawer"]'); await wait(70)
+    await runAdditional(tag, width, dark)
+    check(consoleErrors.length === 0, `no console errors ${tag}`, consoleErrors)
+    console.log(`DONE ${tag} :: passes=${passes.length} failures=${failures.length}`)
+  }
+}
+
+// Additional light-360 flows
+await runLightExtras()
+await runRuntimeRetryFlow()
+await runUnsupportedDebugFlow()
+await runMultiProFlow()
+await runPopoverFlipFlow()
+await runDraftPreservationFlow()
+
+// Onboarding & flow extras at light 360
+consoleErrors = []
+await load(360, 820, false, 'missing')
+await checkMeasure('onboarding missing')
+const missing = await evalJs(`({ notice: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 240), initBtn: Boolean(document.querySelector('[data-action="init-config"]')), initDisabled: document.querySelector('[data-action="init-config"]')?.disabled, copyRemote: Boolean(document.getElementById('app').innerHTML.includes('git@gitlab.gz.cvte.cn')), recheck: Boolean(document.querySelector('[data-action="env-recheck"]')) })`)
+check(missing.notice?.includes('当前项目缺少 .ccloud.yml') && missing.initBtn && !missing.initDisabled && missing.copyRemote, 'missing config notice', missing)
+if (!consoleErrors.length) check(true, 'missing no console errors')
+await capture('onboarding-missing')
+await click('[data-action="init-config"]'); await wait(200)
+check(await evalJs(`window.__requests.some(r => r.name === 'hub.initCcloudConfig') && document.getElementById('toast').textContent.includes('.ccloud.yml')`), 'init config triggers rpc', await evalJs(`({ req: window.__requests.filter(r=>r.name==='hub.initCcloudConfig'), toast: document.getElementById('toast').textContent })`))
+await load(360, 820, false, 'cli-missing')
+const cliMissing = await evalJs(`({ text: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 300), npm: document.body.textContent.includes('npm install -g @cvte/ccloud-cli'), pnpm: document.body.textContent.includes('pnpm add -g @cvte/ccloud-cli') })`)
+check(cliMissing.text?.includes('未检测到 ccloud-cli') && cliMissing.npm && cliMissing.pnpm, 'cli missing notice', cliMissing)
+await capture('onboarding-cli-missing')
+await click('[data-action="env-recheck"]'); await wait(220)
+check(await evalJs(`window.__requests.some(r => r.name === 'hub.checkEnvironment')`), 'env recheck rpc')
+await load(360, 820, false, 'auth')
+const auth = await evalJs(`({ text: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 240), login: document.body.textContent.includes('ccloud-cli auth login'), initDisabled: document.querySelector('[data-action="init-config"]')?.disabled })`)
+check(auth.text?.includes('ccloud-cli 未登录') && auth.login, 'cli auth notice', auth)
+await load(360, 820, false, 'empty')
+const empty = await evalJs(`({ text: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 200), initBtn: Boolean(document.querySelector('[data-action="init-config"]')), emptyContent: document.querySelector('.empty')?.textContent })`)
+check(empty.text?.includes('.ccloud.yml 中暂无关联应用与构建模板') && !empty.initBtn, 'empty config notice', empty)
+
+// started_unconfirmed flow + no retry
+await load(360, 820, false)
+await evalJs(`window.__dbChangeOutcome = 'started_unconfirmed'; true`)
+await click('.selected-env-body [data-menu]'); await wait(80); await click('.popover [data-drawer="databases"]'); await wait(200); await click('.drawer [data-db-change]'); await wait(120)
+await evalJs(`(() => { const ta = document.querySelector('.drawer [name="sql"]'); ta.value = 'ALTER TABLE t ADD COLUMN c INT'; ta.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+await wait(260); await click('.drawer [data-db-audit]'); await wait(200)
+await evalJs(`document.querySelector('.drawer form[data-form="db-change"]').requestSubmit(); true`); await wait(100)
+await click('.modal [data-confirm]'); await wait(240)
+const unconf = await evalJs(`({ finalized: document.querySelector('.drawer')?.textContent?.includes('已提交，禁止重复提交'), outText: document.querySelector('.drawer')?.textContent?.includes('started_unconfirmed'), submitDisabled: document.querySelector('.drawer form[data-form="db-change"] button[type="submit"]')?.disabled, mutations: window.__mutations.filter(m => m.name === 'hub.startDatabaseChange').length, statusBtn: Boolean(document.querySelector('.drawer [data-db-status]')) })`)
+check(unconf.finalized && unconf.outText && unconf.submitDisabled && unconf.mutations === 1 && unconf.statusBtn, 'db-change started_unconfirmed locked', unconf)
+await capture('db-change-unconfirmed')
+await evalJs(`document.querySelector('.drawer [data-db-status]').click(); true`); await wait(220)
+const unconfStatus = await evalJs(`({ rows: document.querySelectorAll('.drawer .version-card').length, text: document.querySelector('.drawer .version-card')?.textContent?.replace(/\\s+/g,' ').slice(0,120) })`)
+check(unconfStatus.rows >= 1, 'db-change status history', unconfStatus)
+
+// push lastParamMissing server-side response
+await load(360, 820, false)
+await click('.selected-env-body [data-menu]'); await wait(80); await click('.popover [data-drawer="push"]'); await wait(220)
+await evalJs(`window.__pushOutcome = 'lastParamMissing'; (() => { const sel = document.querySelector('.drawer form[data-form="push"] [name="dstClusterId"]'); sel.value = '50'; document.querySelector('.drawer form[data-form="push"]').requestSubmit(); return true })()`); await wait(100)
+await click('.modal [data-confirm]'); await wait(220)
+const missingPush = await evalJs(`({ gated: document.querySelector('.drawer')?.textContent?.includes('镜像推送参数未配置，已拦截'), hasForm: Boolean(document.querySelector('.drawer form[data-form="push"]')), toast: document.getElementById('toast').textContent, modalOpen: Boolean(document.querySelector('.modal')) })`)
+check(missingPush.gated && !missingPush.hasForm, 'push server lastParamMissing re-gates', missingPush)
+
+}
+
+console.log(`\nTOTAL passes=${passes.length} failures=${failures.length}`)
+if (failures.length) console.log(JSON.stringify(failures, null, 2).slice(0, 4000))
+ws.close(); chrome.kill(); server.kill()
+await sleep(180)
+await rm(profileDir, { recursive: true, force: true }).catch(() => {})
+process.exit(failures.length ? 1 : 0)

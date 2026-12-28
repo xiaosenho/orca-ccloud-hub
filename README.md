@@ -14,7 +14,8 @@ Orca 侧边栏导航插件，让后端研发在切换或选择本地代码仓库
 - **非阻塞环境检测与快速初始化向导**：
   - 自动探测 `ccloud-cli` 是否安装及登录状态（`[AUTH_REQUIRED]`），检测失败绝不阻塞本地 GitLab 卡和已有 `.ccloud.yml` 渲染。
   - 提供一键复制的 CVTE 内部 npm/pnpm 安装命令、`ccloud-cli auth login` 命令；缺 `.ccloud.yml` 时自动检测是否缺少标准 SCP SSH remote（给出 `git remote add ccloud ...` 命令），并提供手动触发的「初始化 `.ccloud.yml`」按钮。
-- **HTML Webview 面板（方案 B）**：`src/panel.html` + `src/panel.js` + `src/panel.css` 作为侧边栏入口，字体直接继承 Orca 的 `--orca-font-sans` / `--orca-font-mono`，颜色全部来自真实 `--orca-*` 主题变量（含深浅模式与 300px 极窄栏），不写死色值；支持 `prefers-reduced-motion`、键盘焦点与对话框焦点陷阱。
+- **HTML Webview 面板（方案 B）**：`src/panel.html` + `src/panel.js` + `src/panel.css` 是唯一挂载入口。UI 字体继承 Orca `--orca-font-sans`，等宽字体（Tag、IP、数据库地址、日志等）按 Orca 编辑器 `editor.readTypography` 的 `cssFontFamily` 同步到 `--hub-mono`，字号以 `--hub-font-scale`（`fontSize / 13`，限制在 `0.8–1.5`）统一缩放并监听 `theme` / `editor.typography.changed` 事件；颜色在真实 `--orca-*` 主题变量之外，为浅/深色显式定义语义色（`--hub-success`、`--hub-warn`、`--hub-dev`、`--hub-fat`、日志前景/背景等），补足宿主未提供的 `--orca-success` / `--orca-warning`，并支持 `prefers-reduced-motion`、键盘焦点与对话框焦点陷阱。
+- **状态持久化**：界面状态（选中项目 `__selected`、Tab、环境筛选、搜索词、展开服务与当前环境）通过 `orca.storage` 读写 `ccloud-hub:webview:v4`，不使用 `localStorage`；刷新视图时保留未提交输入、滚动位置与焦点。
 - **服务 / 构建分 Tab 与互斥抽屉**：顶部项目与仓库卡吸顶，服务默认仅展开一个，其余折叠显示健康状态与环境点；构建日志默认折叠并按需懒加载，避免首屏请求与长日志撑宽。部署、推镜像、本地调试、路由、数据库、版本、灰发、容器监控与任务日志使用互斥抽屉，写操作均二次确认；PRO 环境禁止发布/调试/推镜像，版本、灰发与数据库变更只读或强制 DBA 审批。
 - **数据库变更安全流程**：SQL 预审（`hub.auditDatabaseSql`）、`CREATE INDEX` 风险提示、PRO 强制 DBA 审批、提交后锁定防重复提交，并在结果不确定（`started_unconfirmed` / `outcome_unknown`）时仅允许只读状态查询。
 - **安全边界与最小权限**：
@@ -28,8 +29,17 @@ Orca 侧边栏导航插件，让后端研发在切换或选择本地代码仓库
 # 校验 manifest 与 host API
 orca plugin validate . --json
 
-# 运行单元测试、Worker 测试与 Webview 面板守卫测试
+# Webview 语法检查
+node --check src/panel.js
+
+# 运行单元测试、Worker 测试、Webview 静态门禁与真实浏览器 --quick 行为审计
+# （无 Chrome 时行为审计自动跳过；Worker 测试覆盖 Feature 1b 的 6 个灰发/版本/流量 RPC）
 orca plugin test .
+
+# 完整 300px/360px 浅色/深色 + 字号缩放（0.8/1.0/1.5）行为审计
+AUDIT_SHOT_DIR=/tmp/ccloud-hub-audit-shots node scripts/headless/audit.mjs
+# 仅运行核心行为快速审计
+node scripts/headless/audit.mjs --quick
 
 # 查看插件贡献与所需权限摘要
 orca plugin inspect . --json
@@ -37,3 +47,5 @@ orca plugin inspect . --json
 # 本地开发加载（首次加载需按 Orca 输出的 fingerprint 手动确认授权）
 orca plugin dev load . --json
 ```
+
+`scripts/headless/` 内含无依赖本地 mock 宿主（`server.mjs`）、规范快照（`snapshot-envelope.json`）与审计脚本（`audit.mjs`）；审计不写入仓库文件，截图默认输出到系统临时目录（可用 `AUDIT_SHOT_DIR` 覆盖），且不连接真实 CCloud。
