@@ -517,10 +517,61 @@ function taskDrawerHtml(d) {
     <div class="form-actions">${!task.terminal ? `<button class="button danger" data-cancel-task="${task.taskId}">取消任务…</button>` : ''}<button class="button" data-refresh-task="${task.taskId}">刷新状态</button><button class="button" data-log-task="${task.taskId}">刷新日志</button>${task.taskUrl ? `<button class="button link" data-open="${attr(task.taskUrl)}">CCloud 任务</button>` : ''}</div>`
 }
 
+function buildCandidateApps(template, detail) {
+  const apps = (state.snapshot?.apps || []).filter(item => !isPro(item))
+  const byId = new Map(apps.map(item => [item.appId, item]))
+  const ordered = [], seen = new Set()
+  const add = app => {
+    if (!app || isPro(app) || seen.has(app.appId)) return
+    seen.add(app.appId)
+    ordered.push(app)
+  }
+  for (const id of detail?.candidateAppIds || []) add(byId.get(id))
+  const primary = byId.get(detail?.matchedAppId || template?.matchedAppId)
+  if (primary) {
+    add(primary)
+    const logical = serviceName(primary)
+    const siblings = apps.filter(app => serviceName(app) === logical || app.appName === primary.appName)
+      .sort((a, b) => {
+        const rank = item => {
+          const value = `${item.envName || ''} ${item.displayName || ''}`.toLowerCase()
+          if (/\b(fat|test)\b/.test(value)) return 3
+          if (/\b(fatone|test1)\b/.test(value)) return 2
+          if (/\bdev\b/.test(value)) return 1
+          return 0
+        }
+        return rank(b) - rank(a)
+      })
+    for (const sibling of siblings) add(sibling)
+  }
+  return ordered
+}
+function buildModalHtml(m) {
+  const candidates = m.candidates || []
+  const appOptions = candidates.map(app => `<option value="${attr(app.appId)}"${m.appId === app.appId ? ' selected' : ''}>${esc(`${envLabel(app)} · ${app.appName}`)}</option>`).join('')
+    + `<option value="__standalone__"${m.appId === '__standalone__' ? ' selected' : ''}>独立模板构建（不绑定应用）</option>`
+  const branchOptions = (m.branches || []).map(branch => `<option value="${attr(branch)}"></option>`).join('')
+  return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-stop>
+    <h2 id="modal-title">确认开始构建</h2>
+    <p>此操作会在 CCloud 创建真实构建任务。</p>
+    ${m.error ? `<div class="notice error"><b>⛔</b><div><strong>触发失败</strong><span>${esc(m.error)}</span></div></div>` : ''}
+    <form class="form" data-form="build">
+      <label class="field">构建模板<input readonly value="${attr(m.templateName)}"></label>
+      <label class="field">绑定应用<select name="buildAppId">${appOptions}</select></label>
+      <label class="field">构建分支<input name="buildBranch" required list="build-branch-list" value="${attr(m.branch ?? m.defaultBranch)}" placeholder="输入 Git 分支名…"></label>
+      <datalist id="build-branch-list">${branchOptions}</datalist>
+      <div class="branch-default-row"><span>默认分支：<code>${esc(m.defaultBranch)}</code></span><button type="button" class="button build-link" data-build-default-branch="${attr(m.defaultBranch)}">用默认分支</button></div>
+      <label class="check-row"><input type="checkbox" name="incremental"${m.incremental ? ' checked' : ''}> 增量构建（--incremental）</label>
+      ${m.gitHint?.warning ? `<div class="notice"><b>⚠</b><div><span>${esc(m.gitHint.warning)}</span></div></div>` : ''}
+      <div class="form-actions"><button type="button" class="button" data-close="modal">取消</button><button class="button primary" type="submit"${m.submitting ? ' disabled' : ''}>${m.submitting ? '触发中…' : '确认构建'}</button></div>
+    </form>
+  </section></div>`
+}
 function modalHtml() {
   const m = state.modal
   if (!m) return ''
   if (m.kind === 'db') return dbModalHtml(m)
+  if (m.kind === 'build') return buildModalHtml(m)
   return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modal-title" data-stop>
     <h2 id="modal-title">${esc(m.title)}</h2><p>${esc(m.message)}</p>${m.detail ? `<p class="danger-copy">${esc(m.detail)}</p>` : ''}
     <div class="form-actions"><button class="button" data-close="modal">取消</button><button class="button danger" data-confirm>确认执行</button></div>
@@ -659,14 +710,59 @@ async function loadTaskLog(taskId) {
     render()
   } catch (error) { toast(error?.message || '日志加载失败') }
 }
-async function triggerBuild(templateId) {
+function openBuildConfirm(templateId) {
   const template = state.snapshot?.buildTemplates?.find(row => row.templateId === templateId)
   if (!template || !state.snapshot?.project?.path) return
-  askConfirm('确认开始构建', '此操作会在 CCloud 创建真实构建任务。', `${template.name} · ${template.branch || state.snapshot.git?.branch || '当前分支'}`, async () => {
-    const result = await request('hub.triggerBuild', { projectPath: state.snapshot.project.path, templateId, branch: template.branch || state.snapshot.git?.branch || '', appId: template.matchedAppId, incremental: false })
+  const detail = state.snapshot?.templateDetails?.[String(templateId)]
+  const latest = state.tasks.get(templateId) || detail?.latestBuild || state.snapshot?.localLatestBuilds?.[String(templateId)]
+  const defaultBranch = state.snapshot?.focusedBranch?.trim() || detail?.branch?.trim() || template.branch?.trim() || state.snapshot?.git?.branch?.trim() || 'main'
+  const branches = [...new Set([state.snapshot?.focusedBranch, state.snapshot?.git?.branch, detail?.branch, template.branch, latest?.branch].map(value => String(value || '').trim()).filter(Boolean))]
+  const candidates = buildCandidateApps(template, detail)
+  state.modal = {
+    kind: 'build', templateId, templateName: template.name, defaultBranch, branches,
+    branch: defaultBranch, appId: candidates[0]?.appId || '__standalone__', candidates,
+    incremental: Boolean(detail?.enableIncrementalBuild), gitHint: null, error: '', submitting: false
+  }
+  render()
+  request('hub.checkGitBuildHint', { projectPath: state.snapshot.project.path }).then(hint => {
+    if (!state.modal || state.modal.kind !== 'build' || state.modal.templateId !== templateId) return
+    if (!hint?.warning) return
+    state.modal.gitHint = hint
+    render()
+  }).catch(() => {})
+}
+async function submitBuild(form) {
+  const modal = state.modal
+  if (!modal || modal.kind !== 'build' || modal.submitting) return
+  const template = state.snapshot?.buildTemplates?.find(row => row.templateId === modal.templateId)
+  if (!template || !state.snapshot?.project?.path) return
+  const values = new FormData(form)
+  const branch = String(values.get('buildBranch') || '').trim()
+  const appId = String(values.get('buildAppId') || '__standalone__')
+  const incremental = values.has('incremental')
+  if (!branch) { modal.error = '请填写要构建的分支名称'; modal.branch = ''; render(); return }
+  modal.branch = branch; modal.appId = appId; modal.incremental = incremental
+  modal.submitting = true; modal.error = ''
+  render()
+  try {
+    const result = await request('hub.triggerBuild', {
+      projectPath: state.snapshot.project.path,
+      templateId: template.templateId,
+      branch,
+      appId: appId === '__standalone__' ? null : appId || null,
+      incremental
+    })
     if (!result.ok || !result.task) throw new Error(result.message || '构建触发失败')
-    state.tasks.set(templateId, result.task); toast('构建任务已创建'); render()
-  })
+    state.tasks.set(template.templateId, result.task)
+    state.modal = null
+    toast(result.message || `已触发构建 #${result.task.taskId}（${branch}）`)
+    render()
+  } catch (error) {
+    if (!state.modal || state.modal.kind !== 'build') return
+    state.modal.submitting = false
+    state.modal.error = error?.message || String(error)
+    render()
+  }
 }
 async function submitDeploy(form) {
   const key = form.dataset.key, item = itemByKey(key)
@@ -774,7 +870,12 @@ app.addEventListener('click', async event => {
     await openDrawer('push', appKey(item), { prefillTag: target.dataset.pushTag || '' })
     return
   }
-  if (target.dataset.build) { await triggerBuild(Number(target.dataset.build)); return }
+  if (target.dataset.build) { openBuildConfirm(Number(target.dataset.build)); return }
+  if (target.dataset.buildDefaultBranch !== undefined) {
+    const input = document.querySelector('.modal [name="buildBranch"]')
+    if (input) { input.value = target.dataset.buildDefaultBranch; if (state.modal?.kind === 'build') state.modal.branch = input.value; input.focus() }
+    return
+  }
   if (target.dataset.buildLog) { toggleBuildLog(Number(target.dataset.buildLog)); return }
   if (target.dataset.task) { await openDrawer('task', '', { taskId: Number(target.dataset.task), templateId: Number(target.dataset.template), subtitle: `任务 #${target.dataset.task}` }); return }
   if (target.dataset.refreshTask) { await refreshTask(Number(target.dataset.refreshTask)); return }
@@ -789,9 +890,12 @@ app.addEventListener('click', async event => {
   if (target.dataset.dbChange) { databaseChangeModal(target.dataset.key, Number(target.dataset.dbChange)); return }
 })
 app.addEventListener('change', async event => {
-  if (event.target.id === 'project-select') { state.selected = event.target.value; await loadProject(false) }
+  if (event.target.id === 'project-select') { state.selected = event.target.value; await loadProject(false); return }
+  if (state.modal?.kind === 'build' && event.target.name === 'buildAppId') { state.modal.appId = event.target.value; return }
+  if (state.modal?.kind === 'build' && event.target.name === 'incremental') { state.modal.incremental = event.target.checked; return }
 })
 app.addEventListener('input', event => {
+  if (state.modal?.kind === 'build' && event.target.name === 'buildBranch') { state.modal.branch = event.target.value; return }
   if (event.target.id === 'search') {
     const cursor = event.target.selectionStart
     state.search = event.target.value; persistUi(); render()
@@ -808,6 +912,7 @@ app.addEventListener('submit', async event => {
     if (form.dataset.form === 'push') await submitPush(form)
     if (form.dataset.form === 'debug') await submitDebug(form)
     if (form.dataset.form === 'db-change') await submitDatabaseChange(form)
+    if (form.dataset.form === 'build') await submitBuild(form)
   } catch (error) { toast(error?.message || String(error)) }
 })
 document.addEventListener('keydown', event => {
