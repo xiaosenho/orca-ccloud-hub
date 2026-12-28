@@ -1,0 +1,49 @@
+src/worker.ts
+  d61ffa6a3720450e 93,1312-1321
+src/protocol.ts
+  d61ffa6a3720450e 333-340,951
+src/git.ts
+  d61ffa6a3720450e 2-3,255-404
+src/parsers.test.ts
+  d61ffa6a3720450e 82,400-526
+src/panel-webview.test.ts
+  d61ffa6a3720450e 368-403
+src/panel.js
+  d61ffa6a3720450e 98-99,119,239-269,275,279-280,321-322,325-330,492,550-556,1251-1254,1258,1671,2118,2122-2125,2127,2129,2134-2135,2140-2151
+src/panel.css
+  d61ffa6a3720450e 309-317,430-434
+scripts/headless/server.mjs
+  d61ffa6a3720450e 145-149,224-232,255,288-294
+scripts/headless/audit.mjs
+  d61ffa6a3720450e 288-309,311-344,562-692,694,732-742,1047,1183-1189
+src/worker.test.ts
+  d61ffa6a3720450e 609,615-629
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "ee98d9adebcfe0228eb224f38c89d100f2e815e2",
+  "prompts": {
+    "d61ffa6a3720450e": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "3cd3609d-4e64-4323-8680-f4d0df229a83",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 693,
+      "total_deletions": 35,
+      "accepted_lines": 679,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/11d08ecf8057542f8ae920959bd9e4e2f0676f6bab294dd037671a4b883e8f03",
+      "token_usage": {
+        "input_tokens": 171259,
+        "output_tokens": 45038,
+        "cache_read_tokens": 2994521,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
