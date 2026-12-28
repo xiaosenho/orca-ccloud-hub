@@ -58,6 +58,14 @@ if (mode === 'missing') {
 } else if (mode === 'auth') {
   cliStatus = { state: 'unauthenticated', message: '' };
 }
+const taskById = new Map();
+for (const td of Object.values(snapshot.templateDetails || {})) {
+  if (td?.latestBuild?.taskId) taskById.set(String(td.latestBuild.taskId), td.latestBuild);
+}
+for (const [id, task] of Object.entries(snapshot.localLatestBuilds || {})) {
+  if (task?.taskId && !taskById.has(String(task.taskId))) taskById.set(String(task.taskId), task);
+}
+window.__taskById = taskById;
 const versionV2 = { appVersionId:'ver0000000000000000000000000000000000002', versionNum:2, versionName:'v2', scenario:'RELEASE', trafficState:'ENABLE', trafficWeight:70, replicaNum:2, readyReplicaNum:2, availableReplicas:2, unAvailableReplicas:0, unavailableReplicas:0, imageName:'registry.example/demo-service', imageTag:'20261228.1' };
 const versionV1 = { appVersionId:'app0000000000000000000000000000000000201', versionNum:1, versionName:'v1', scenario:'RELEASE', trafficState:'ENABLE', trafficWeight:30, replicaNum:2, readyReplicaNum:2, availableReplicas:2, unavailableReplicas:0, imageName:'registry.example/demo-service', imageTag:'20261227.4' };
 const versionPre = { appVersionId:'pre1234567890abcdef1234567890abcdef1234', versionNum:3, versionName:'v3-pre', scenario:'PRE_RELEASE', trafficState:'DISABLE', trafficWeight:0, replicaNum:1, readyReplicaNum:1, availableReplicas:1, unavailableReplicas:0, imageName:'registry.example/demo-service', imageTag:'pre-20261228.2' };
@@ -166,7 +174,9 @@ window.orca = {
       if (name === 'hub.pushAppImage') {
         if (window.__pushOutcome === 'lastParamMissing') return Promise.resolve({ ok:false, lastParamMissing:true, message:'推送参数缺失' });
         window.__mutations.push({ name, input });
-        return Promise.resolve({ ok:true, message:'推送任务已创建', task:{ taskId:4001, kind:'push-image', stateDesc:'推送中', phase:'running', terminal:false, error:'', pushMeta:{ sourceAppId:input.sourceAppId, sourceAppName:'demo-service', remoteRepo:'registry.example.invalid/demo-org', imageName:'demo-service', imageTag:input.imageTag, dstClusterId:input.dstClusterId, dstClusterName:'ccloud-pro' } } });
+        const pushTask = { taskId:4001, kind:'push-image', stateDesc:'推送中', phase:'running', terminal:false, error:'', pushMeta:{ sourceAppId:input.sourceAppId, sourceAppName:'demo-service', remoteRepo:'registry.example.invalid/demo-org', imageName:'demo-service', imageTag:input.imageTag, dstClusterId:input.dstClusterId, dstClusterName:'ccloud-pro' } };
+        taskById.set(String(pushTask.taskId), pushTask);
+        return Promise.resolve({ ok:true, message:'推送任务已创建', task: pushTask });
       }
       if (name === 'hub.getLocalDebugConfig') return Promise.resolve({ ok:true, rules: debugRules, suggestedLocalIp:'192.168.1.30' });
       if (name === 'hub.addLocalDebugConfig') {
@@ -194,21 +204,35 @@ window.orca = {
       if (name === 'hub.getPipelineSummary') return Promise.resolve({ ok:true, item:{ name:'db-change-demo_app_db', state:'RUNNING', pipelineId:777, psdcloudId:888, pipelineUrl:'http://ccloud.gz.cvte.cn/pipeline/777', currentNode:{ title:'执行 SQL', state:'RUNNING' }, updateTime:'2026-12-28 10:00:00' } });
       if (name === 'hub.getAppRoutes') return Promise.resolve({ ok:true, routes:{ l5:[{ssl:true, hostName:'demo-service.fat.example.invalid', requestPath:'/api/v1/demo-platform/very/long/path/for/overflow/verification/endpoint', url:'https://demo-service.fat.example.invalid/api/v1/demo-platform/very/long/path/for/overflow/verification/endpoint'}], l4:[{protocol:'TCP', endpoint:'10.20.30.40:8080'}] } });
       if (name === 'hub.getBuildStatus') {
-        if (input.kind === 'push-image') return Promise.resolve({ ok:true, task:{ taskId:input.taskId, kind:'push-image', stateDesc:'推送成功', phase:'succeeded', terminal:true, error:'', pushMeta: input.pushMeta || null } });
-        return Promise.resolve({ ok:true, task:{ taskId:3036924, kind:'build', stateDesc:'构建中', phase:'running', terminal:false, image:{ imageName:'registry.example/demo-service', imageTag:'20261228.1', fullImageRef:'registry.example/demo-service:20261228.1' }, error:'' } });
+        const known = taskById.get(String(input?.taskId));
+        if (input.kind === 'push-image') {
+          if (known) {
+            const done = { ...JSON.parse(JSON.stringify(known)), taskId: input.taskId, kind:'push-image', stateDesc:'推送成功', phase:'succeeded', terminal:true, pushMeta: input.pushMeta || known.pushMeta || null };
+            taskById.set(String(input.taskId), done);
+            return Promise.resolve({ ok:true, task: done });
+          }
+          return Promise.resolve({ ok:true, task:{ taskId:input.taskId, kind:'push-image', stateDesc:'推送成功', phase:'succeeded', terminal:true, error:'', pushMeta: input.pushMeta || null } });
+        }
+        if (known) return Promise.resolve({ ok:true, task: JSON.parse(JSON.stringify(known)) });
+        return Promise.resolve({ ok:true, task:{ taskId: input.taskId ?? 3036924, templateId: input.templateId ?? null, kind:'build', stateDesc:'构建中', phase:'running', terminal:false, image:{ imageName:'registry.example/demo-service', imageTag:'20261228.1', fullImageRef:'registry.example/demo-service:20261228.1' }, error:'' } });
       }
       if (name === 'hub.checkGitBuildHint') return Promise.resolve({ branch:'feat/demo-feature', dirtyCount:0, aheadCount:0, warning:null });
       if (name === 'hub.triggerBuild') {
         window.__lastTrigger = input;
         const task = { taskId:3036925, kind:'build', templateId:input.templateId, appId:input.appId, branch:input.branch, stateDesc:'排队中', phase:'pending', terminal:false, error:'' };
         if (window.__triggerBuildImage) task.image = { imageName:'registry.example/demo-service', imageTag:':20261229.1', fullImageRef:'registry.example/demo-service::20261229.1' };
+        taskById.set(String(task.taskId), task);
         return Promise.resolve({ ok:true, task, message:'已触发构建 #3036925（' + input.branch + '）' });
       }
       if (name === 'hub.getBuildLog') {
         window.__logCalls += 1;
         const pos = Number(input.position || 0);
         const slice = baseLog.slice(pos, pos + 6000);
-        return Promise.resolve({ ok:true, content: slice, position: pos + slice.length, stateDesc:'构建中', phase:'running', terminal:false });
+        const known = taskById.get(String(input?.taskId));
+        const terminal = known ? Boolean(known.terminal) : false;
+        const stateDesc = known?.stateDesc || '构建中';
+        const phase = known?.phase || 'running';
+        return Promise.resolve({ ok:true, content: slice, position: pos + slice.length, stateDesc, phase, terminal });
       }
       if (name === 'hub.cancelBuild') { window.__mutations.push({ name, input }); return Promise.resolve({ ok:true, message:'任务已取消' }); }
       if (name === 'hub.copyText') return Promise.resolve({ ok:true });
@@ -251,10 +275,13 @@ window.__extraDetails = {};
 window.__setTemplateImage = (templateId, image) => {
   const id = String(templateId);
   const td = snapshot.templateDetails?.[id];
-  if (td?.latestBuild) td.latestBuild.image = image;
   snapshot.localLatestBuilds = snapshot.localLatestBuilds || {};
   const latest = td?.latestBuild || snapshot.localLatestBuilds[id];
-  if (latest) snapshot.localLatestBuilds[id] = { ...(snapshot.localLatestBuilds[id] || {}), ...latest, image };
+  if (latest) {
+    latest.image = image;
+    taskById.set(String(latest.taskId), latest);
+    snapshot.localLatestBuilds[id] = { ...(snapshot.localLatestBuilds[id] || {}), ...latest, image };
+  }
   return true;
 };
 window.__runtimeBad = runtimeBad;

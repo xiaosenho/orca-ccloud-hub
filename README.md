@@ -16,7 +16,7 @@ Orca 侧边栏导航插件，让后端研发在切换或选择本地代码仓库
   - 提供一键复制的 CVTE 内部 npm/pnpm 安装命令、`ccloud-cli auth login` 命令；缺 `.ccloud.yml` 时自动检测是否缺少标准 SCP SSH remote（给出 `git remote add ccloud ...` 命令），并提供手动触发的「初始化 `.ccloud.yml`」按钮。
 - **HTML Webview 面板（方案 B）**：`src/panel.html` + `src/panel.js` + `src/panel.css` 是唯一挂载入口。UI 字体继承 Orca `--orca-font-sans`，等宽字体（Tag、IP、数据库地址、日志等）按 Orca 编辑器 `editor.readTypography` 的 `cssFontFamily` 同步到 `--hub-mono`，字号以 `--hub-font-scale`（`fontSize / 13`，限制在 `0.8–1.5`）统一缩放并监听 `theme` / `editor.typography.changed` 事件；颜色在真实 `--orca-*` 主题变量之外，为浅/深色显式定义语义色（`--hub-success`、`--hub-warn`、`--hub-dev`、`--hub-fat`、日志前景/背景等），补足宿主未提供的 `--orca-success` / `--orca-warning`，并支持 `prefers-reduced-motion`、键盘焦点与对话框焦点陷阱。
 - **状态持久化**：界面状态（选中项目 `__selected`、Tab、环境筛选、搜索词、展开服务与当前环境）通过 `orca.storage` 读写 `ccloud-hub:webview:v4`，不使用 `localStorage`；刷新视图时保留未提交输入、滚动位置与焦点。
-- **服务 / 构建分 Tab 与互斥抽屉**：顶部项目与仓库卡吸顶，服务默认仅展开一个，其余折叠显示健康状态与环境点；构建日志默认折叠并按需懒加载，避免首屏请求与长日志撑宽。部署、推镜像、本地调试、路由、数据库、版本、灰发、容器监控与任务日志使用互斥抽屉，写操作均二次确认；PRO 环境禁止发布/调试/推镜像，版本、灰发与数据库变更只读或强制 DBA 审批。
+- **服务 / 构建分 Tab 与互斥抽屉**：顶栏为单行仓库条（单一仓库路径复制入口与去重后的 Apollo 入口）；服务默认仅展开一个，其余折叠显示健康状态与环境点；构建 Tab 默认展示两行精简卡（模板名/构建徽标/一键构建 + 可点击状态行/复制 Tag/详情与日志），完整镜像与限高日志在任务抽屉中按需加载；模板较多时通过“+ 搜远端”按需调用 `hub.searchBuildTemplates` 合并结果，零模板时默认展开远端搜索。部署、推镜像、本地调试、路由、数据库、版本、灰发、容器监控与任务日志使用互斥抽屉，写操作均二次确认；PRO 环境禁止发布/调试/推镜像，版本、灰发与数据库变更只读或强制 DBA 审批；跨 Tab/项目切换时清理旧 Toast，Toast 自动消失且不遮挡底部卡片或抽屉操作区。
 - **数据库变更安全流程**：SQL 预审（`hub.auditDatabaseSql`）、`CREATE INDEX` 风险提示、PRO 强制 DBA 审批、提交后锁定防重复提交，并在结果不确定（`started_unconfirmed` / `outcome_unknown`）时仅允许只读状态查询。
 - **安全边界与最小权限**：
   - 声明 `workspace:read`、`storage:own` 与 `workspace:write` 三项最小 capabilities（写权限仅用于在 Orca 内聚焦/打开对应工作区）。

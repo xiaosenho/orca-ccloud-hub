@@ -11,12 +11,16 @@ const state = {
   tab: 'services', env: 'all', search: '', expanded: null, activeEnv: {}, menu: '', drawer: null, modal: null,
   runtime: new Map(), runtimeLoading: new Set(), routes: new Map(), debug: new Map(), tasks: new Map(), buildLogs: new Map(), buildLogPending: new Set(), buildLogOpen: new Set(), buildPolling: new Set(), requestToken: '',
   checkedEnv: '', envChecking: false, initializingConfig: false, initMessage: '',
-  searchedTemplates: {}, templateSearchKeyword: '', templateSearching: false, templateSearchError: '',
+  searchedTemplates: {}, templateSearchKeyword: '', templateSearching: false, templateSearchError: '', remoteSearchOpen: false,
+  focusTask: null,
   workspace: { workspaceId: null, branch: null, displayName: null }, error: '', settings: {}
 }
 // Ephemeral timers / pollers are never persisted.
 const timers = { build: new Map(), task: null, deploy: null, push: null, render: null }
+const TOAST_TIMEOUT = 2600
+const FOCUS_TASK_TTL = 5 * 60 * 1000
 let toastTimer = 0
+let toastViewKey = ''
 let saveChain = Promise.resolve()
 let typographySeq = 0
 const CLI_STATES = ['missing', 'unauthenticated', 'error']
@@ -101,7 +105,7 @@ function selectHtml(options, { id = '', name = '', className = '', required = fa
   const wrapClass = className === 'project-select' ? 'select-wrap project-select-wrap' : 'select-wrap'
   return `<span class="${wrapClass}"><select${attrs ? ` ${attrs}` : ''}>${options}</select>${icon('chevron')}</span>`
 }
-const ELLIPSIS_SELECTOR = '.project-select, .branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-target, .image-tag, .image-full, .image-digest, .build-log-toggle span, .build-log-meta > span, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge'
+const ELLIPSIS_SELECTOR = '.project-select, .strip-branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-task-text, .image-full, .image-digest, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge, .apollo-chip'
 function applyTooltips() {
   app.querySelectorAll(ELLIPSIS_SELECTOR).forEach(el => {
     if (el.getAttribute('title')) return
@@ -180,20 +184,27 @@ async function copy(text) {
     toast('已复制到剪贴板')
   } catch (error) { toast(error?.message || '复制失败') }
 }
+function currentViewKey() { return `${scopeKey()}|${state.tab}` }
 function hideToast() {
   clearTimeout(toastTimer)
   toastTimer = 0
+  toastViewKey = ''
   const host = document.getElementById('toast')
-  if (host) host.classList.remove('show')
+  if (host) { host.classList.remove('show'); host.classList.remove('above-drawer') }
 }
-function toast(message) {
+function toast(message, ms = TOAST_TIMEOUT) {
   const host = document.getElementById('toast')
   if (!host) return
+  toastViewKey = currentViewKey()
   host.textContent = message
-  host.classList.toggle('above-drawer', Boolean(state.drawer && !state.modal))
+  host.classList.toggle('above-drawer', Boolean(state.drawer || state.modal))
   host.classList.add('show')
   clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => host.classList.remove('show'), 3200)
+  toastTimer = window.setTimeout(() => {
+    toastTimer = 0
+    toastViewKey = ''
+    host.classList.remove('show')
+  }, ms)
 }
 function detailFor(item) { return state.snapshot?.details?.[appKey(item)] || null }
 function isPro(item) { return envTone(item) === 'pro' }
@@ -419,15 +430,15 @@ function headerHtml() {
       <button class="icon-button" data-open="${attr(gitUrl)}" aria-label="打开 Git 仓库" title="Git 仓库"${gitUrl ? '' : ' disabled'}>${icon('gitlab')}</button>
       <button class="icon-button ${state.refreshing ? 'is-spinning' : ''}" data-action="refresh" aria-label="刷新当前项目" title="刷新" data-focus-key="refresh">${icon('refresh')}</button>
     </div>
-    ${snapshot?.project ? `<div class="repo-card">
-      <div class="repo-line"><span class="branch" title="${attr(branch)}">${branch ? `⎇ ${esc(branch)}` : '未识别当前分支'}</span>${snapshot.git?.repoPath ? `<span class="repo-path" title="${attr(repoPath)}">${esc(repoPath)}</span><button class="icon-button" data-copy="${attr(gitUrl || repoPath)}" aria-label="复制仓库链接" title="复制仓库链接"${gitUrl || repoPath ? '' : ' disabled'}>${icon('copy')}</button>` : ''}</div>
-      <div class="repo-actions">
-        <button class="button" data-open="${attr(gitUrl)}"${gitUrl ? '' : ' disabled'}>主页</button>
-        <button class="button" data-open="${attr(snapshot.git?.mergeRequestsUrl || '')}"${snapshot.git?.mergeRequestsUrl ? '' : ' disabled'}>MR</button>
-        <button class="button" data-open="${attr(snapshot.git?.pipelinesUrl || '')}"${snapshot.git?.pipelinesUrl ? '' : ' disabled'}>CI</button>
-        ${snapshot.git?.repoPath ? `<button class="button" data-copy="${attr(snapshot.git.repoPath)}">复制路径</button>` : ''}
-      </div>
-      ${sharedApollo.length ? `<div class="apollo-strip"><span>共享 Apollo</span>${sharedApollo.map(row => `<button class="button build-link" data-open="${attr(row.url)}" title="打开 Apollo ${attr(row.label)}">Apollo · ${esc(row.label)}</button>`).join('')}</div>` : ''}
+    ${snapshot?.project ? `<div class="repo-strip">
+      <span class="strip-branch" title="${attr(branch || '未识别当前分支')}">${branch ? `⎇ ${esc(branch)}` : '未识别当前分支'}</span>
+      ${repoPath || gitUrl ? `<button class="icon-button strip-copy" data-copy="${attr(repoPath || gitUrl)}" aria-label="复制仓库路径" title="复制仓库路径 ${attr(repoPath || gitUrl)}">${icon('copy')}</button>` : ''}
+      <span class="strip-links">
+        <button class="strip-link" data-open="${attr(gitUrl)}" title="打开 GitLab 仓库主页"${gitUrl ? '' : ' disabled'}>主页</button>
+        <button class="strip-link" data-open="${attr(snapshot.git?.mergeRequestsUrl || '')}" title="Merge Requests"${snapshot.git?.mergeRequestsUrl ? '' : ' disabled'}>MR</button>
+        <button class="strip-link" data-open="${attr(snapshot.git?.pipelinesUrl || '')}" title="Pipelines"${snapshot.git?.pipelinesUrl ? '' : ' disabled'}>CI</button>
+      </span>
+      ${sharedApollo.map(row => `<button class="strip-link apollo-chip" data-open="${attr(row.url)}" title="Apollo · ${attr(row.label)}">Apollo · ${esc(row.label)}</button>`).join('')}
     </div>` : ''}
     <nav class="tabs" role="tablist" aria-label="CCloud Hub 功能">
       <button class="tab" role="tab" id="tab-services" aria-controls="panel-content" aria-selected="${state.tab === 'services'}" tabindex="${state.tab === 'services' ? '0' : '-1'}" data-tab="services">服务 · ${serviceCount}</button>
@@ -435,6 +446,7 @@ function headerHtml() {
     </nav>`
 }
 function render() {
+  if (toastViewKey && toastViewKey !== currentViewKey()) hideToast()
   ensureExpanded()
   ensureShell()
   const saved = captureRenderState()
@@ -468,6 +480,8 @@ function render() {
     changedRegions.add(name)
   }
   contentEl.setAttribute('aria-labelledby', `tab-${state.tab}`)
+  const toastEl = document.getElementById('toast')
+  if (toastEl?.classList.contains('show')) toastEl.classList.toggle('above-drawer', Boolean(state.drawer || state.modal))
   applyTooltips()
   restoreRenderState(saved, changedRegions)
   if (dialogOpened) {
@@ -834,6 +848,56 @@ function shortDigest(digest) {
   if (body.length <= 10) return value
   return `sha256:${body.slice(0, 4)}…${body.slice(-4)}`
 }
+function shortTaskTag(tag) {
+  const clean = normalizeImageTag(tag)
+  if (!clean) return ''
+  return clean.length <= 18 ? clean : `${clean.slice(0, 10)}…${clean.slice(-6)}`
+}
+function taskStatusMeta(task) {
+  if (!task) return { tone: 'idle', glyph: '·', state: '暂无构建记录', tag: '', shortTag: '' }
+  const phase = String(task.phase || '').toLowerCase()
+  const desc = String(task.stateDesc || '')
+  const failed = phase === 'failed' || /失败|异常|error|fail/i.test(desc)
+  const running = !task.terminal
+  const tone = failed ? 'failed' : running ? 'running' : phase === 'succeeded' || /成功|完成|success/i.test(desc) ? 'success' : 'done'
+  const glyph = failed ? '✕' : running ? '●' : '✓'
+  const state = desc || (running ? '构建中' : failed ? '失败' : '成功')
+  const tag = normalizeImageTag(task.image?.imageTag || '')
+  return { tone, glyph, state, tag, shortTag: tone === 'success' || tone === 'failed' ? shortTaskTag(tag) : '' }
+}
+function taskStatusLabel(task) {
+  const meta = taskStatusMeta(task)
+  if (!task) return meta.state
+  return `${meta.glyph} #${task.taskId} ${meta.state}${meta.tag ? ` · ${meta.shortTag || meta.tag}` : ''}`
+}
+function isTaskFocused(task) {
+  if (!task) return false
+  if (!task.terminal) return true
+  const focused = state.focusTask
+  return Boolean(focused && String(focused.taskId) === String(task.taskId) && Date.now() - Number(focused.at || 0) < FOCUS_TASK_TTL)
+}
+function templateMeta(template, detail) {
+  const artifactKind = detail?.artifactKind || template?.artifactKind
+  const artifactLabel = detail?.artifactLabel || template?.artifactLabel || '产物'
+  const artifactUrl = detail?.artifactUrl || template?.artifactUrl
+  const artifactText = artifactKind === 'image' || /harbor/i.test(artifactLabel) ? 'Harbor' : artifactLabel
+  const matchedAppId = detail?.matchedAppId || template?.matchedAppId
+  const matchedApp = matchedAppId ? (state.snapshot?.apps || []).find(item => item.appId === matchedAppId) : null
+  return {
+    buildType: shortBuildType(detail?.buildName || template?.buildName, detail?.taskCode || template?.taskCode),
+    targetName: detail?.matchedAppName || template?.matchedAppName || '独立模板',
+    targetEnv: detail?.matchedAppEnvName || '',
+    artifactKind,
+    artifactLabel,
+    artifactUrl,
+    artifactText,
+    buildHistoryUrl: template?.buildHistoryUrl || detail?.buildHistoryUrl,
+    templateUrl: template?.templateUrl || detail?.templateUrl,
+    matchedAppId,
+    matchedApp,
+    canPushTemplate: artifactKind === 'image' && matchedApp && !isPro(matchedApp)
+  }
+}
 function previewLogText(task, templateId) {
   if (!task) return '暂无构建记录'
   const key = String(task.taskId)
@@ -942,6 +1006,10 @@ async function pollBuildStatusOnce(taskId, meta) {
     const result = await request('hub.getBuildStatus', { taskId, ...meta })
     if (!result?.ok || !result.task) throw new Error(buildErrorText(result))
     const task = result.task
+    const detailForMeta = meta.templateId ? state.snapshot?.templateDetails?.[String(meta.templateId)] : null
+    const previous = (meta.templateId ? state.tasks.get(meta.templateId) : null) || detailForMeta?.latestBuild || state.drawer?.data?.task || null
+    const wasTerminal = previous ? Boolean(previous.terminal) : true
+    if (!task.terminal || String(previous?.taskId) === String(task.taskId) && !wasTerminal) state.focusTask = { taskId: task.taskId, at: Date.now() }
     if (meta.templateId) {
       state.tasks.set(meta.templateId, task)
       if (state.snapshot) {
@@ -993,87 +1061,49 @@ function logArtifactsHtml(task) {
 }
 function buildsHtml() {
   const q = state.search.trim().toLowerCase()
-  const templates = (state.snapshot?.buildTemplates || []).filter(t => !q || [t.name, t.branch, t.buildName, t.taskCode].some(x => String(x || '').toLowerCase().includes(q)))
-  const toolbar = `<div class="toolbar"><label class="sr-only" for="search">搜索构建模板</label><input id="search" class="search" type="search" placeholder="搜索构建模板、分支…" value="${attr(state.search)}" autocomplete="off"></div>
-    <div class="repo-card" style="margin:0 0 10px">
-      <div class="repo-line" style="gap:6px"><input id="template-keyword" class="search" placeholder="按仓库/模板名搜索 CCloud 构建模板…" value="${attr(state.templateSearchKeyword)}" autocomplete="off" style="flex:1"><button class="button" data-action="search-templates"${state.templateSearching ? ' disabled' : ''}>${state.templateSearching ? '搜索中…' : '搜索模板'}</button></div>
-      ${state.templateSearchError ? `<div class="meta">${esc(state.templateSearchError)}</div>` : ''}
-      <div class="helper-text">按需调用 ccloud-cli 搜索更多构建模板并合并到列表。</div>
-    </div>`
-  if (!templates.length) return toolbar + `<div class="empty">没有匹配的构建模板。${state.snapshot?.buildTemplates?.length ? '' : '<br>可点击上方“搜索模板”从 CCloud 拉取模板。'}</div>`
-  return toolbar + templates.map(template => {
+  const allTemplates = state.snapshot?.buildTemplates || []
+  const templates = allTemplates.filter(t => !q || [t.name, t.branch, t.buildName, t.taskCode].some(x => String(x || '').toLowerCase().includes(q)))
+  const remoteOpen = allTemplates.length === 0 || Boolean(state.remoteSearchOpen)
+  const remoteToggle = allTemplates.length > 0
+    ? `<button class="button remote-toggle" data-action="toggle-remote-search" aria-expanded="${remoteOpen}">${remoteOpen ? '收起远端' : '+ 搜远端'}</button>`
+    : ''
+  const toolbar = `<div class="toolbar"><label class="sr-only" for="search">搜索构建模板</label><input id="search" class="search" type="search" placeholder="搜索构建模板、分支…" value="${attr(state.search)}" autocomplete="off">${remoteToggle}</div>`
+  const remoteCard = remoteOpen ? `<div class="remote-search-card">
+    <div class="remote-search-row"><input id="template-keyword" class="search" placeholder="按仓库/模板名搜索 CCloud 构建模板…" value="${attr(state.templateSearchKeyword)}" autocomplete="off" title="${attr(state.templateSearchKeyword || '按仓库/模板名搜索 CCloud 构建模板…')}"><button class="button" data-action="search-templates"${state.templateSearching ? ' disabled' : ''}>${state.templateSearching ? '搜索中…' : '搜索模板'}</button></div>
+    ${state.templateSearchError ? `<div class="meta remote-error">${esc(state.templateSearchError)}</div>` : ''}
+    <div class="helper-text">按需调用 ccloud-cli 搜索更多构建模板并合并到列表。</div>
+  </div>` : ''
+  if (!templates.length) return toolbar + remoteCard + `<div class="empty">没有匹配的构建模板。${allTemplates.length ? '' : '<br>可点击上方“搜索模板”从 CCloud 拉取模板。'}</div>`
+  return toolbar + remoteCard + templates.map(template => {
     const detail = state.snapshot?.templateDetails?.[String(template.templateId)]
     const latest = state.tasks.get(template.templateId) || detail?.latestBuild || state.snapshot?.localLatestBuilds?.[String(template.templateId)]
+    const meta = templateMeta(template, detail)
     const image = latest?.image || null
     const tag = normalizeImageTag(image?.imageTag || '')
-    const fullRef = fullImageRefOf(image, template.imageName)
-    const digest = shortDigest(image?.imageDigest)
-    const buildType = shortBuildType(detail?.buildName || template.buildName, detail?.taskCode || template.taskCode)
-    const targetName = detail?.matchedAppName || template.matchedAppName || '独立模板'
-    const targetEnv = detail?.matchedAppEnvName || ''
-    const targetTime = relativeTime(latest?.triggerTime)
-    const targetParts = [targetName, targetEnv, targetTime].filter(Boolean)
-    const artifactUrl = latest?.artifactUrl || detail?.artifactUrl || template.artifactUrl
-    const artifactLabel = detail?.artifactLabel || template.artifactLabel || '产物'
-    const artifactKind = detail?.artifactKind || template.artifactKind
-    const artifactText = artifactKind === 'image' || /harbor/i.test(artifactLabel) ? 'Harbor' : artifactLabel
-    const buildHistoryUrl = template.buildHistoryUrl || detail?.buildHistoryUrl
-    const templateUrl = template.templateUrl || detail?.templateUrl
-    const matchedAppId = detail?.matchedAppId || template.matchedAppId
-    const matchedApp = matchedAppId ? (state.snapshot?.apps || []).find(item => item.appId === matchedAppId) : null
-    const canPushTemplate = artifactKind === 'image' && matchedApp && !isPro(matchedApp)
-    const logText = previewLogText(latest, template.templateId)
-    const logState = latest ? state.buildLogs?.get(String(latest.taskId)) : null
-    const logPending = latest ? state.buildLogPending?.has(String(latest.taskId)) : false
-    const logOpen = latest?.taskId ? state.buildLogOpen?.has(String(latest.taskId)) : false
-    const logTone = latest?.phase === 'failed' || logState?.error ? ' is-error' : latest && !latest.terminal ? ' is-running' : ''
+    const status = taskStatusMeta(latest)
     const running = Boolean(latest && !latest.terminal)
-    return `<article class="build-card" data-template-id="${template.templateId}">
+    const focused = isTaskFocused(latest)
+    const statusTitle = latest ? `${status.glyph} #${latest.taskId} ${status.state}${tag ? ` · ${tag}` : ''}` : '暂无构建记录'
+    const actions = running
+      ? `<button class="button build-start-button is-running" data-task="${latest.taskId}" data-template="${template.templateId}" title="查看构建状态">构建中</button><button class="button build-cancel-button" data-cancel-task="${latest.taskId}" title="取消当前构建">取消</button>`
+      : `<button class="button primary build-start-button" data-build="${template.templateId}">一键构建</button>`
+    const taskLine = latest
+      ? `<div class="build-taskline">
+          <button class="build-task-button tone-${status.tone}" data-task="${latest.taskId}" data-template="${template.templateId}" data-focus-key="task-${template.templateId}" aria-label="查看任务 #${latest.taskId} 详情与日志" title="${attr(statusTitle)}"><span class="build-task-glyph" aria-hidden="true">${status.glyph}</span><span class="build-task-text" title="${attr(statusTitle)}">#${latest.taskId} ${esc(status.state)}${status.tag ? ` · ${esc(status.shortTag || status.tag)}` : ''}</span></button>
+          ${tag ? `<button class="copy-full" data-copy="${attr(tag)}" aria-label="复制镜像 Tag" title="复制 Tag ${attr(tag)}">复制 Tag</button>` : ''}
+          <button class="build-detail-link" data-task="${latest.taskId}" data-template="${template.templateId}" aria-label="打开任务 #${latest.taskId} 详情与日志">详情与日志 ›</button>
+        </div>`
+      : `<div class="build-taskline"><span class="build-task-empty">暂无构建记录</span></div>`
+    return `<article class="build-card${focused ? ' is-focused' : ''}" data-template-id="${template.templateId}">
       <div class="build-head">
         <h3 title="${attr(template.name)}">${esc(template.name)}</h3>
-        <span class="build-badge">${esc(buildType)}</span>
+        <span class="build-badge">${esc(meta.buildType)}</span>
+        <div class="build-actions">${actions}</div>
       </div>
-      <p class="build-target" title="${attr(targetParts.join(' · '))}">绑定目标：${esc(targetParts.join(' · '))}</p>
-      <div class="image-box">
-        <div class="image-head">
-          <strong class="image-tag" title="${attr(tag || latest?.stateDesc || '暂无镜像标签')}">${esc(tag || latest?.stateDesc || '暂无镜像标签')}</strong>
-          ${tag ? `<button class="copy-full" data-copy="${attr(tag)}" aria-label="复制镜像 Tag">复制 Tag</button>` : ''}
-        </div>
-        ${fullRef ? `<code class="image-full" title="${attr(fullRef)}">${esc(fullRef)}</code>` : ''}
-        ${digest ? `<code class="image-digest" title="${attr(image.imageDigest)}">${esc(digest)}</code>` : ''}
-        ${latest?.taskId && fullRef ? `<div class="build-links"><button class="button build-link" data-copy="${attr(fullRef)}">复制镜像</button></div>` : ''}
-        ${logArtifactsHtml(latest)}
-      </div>
-      ${latest?.taskId ? (logOpen ? `<div class="build-log-box${logTone}">
-        <div class="build-log-meta">
-          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}${running ? ' · 实时轮询中' : ''}</span>
-          <div class="build-log-actions">
-            <button class="log-open" data-build-log="${latest.taskId}">收起</button>
-            <button class="log-open" data-task="${latest.taskId}" data-template="${template.templateId}">${logPending ? '加载中…' : '状态与日志 ›'}</button>
-          </div>
-        </div>
-        <pre class="build-log" aria-label="最近构建日志预览">${esc(logText)}${logState?.error ? `\n⚠ ${logState.error}` : ''}</pre>
-      </div>` : `<div class="build-log-box is-collapsed">
-        <button class="build-log-toggle" data-build-log="${latest.taskId}" aria-expanded="false">
-          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}${running ? ' · 运行中' : ''}</span>
-          <strong>查看日志 ›</strong>
-        </button>
-      </div>`) : ''}
-      <div class="build-footer">
-        <div class="build-links">
-          ${artifactUrl ? `<button class="button build-link" data-open="${attr(artifactUrl)}" title="打开 ${attr(artifactText)}">${esc(artifactText)} ↗</button>` : ''}
-          ${buildHistoryUrl ? `<button class="button build-link" data-open="${attr(buildHistoryUrl)}">构建记录</button>` : ''}
-          ${templateUrl ? `<button class="button build-link" data-open="${attr(templateUrl)}">模板页 ↗</button>` : ''}
-        </div>
-        <div class="build-actions">
-          ${canPushTemplate ? `<button class="button push-template-button" data-push-template="${template.templateId}" data-push-tag="${attr(tag)}">推镜像</button>` : ''}
-          <button class="button primary build-start-button" data-build="${template.templateId}">一键构建</button>
-        </div>
-      </div>
+      ${taskLine}
     </article>`
   }).join('')
 }
-
 function itemByKey(key) { return state.snapshot?.apps?.find(item => appKey(item) === key) || null }
 function drawerHtml() {
   if (!state.drawer) return ''
@@ -1359,19 +1389,44 @@ function taskDrawerHtml(d) {
   const task = d.data?.task
   if (!task) return `<div class="empty">未找到任务状态。</div>`
   const full = task.image ? fullImageRefOf(task.image) : ''
+  const digestRaw = String(task.image?.imageDigest || '')
+  const digest = shortDigest(digestRaw)
+  const tag = normalizeImageTag(task.image?.imageTag || '')
+  const templateId = d.templateId ?? task.templateId ?? null
+  const template = templateId !== null && templateId !== undefined ? (state.snapshot?.buildTemplates || []).find(row => String(row.templateId) === String(templateId)) : null
+  const detail = templateId !== null && templateId !== undefined ? state.snapshot?.templateDetails?.[String(templateId)] : null
+  const meta = template ? templateMeta(template, detail) : null
   const push = task.pushMeta || d.pushMeta
   const pushTag = normalizeImageTag(push?.imageTag)
   const pushRepoImage = [push?.remoteRepo, push?.imageName].filter(Boolean).join('/')
   const pushImageText = push ? `${pushRepoImage || push.imageName || ''}${pushTag ? `:${pushTag}` : ''}` : ''
   const pushSucceeded = Boolean(push && task.phase === 'succeeded')
   const noImage = task.kind !== 'push-image' && !push && !full && task.terminal && task.phase === 'succeeded'
+  const isPushTask = task.kind === 'push-image'
+  const logArtifacts = logArtifactsHtml(task)
+  const artifactLinks = []
+  if (meta?.artifactUrl) artifactLinks.push(`<button class="button build-link" data-open="${attr(meta.artifactUrl)}" title="打开 ${attr(meta.artifactText)}">${esc(meta.artifactText)} ↗</button>`)
+  if (meta?.buildHistoryUrl) artifactLinks.push(`<button class="button build-link" data-open="${attr(meta.buildHistoryUrl)}">构建记录</button>`)
+  if (meta?.templateUrl) artifactLinks.push(`<button class="button build-link" data-open="${attr(meta.templateUrl)}">模板页 ↗</button>`)
+  const pushAction = meta?.canPushTemplate && templateId !== null && templateId !== undefined && tag
+    ? `<div class="build-links"><button class="button push-template-button" data-push-template="${attr(templateId)}" data-push-tag="${attr(tag)}">推镜像</button></div>`
+    : ''
+  const artifactBody = !isPushTask ? `<div class="section artifact-section"><div class="section-title">完整产物</div>
+    <div class="image-ref">
+      ${full ? `<span class="section-title">完整镜像 Ref</span><div class="copy-row"><code class="image-full" title="${attr(full)}">${esc(full)}</code><button class="button" data-copy="${attr(full)}">复制完整镜像</button></div>` : ''}
+      ${digest ? `<div class="artifact-digest"><span class="section-title">Digest</span><code class="image-digest" title="${attr(digestRaw)}">${esc(digest)}</code></div>` : ''}
+      ${pushAction}
+      ${logArtifacts}
+      ${artifactLinks.length ? `<div class="build-links artifact-links">${artifactLinks.join('')}</div>` : ''}
+      ${!full && !digest && !pushAction && !logArtifacts && !artifactLinks.length ? '<div class="meta">该任务暂无可展示产物。</div>' : ''}
+    </div>
+  </div>` : ''
   return `<div class="notice ${task.phase === 'failed' ? 'error' : task.phase === 'succeeded' ? 'success' : ''}"><b>${task.phase === 'failed' ? '⛔' : task.terminal ? '✓' : '◌'}</b><div><strong>${esc(task.stateDesc)}${!task.terminal ? ' · 自动轮询中' : ''}</strong><span>任务 #${task.taskId}${task.kind === 'push-image' ? ' · 镜像推送' : ''}${task.error ? ` · ${esc(task.error)}` : ''}${!task.terminal ? '（每 3 秒刷新状态与日志）' : ''}</span></div></div>
     ${pushSucceeded ? `<div class="notice success"><b>✓</b><div><strong>推送成功</strong><span>已推送 ${esc(pushImageText)} → ${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})</span></div></div>` : ''}
     ${push ? `<div class="kv"><span>推送来源</span><b class="value">${esc(push.sourceAppName || push.sourceAppId || '—')}</b><span>目标集群</span><b class="value">${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})</b><span>镜像</span><b class="value mono">${esc(pushImageText)}</b></div>` : ''}
-    ${full ? `<div class="image-ref"><span class="section-title">镜像标签优先</span><div class="copy-row"><strong title="${attr(full)}">${esc(normalizeImageTag(task.image?.imageTag) || full)}</strong><button class="button" data-copy="${attr(full)}">复制镜像</button></div></div>` : ''}
     ${noImage && !task.logArtifacts?.noImageNotice ? `<div class="notice"><b>ℹ</b><div><span>${esc('无镜像构建已完成，产物由构建脚本发布，可查看构建日志')}</span></div></div>` : ''}
-    ${logArtifactsHtml(task)}
-    <div class="section"><div class="section-title">日志（限高，可滚动）</div><pre class="log">${esc(d.data?.log || '点击“刷新日志”加载。')}</pre></div>
+    ${artifactBody}
+    <div class="section"><div class="section-title">${task.terminal ? '历史日志' : '实时日志'}（限高，可滚动）</div><pre class="log">${esc(d.data?.log || '点击“刷新日志”加载。')}</pre></div>
     <div class="form-actions">${!task.terminal ? `<button class="button danger" data-cancel-task="${task.taskId}">取消任务…</button>` : ''}<button class="button" data-refresh-task="${task.taskId}">刷新状态</button><button class="button" data-log-task="${task.taskId}">刷新日志</button>${task.taskUrl ? `<button class="button link" data-open="${attr(task.taskUrl)}">CCloud 任务</button>` : ''}</div>`
 }
 function dbChangeDrawerHtml(d, item) {
@@ -1523,6 +1578,7 @@ async function loadProjects() {
 }
 async function loadProject(force) {
   const previous = scopeKey()
+  hideToast()
   stopAllPolling()
   state.loading = !state.snapshot; state.refreshing = Boolean(force); state.error = ''; state.drawer = null; state.menu = ''; state.modal = null; render()
   try {
@@ -1536,7 +1592,7 @@ async function loadProject(force) {
       state.buildLogs = new Map(); state.buildLogPending = new Set(); state.buildLogOpen = new Set(); state.tasks = new Map()
       state.runtime = new Map(); state.runtimeLoading = new Set(); state.routes = new Map(); state.debug = new Map()
       state.env = 'all'; state.expanded = null; state.search = ''
-      state.templateSearchKeyword = ''; state.templateSearchError = ''
+      state.templateSearchKeyword = ''; state.templateSearchError = ''; state.remoteSearchOpen = false; state.focusTask = null
       restoreUi()
       state.runtime = new Map(); state.runtimeLoading = new Set()
     }
@@ -1625,6 +1681,19 @@ async function searchBuildTemplates() {
   render()
 }
 
+function findTaskSeed(templateId, taskId) {
+  const id = templateId !== null && templateId !== undefined ? String(templateId) : null
+  const candidates = []
+  if (id) {
+    candidates.push(state.tasks.get(templateId))
+    const detail = state.snapshot?.templateDetails?.[id]
+    candidates.push(detail?.latestBuild, state.snapshot?.localLatestBuilds?.[id])
+  }
+  if (taskId !== null && taskId !== undefined) {
+    for (const task of state.tasks.values()) if (String(task?.taskId) === String(taskId)) candidates.push(task)
+  }
+  return candidates.find(task => task && (taskId === null || taskId === undefined || String(task.taskId) === String(taskId))) || null
+}
 async function openDrawer(type, key, extra = {}) {
   state.menu = ''
   const titles = { runtime: '容器状态监控', versions: '版本管理', canary: '灰发', routes: '域名与路由', debug: '本地调试', push: '推送镜像', databases: '数据库与缓存', deploy: '发布', task: '任务状态与日志', 'db-change': '数据库变更' }
@@ -1662,7 +1731,13 @@ async function openDrawer(type, key, extra = {}) {
     state.drawer.taskId = extra.taskId
     state.drawer.taskKind = extra.kind || 'build'
     state.drawer.templateId = extra.templateId ?? null
-    await refreshTask(extra.taskId, { initial: true })
+    const seed = extra.task || findTaskSeed(extra.templateId, extra.taskId)
+    if (seed && String(seed.taskId) === String(extra.taskId)) {
+      state.drawer.data = { ...(state.drawer.data || {}), task: seed }
+      state.drawer.loading = false
+      render()
+    }
+    await refreshTask(extra.taskId, { initial: true, silent: Boolean(seed) })
     if (state.drawer?.type === 'task' && !state.drawer.error) await loadTaskLog(extra.taskId, { initial: true })
     if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(extra.taskId, 3000)
     return
@@ -1788,6 +1863,8 @@ async function refreshTask(taskId, { initial = false, silent = false } = {}) {
     })
     if (!result.ok || !result.task) throw new Error(buildErrorText(result))
     if (state.drawer?.type !== 'task') return
+    if (!result.task.terminal) state.focusTask = { taskId: result.task.taskId, at: Date.now() }
+    else if (known && !known.terminal) state.focusTask = { taskId: result.task.taskId, at: Date.now() }
     state.drawer.data = { ...(state.drawer.data || {}), task: result.task }
     state.drawer.loading = false
     if (state.drawer.templateId) state.tasks.set(state.drawer.templateId, result.task)
@@ -1926,10 +2003,12 @@ async function submitBuild(form) {
       state.buildLogPending.delete(String(result.task.taskId))
     }
     state.modal = null
+    state.focusTask = { taskId: result.task.taskId, at: Date.now() }
     toast(result.message || `已触发构建 #${result.task.taskId}（${branch}）`)
     render()
     if (!result.task.terminal) scheduleBuildStatusPoll(result.task.taskId, buildTaskMeta(template, detail), 2500)
     else if (state.buildLogOpen.has(String(result.task.taskId))) void loadBuildLog(result.task.taskId, { initial: true })
+    await openDrawer('task', '', { taskId: result.task.taskId, templateId: template.templateId, kind: 'build', subtitle: `任务 #${result.task.taskId} · ${template.name}`, task: result.task })
   } catch (error) {
     if (!state.modal || state.modal.kind !== 'build') return
     state.modal.submitting = false
@@ -2304,9 +2383,16 @@ app.addEventListener('click', async event => {
   if (target.dataset.close === 'modal') { closeModal(); return }
   if (target.dataset.confirm !== undefined) { await runConfirmed(); return }
   const action = target.dataset.action
-  if (action === 'refresh') { await loadProject(true); return }
+  if (action === 'refresh') { hideToast(); await loadProject(true); return }
   if (action === 'env-recheck') { await checkCliEnvironment(); return }
   if (action === 'init-config') { await initCcloudConfig(); return }
+  if (action === 'toggle-remote-search') {
+    state.remoteSearchOpen = !state.remoteSearchOpen
+    state.templateSearchError = ''
+    render()
+    if (state.remoteSearchOpen) document.getElementById('template-keyword')?.focus()
+    return
+  }
   if (action === 'search-templates') { await searchBuildTemplates(); return }
   if (target.dataset.tabJump) { hideToast(); state.tab = target.dataset.tabJump; persistUi(); render(); return }
   if (target.dataset.tab) { hideToast(); state.tab = target.dataset.tab; persistUi(); render(); return }
