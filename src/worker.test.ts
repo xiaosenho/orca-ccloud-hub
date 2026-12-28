@@ -1228,21 +1228,57 @@ apps:
     })
     assert.equal(unconfirmedReq.ok, false)
 
-    const auditOk = await worker.request('hub.auditDatabaseSql', {
+    const auditCallsBefore = invokedArgs.filter((a) => a[1] === 'sql-audit').length
+    const missingVerifyAudit = await worker.request('hub.auditDatabaseSql', {
       projectPath: repoDir,
-      clusterId: 50,
-      resourceId: 201,
-      engine: 'MySQL',
+      clusterId: 101,
+      resourceId: 301,
+      engine: 'PolarDB',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;',
+      needVerify: true,
+      verifyStep: '  '
+    })
+    assert.equal(missingVerifyAudit.ok, false)
+    assert.match(missingVerifyAudit.error ?? '', /verifyStep/)
+    assert.equal(invokedArgs.filter((a) => a[1] === 'sql-audit').length, auditCallsBefore)
+
+    const dbChangeCallsBeforeMissing = invokedArgs.filter((a) => a[1] === 'database-change').length
+    const missingVerifyChange = await worker.request('hub.startDatabaseChange', {
+      projectPath: repoDir,
+      clusterId: 101,
+      resourceId: 301,
+      engine: 'PolarDB',
+      sql: 'ALTER TABLE t ADD COLUMN c INT;',
+      needVerify: true,
+      confirmed: true
+    })
+    assert.equal(missingVerifyChange.ok, false)
+    assert.equal(missingVerifyChange.outcome, 'failed')
+    assert.match(missingVerifyChange.message, /verifyStep/)
+    assert.equal(invokedArgs.filter((a) => a[1] === 'database-change').length, dbChangeCallsBeforeMissing)
+
+    // PRO DB audit & change work without DBA approval or verify flags and must NOT inject defaults
+    const proAuditOk = await worker.request('hub.auditDatabaseSql', {
+      projectPath: repoDir,
+      clusterId: 101,
+      resourceId: 301,
+      engine: 'PolarDB',
       sql: 'ALTER TABLE t ADD COLUMN c INT;'
     })
-    assert.equal(auditOk.ok, true)
+    assert.equal(proAuditOk.ok, true)
+    const lastProAuditArgs = invokedArgs.filter((a) => a[1] === 'sql-audit').at(-1) ?? []
+    assert.ok(!lastProAuditArgs.includes('--need-dba-approval'))
+    assert.ok(!lastProAuditArgs.includes('--no-need-dba-approval'))
+    assert.ok(!lastProAuditArgs.includes('--need-verify'))
+    assert.ok(!lastProAuditArgs.includes('--no-need-verify'))
+    assert.ok(!lastProAuditArgs.includes('--verify-step'))
 
     const dbChangeCallsBefore = invokedArgs.filter((a) => a[1] === 'database-change').length
     const dbChangeRes = await worker.request('hub.startDatabaseChange', {
       projectPath: repoDir,
-      clusterId: 50,
-      resourceId: 201,
-      engine: 'MySQL',
+      clusterId: 101,
+      resourceId: 301,
+      engine: 'PolarDB',
       sql: 'ALTER TABLE t ADD COLUMN c INT;',
       confirmed: true
     })
@@ -1253,6 +1289,12 @@ apps:
       1,
       'Must NEVER auto-retry database-change on STARTED_UNCONFIRMED'
     )
+    const lastDbChangeArgs = invokedArgs.filter((a) => a[1] === 'database-change').at(-1) ?? []
+    assert.ok(!lastDbChangeArgs.includes('--need-dba-approval'))
+    assert.ok(!lastDbChangeArgs.includes('--no-need-dba-approval'))
+    assert.ok(!lastDbChangeArgs.includes('--need-verify'))
+    assert.ok(!lastDbChangeArgs.includes('--no-need-verify'))
+    assert.ok(!lastDbChangeArgs.includes('--verify-step'))
 
     await worker.deactivate()
   } finally {

@@ -1580,15 +1580,52 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     assert.ok(explicitArgs.includes('--verify-step'))
     assert.ok(explicitArgs.includes('--yes'))
 
+    // When needVerify === true, empty/missing verifyStep MUST be rejected before running CLI
+    let rejectedAuditCalls = 0
+    const missingStepAudit = await runPipelineSqlAudit({
+      cliPath: '/usr/local/bin/ccloud-cli',
+      clusterId: 101,
+      resourceId: 301,
+      sql: 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;',
+      needVerify: true,
+      verifyStep: '   ',
+      execFileRunner: async () => {
+        rejectedAuditCalls++
+        return { stdout: '{}', stderr: '', exitCode: 0 }
+      }
+    })
+    assert.equal(missingStepAudit.ok, false)
+    assert.match(missingStepAudit.error ?? '', /verifyStep/)
+    assert.equal(rejectedAuditCalls, 0)
+
+    let rejectedChangeCalls = 0
+    const missingStepChange = await runPipelineDatabaseChange({
+      cliPath: '/usr/local/bin/ccloud-cli',
+      clusterId: 101,
+      resourceId: 301,
+      sql: 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;',
+      needVerify: true,
+      execFileRunner: async () => {
+        rejectedChangeCalls++
+        return { stdout: '{}', stderr: '', exitCode: 0 }
+      }
+    })
+    assert.equal(missingStepChange.ok, false)
+    assert.equal(missingStepChange.outcome, 'failed')
+    assert.match(missingStepChange.message, /verifyStep/)
+    assert.equal(rejectedChangeCalls, 0)
+
     // Verify temp SQL file exists during CLI execution and is deleted in finally!
     let observedSqlFile = ''
     let observedContent = ''
+    let observedAuditArgs: string[] = []
     const auditRes = await runPipelineSqlAudit({
       cliPath: '/usr/local/bin/ccloud-cli',
       clusterId: 50,
       resourceId: 201,
       sql: 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;',
       execFileRunner: async (_file, args) => {
+        observedAuditArgs = [...args]
         const idx = args.indexOf('--sql-file')
         observedSqlFile = args[idx + 1] ?? ''
         observedContent = await readFile(observedSqlFile, 'utf8')
@@ -1604,6 +1641,11 @@ describe('url.ts & ccloud-ops.ts — guards, runtime, local-debug, routes, pipel
     assert.equal(auditRes.ok, true)
     assert.equal(auditRes.passed, true)
     assert.equal(observedContent, 'ALTER TABLE demo ADD COLUMN remark VARCHAR(64) NULL;')
+    assert.ok(!observedAuditArgs.includes('--need-dba-approval'))
+    assert.ok(!observedAuditArgs.includes('--no-need-dba-approval'))
+    assert.ok(!observedAuditArgs.includes('--need-verify'))
+    assert.ok(!observedAuditArgs.includes('--no-need-verify'))
+    assert.ok(!observedAuditArgs.includes('--verify-step'))
     await assert.rejects(() => access(observedSqlFile), /ENOENT/)
 
     const parsedAudit = parseSqlAuditOutput(

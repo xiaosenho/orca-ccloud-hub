@@ -2498,6 +2498,16 @@ export async function runPipelineSqlAudit(params: {
       error: 'SQL 长度超过 1MB 上限'
     }
   }
+  if (params.needVerify === true && !params.verifyStep?.trim()) {
+    return {
+      ok: false,
+      passed: null,
+      summary: '缺少验收步骤',
+      warnings: [],
+      details: [],
+      error: '已勾选执行后验证，请填写验收步骤（verifyStep）'
+    }
+  }
 
   return await withTempSqlFile(cleanSql, async (sqlFilePath) => {
     const args = buildDatabaseChangeCliArgs('sql-audit', {
@@ -2614,6 +2624,20 @@ export async function runPipelineDatabaseChange(params: {
       currentSeq: null,
       warning: null,
       message: 'SQL 长度超过 1MB 上限'
+    }
+  }
+  if (params.needVerify === true && !params.verifyStep?.trim()) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: null,
+      message: '已勾选执行后验证，请填写验收步骤（verifyStep）'
     }
   }
 

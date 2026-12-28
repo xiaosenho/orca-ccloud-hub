@@ -1558,17 +1558,17 @@ function dbChangeDrawerHtml(d, item) {
   const statusItems = d.statusResults || []
   const statusHtml = d.statusError ? `<div class="notice error"><b>⛔</b><div><strong>只读状态查询失败</strong><span>${esc(d.statusError)}</span></div></div>` : statusItems.length ? `<div class="section"><div class="section-title">数据库变更流水线（只读）</div>${statusItems.map(row => `<div class="version-card"><div class="version-head"><strong data-full-text="${attr(row.name)}">${esc(row.name)}</strong><span class="state-badge">${esc(row.state || '—')}</span></div><div class="version-meta"><span>#${row.pipelineId}${row.psdcloudId && row.psdcloudId !== row.pipelineId ? ` · psdcloud ${row.psdcloudId}` : ''}</span>${row.currentNode ? `<span>节点：${esc(row.currentNode.title || '—')}${row.currentNode.state ? `（${esc(row.currentNode.state)}）` : ''}</span>` : ''}${row.updateTime ? `<span>更新 ${esc(row.updateTime)}</span>` : ''}</div>${row.pipelineUrl ? `<div class="actions"><button class="button" data-open="${attr(row.pipelineUrl)}">打开流水线 ↗</button></div>` : ''}</div>`).join('')}</div>` : ''
   return `<div class="kv"><span>目标数据库</span><b class="value">${esc(db.engine)} · ${esc(db.identity)}</b><span>连接目标</span><b class="value mono" data-full-text="${attr(databaseTarget(db))}">${esc(databaseTarget(db))}</b><span>资源</span><b class="value">${esc(item ? `${envLabel(item)} · ${item.appName} · 集群 ${item.clusterId}` : '—')}</b></div>
-    ${pro ? `<div class="notice error"><b>⛔</b><div><strong>PRO 环境数据库变更（高危）</strong><span>PRO 环境变更必须勾选 DBA 审批并由审批流程放行；提交前请仔细核对 SQL 与影响范围。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>数据库变更会创建真实流水线</strong><span>请先完成 SQL 预审，通过后仍需二次确认才会提交。</span></div></div>`}
+    ${pro ? `<div class="notice error"><b>⛔</b><div><strong>PRO 环境数据库变更（高危）</strong><span>提交前请仔细核对 SQL 与影响范围，按需勾选 DBA 审批或执行后验证；请先完成 SQL 预审，通过后仍需二次确认才会提交。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>数据库变更会创建真实流水线</strong><span>请先完成 SQL 预审，通过后仍需二次确认才会提交。</span></div></div>`}
     ${submitHtml}
     ${d.finalized ? `<div class="notice"><b>🔒</b><div><strong>已提交，禁止重复提交</strong><span>${['started_unconfirmed', 'outcome_unknown'].includes(submit?.outcome) ? '上次发起状态不确定，请使用下方“只读查询流水线状态”核对，确认安全后再由人工处理。' : '本次变更流水线已创建，如需继续操作请前往 CCloud 流水线。'}</span><div class="notice-actions"><button class="button" data-db-status="1"${d.statusChecking ? ' disabled' : ''}>${d.statusChecking ? '查询中…' : '只读查询流水线状态'}</button><button class="button" data-db-status-search="1"${d.statusChecking ? ' disabled' : ''}>查询历史变更流水线</button></div></div></div>` : ''}
     <form class="form" data-form="db-change" data-key="${attr(d.key)}" data-index="${d.dbIndex ?? 0}">
       <label class="field">SQL 语句<textarea name="sql" required placeholder="输入待预审 SQL，例如 ALTER TABLE ..."${d.finalized ? ' disabled' : ''}>${esc(sql)}</textarea></label>
       ${containsCreateIndex(sql) ? `<div class="notice"><b>⚠</b><div><strong>检测到 CREATE INDEX 语句</strong><span>CREATE INDEX 可能锁表或耗时较长，请确认 DBA 审批、执行窗口与表规模。</span></div></div>` : ''}
-      <label class="check-row"><input type="checkbox" name="needDbaApproval"${d.needDbaApproval ? ' checked' : ''}${pro || d.finalized ? ' disabled' : ''}> 需要 DBA 审批${pro ? '（PRO 环境必须）' : ''}</label>
-      <label class="check-row"><input type="checkbox" name="needVerify"${d.needVerify ? ' checked' : ''}${d.finalized ? ' disabled' : ''}> 执行后验证</label>
-      ${d.needVerify ? `<label class="field">验收步骤（verifyStep）<input name="verifyStep" value="${attr(verifyStep)}" placeholder="例如：验证新表结构与数据行数"${d.finalized ? ' disabled' : ''}></label>` : ''}
+      <label class="check-row"><input type="checkbox" name="needDbaApproval"${d.needDbaApproval ? ' checked' : ''}${d.finalized ? ' disabled' : ''}> 需要 DBA 审批（可选）</label>
+      <label class="check-row"><input type="checkbox" name="needVerify"${d.needVerify ? ' checked' : ''}${d.finalized ? ' disabled' : ''}> 执行后验证（可选）</label>
+      ${d.needVerify ? `<label class="field">验收步骤（verifyStep，必填）<input name="verifyStep" value="${attr(verifyStep)}" placeholder="例如：验证新表结构与数据行数"${d.finalized ? ' disabled' : ''}></label>` : ''}
       ${auditHtml}
-      ${d.needDbaApproval && containsCreateIndex(sql) ? `<div class="helper-text">已勾选 DBA 审批；CREATE INDEX 与 PRO 环境变更需审批通过后才会推进。</div>` : ''}
+      ${d.needDbaApproval && containsCreateIndex(sql) ? `<div class="helper-text">已勾选 DBA 审批；变更将进入 DBA 审批流程，同时请留意 CREATE INDEX 的锁表与语法限制。</div>` : ''}
       <div class="form-actions">
         <button class="button" type="button" data-db-audit="1"${d.auditing || d.finalized || !sql.trim() ? ' disabled' : ''}>${d.auditing ? '预审中…' : 'SQL 预审'}</button>
         <button class="button danger solid" type="submit"${d.submitting || d.finalized || !sql.trim() || audit?.passed !== true ? ' disabled' : ''} title="${audit?.passed === true ? '' : '请先完成 SQL 预审并通过'}">${d.submitting ? '提交中…' : '提交数据库变更…'}</button>
@@ -1823,7 +1823,7 @@ async function openDrawer(type, key, extra = {}) {
     const { db } = databaseAt(key, index)
     state.drawer = {
       type, key, dbIndex: index, title: titles[type], subtitle: item && db ? `${envLabel(item)} · ${db.engine} · ${db.identity}` : subtitle,
-      loading: false, error: '', data: {}, sql: '', needDbaApproval: isPro(item), needVerify: true, verifyStep: '',
+      loading: false, error: '', data: {}, sql: '', needDbaApproval: false, needVerify: false, verifyStep: '',
       auditing: false, auditResult: null, auditError: '', submitting: false, submitResult: null, finalized: false,
       statusChecking: false, statusResults: null, statusError: ''
     }
@@ -2350,12 +2350,13 @@ async function openDbStudio(key, index) {
 }
 function openDbChangeDrawer(key, index) { return openDrawer('db-change', key, { dbIndex: index }) }
 function dbAuditPayload(d, item, db) {
-  const needDbaApproval = isPro(item) ? true : Boolean(d.needDbaApproval)
+  const needDbaApproval = Boolean(d.needDbaApproval)
   const needVerify = Boolean(d.needVerify)
   const verifyStep = String(d.verifyStep || '').trim()
   return {
     projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql: String(d.sql || ''),
-    needDbaApproval, needVerify, ...(needVerify && verifyStep ? { verifyStep } : {})
+    ...(needDbaApproval ? { needDbaApproval: true } : {}),
+    ...(needVerify ? { needVerify: true, ...(verifyStep ? { verifyStep } : {}) } : {})
   }
 }
 async function auditDatabaseSqlDrawer() {
@@ -2366,11 +2367,16 @@ async function auditDatabaseSqlDrawer() {
   const form = app.querySelector('.drawer [data-form="db-change"]')
   if (form) {
     const sqlField = form.querySelector('[name="sql"]')
+    const dbaField = form.querySelector('[name="needDbaApproval"]')
+    const verifyCheck = form.querySelector('[name="needVerify"]')
     const verifyField = form.querySelector('[name="verifyStep"]')
     if (sqlField) d.sql = sqlField.value
+    if (dbaField) d.needDbaApproval = Boolean(dbaField.checked)
+    if (verifyCheck) d.needVerify = Boolean(verifyCheck.checked)
     if (verifyField) d.verifyStep = verifyField.value
   }
   if (!String(d.sql || '').trim()) { toast('请先输入待预审的 SQL 语句'); return }
+  if (d.needVerify && !String(d.verifyStep || '').trim()) { toast('已勾选执行后验证，请填写验收步骤（verifyStep）'); return }
   d.auditing = true; d.auditError = ''; d.auditResult = null
   render()
   try {
@@ -2393,16 +2399,19 @@ async function submitDatabaseChange(form) {
   if (!isDbChangeEligible(db)) throw new Error('该数据库类型或资源不满足数据库变更条件')
   const values = new FormData(form), sql = String(values.get('sql') || form.querySelector('[name="sql"]')?.value || '').trim(), needVerify = values.has('needVerify')
   if (!sql) throw new Error('请输入 SQL 语句')
-  const needDbaApproval = isPro(item) ? true : values.has('needDbaApproval')
+  const needDbaApproval = values.has('needDbaApproval')
   d.sql = sql; d.needDbaApproval = needDbaApproval; d.needVerify = needVerify
   d.verifyStep = String(values.get('verifyStep') ?? d.verifyStep ?? '')
-  if (d.auditResult?.passed !== true) throw new Error('请先完成 SQL 预审并通过后再提交')
   const verifyStep = String(d.verifyStep || '').trim()
+  if (needVerify && !verifyStep) throw new Error('已勾选执行后验证，请填写验收步骤（verifyStep）')
+  if (d.auditResult?.passed !== true) throw new Error('请先完成 SQL 预审并通过后再提交')
   const payload = {
     projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql,
-    needDbaApproval, needVerify, ...(needVerify && verifyStep ? { verifyStep } : {}), confirmed: true
+    ...(needDbaApproval ? { needDbaApproval: true } : {}),
+    ...(needVerify ? { needVerify: true, verifyStep } : {}),
+    confirmed: true
   }
-  askConfirm('确认创建数据库变更', d.auditResult.summary || 'SQL 预审已通过。', `${envLabel(item)} · ${db.engine} · ${db.identity} · ${needDbaApproval ? 'DBA 审批' : '无需 DBA 审批'} · ${sql.slice(0, 80)}`, async () => {
+  askConfirm('确认创建数据库变更', d.auditResult.summary || 'SQL 预审已通过。', `${envLabel(item)} · ${db.engine} · ${db.identity} · ${needDbaApproval ? 'DBA 审批' : '默认审批策略'}${needVerify ? ` · 验收：${verifyStep}` : ''} · ${sql.slice(0, 80)}`, async () => {
     d.submitting = true; render()
     let result
     try { result = await request('hub.startDatabaseChange', payload) }
@@ -2584,10 +2593,8 @@ app.addEventListener('change', async event => {
   if (state.modal?.kind === 'build' && target.name === 'incremental') { state.modal.incremental = target.checked; return }
   if (state.drawer?.type === 'db-change' && target.closest('[data-form="db-change"]')) {
     const d = state.drawer
-    const { item } = databaseAt(d.key, d.dbIndex ?? 0)
-    const pro = Boolean(item && isPro(item))
     if (target.name === 'needVerify') d.needVerify = target.checked
-    else if (target.name === 'needDbaApproval') d.needDbaApproval = pro ? true : target.checked
+    else if (target.name === 'needDbaApproval') d.needDbaApproval = target.checked
     else return
     d.auditResult = null; d.auditError = ''
     render()

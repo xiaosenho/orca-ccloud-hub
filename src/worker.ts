@@ -2505,6 +2505,18 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         }
       }
 
+      const verifyStep = String(input.verifyStep ?? '').trim()
+      if (input.needVerify === true && !verifyStep) {
+        return {
+          ok: false,
+          passed: null,
+          summary: '缺少验收步骤',
+          warnings: [],
+          details: [],
+          error: '已勾选执行后验证，请填写验收步骤（verifyStep）'
+        }
+      }
+
       const cliRes = await resolveReadyCliPath(ctx.signal)
       if (!cliRes.cliPath) {
         return {
@@ -2525,9 +2537,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           clusterId: input.clusterId,
           resourceId: input.resourceId,
           sql: input.sql,
-          needDbaApproval: input.needDbaApproval,
-          needVerify: input.needVerify,
-          verifyStep: input.verifyStep,
+          ...(input.needDbaApproval === true ? { needDbaApproval: true } : {}),
+          ...(input.needVerify === true ? { needVerify: true, verifyStep } : {}),
           signal: controller.signal,
           timeoutMs: dbChangeTimeoutMs,
           execFileRunner
@@ -2581,6 +2592,22 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         }
       }
 
+      const verifyStep = String(input.verifyStep ?? '').trim()
+      if (input.needVerify === true && !verifyStep) {
+        return {
+          ok: false,
+          outcome: 'failed' as const,
+          psdcloudId: null,
+          pipelineId: null,
+          pipelineState: null,
+          templateCode: null,
+          pipelineUrl: null,
+          currentSeq: null,
+          warning: null,
+          message: '已勾选执行后验证，请填写验收步骤（verifyStep）'
+        }
+      }
+
       const cliRes = await resolveReadyCliPath(ctx.signal)
       if (!cliRes.cliPath) {
         return {
@@ -2608,9 +2635,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           clusterId: input.clusterId,
           resourceId: input.resourceId,
           sql: input.sql,
-          needDbaApproval: input.needDbaApproval,
-          needVerify: input.needVerify,
-          verifyStep: input.verifyStep,
+          ...(input.needDbaApproval === true ? { needDbaApproval: true } : {}),
+          ...(input.needVerify === true ? { needVerify: true, verifyStep } : {}),
           ccloudOrigin,
           apps: parsed.apps,
           signal: controller.signal,
