@@ -67,7 +67,16 @@ function groupServices(items) {
   }
   return [...groups.entries()].sort(([a, aItems], [b, bItems]) => bItems.length - aItems.length || a.localeCompare(b, 'zh-CN'))
 }
-function request(name, input) { return input === undefined ? orca.plugin.request(name) : orca.plugin.request(name, input) }
+function jsonInput(value) {
+  if (Array.isArray(value)) return value.map(jsonInput)
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) if (item !== undefined) out[key] = jsonInput(item)
+    return out
+  }
+  return value
+}
+function request(name, input) { return input === undefined ? orca.plugin.request(name) : orca.plugin.request(name, jsonInput(input)) }
 function openExternal(url) {
   if (!url) return
   try {
@@ -382,7 +391,7 @@ function buildsHtml() {
           ${buildHistoryUrl ? `<button class="button build-link" data-open="${attr(buildHistoryUrl)}">构建记录</button>` : ''}
         </div>
         <div class="build-actions">
-          <button class="button push-template-button" data-push-template="${template.templateId}"${matchedApp ? '' : ' disabled title="未找到绑定应用，暂不能从模板推镜像"'}>推镜像</button>
+          <button class="button push-template-button" data-push-template="${template.templateId}" data-push-tag="${attr(tag)}"${matchedApp ? '' : ' disabled title="未找到绑定应用，暂不能从模板推镜像"'}>推镜像</button>
           <button class="button primary build-start-button" data-build="${template.templateId}">一键构建</button>
         </div>
       </div>
@@ -440,14 +449,35 @@ function debugDrawerHtml(d, item) {
       <div class="form-actions"><button class="button primary" type="submit">添加规则</button></div>
     </form>`
 }
+function pushTagChoices(d) {
+  const runtime = d.data?.runtime
+  const rows = [], seen = new Set()
+  const add = (tag, label) => {
+    const clean = String(tag || '').trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    rows.push({ value: clean, label: label || clean })
+  }
+  const prefill = String(d.prefillTag || '').trim()
+  if (prefill) add(prefill, `★ ${prefill} (最近构建)`)
+  for (const image of runtime?.images || []) add(image.tag, image.tag + (image.buildTime ? ` · ${new Date(image.buildTime).toLocaleString()}` : ''))
+  const current = runtime?.primaryVersion?.imageTag
+  if (current) add(current, `${current} (当前运行)`)
+  return rows
+}
 function pushDrawerHtml(d, item) {
   const data = d.data || {}
   const parameter = data.parameter
+  const tags = pushTagChoices(d)
+  const selectedTag = String(d.prefillTag || '').trim() || tags[0]?.value || ''
   const choices = (data.targetClusters || []).map(row => `<option value="${row.clusterId}">${esc(row.clusterName)}${row.isPro ? ' · PRO' : ''}${row.sameService ? ' · 同服务' : ''}</option>`).join('')
+  const tagField = tags.length
+    ? `<label class="field">镜像 Tag<select name="imageTag" required>${tags.map(row => `<option value="${attr(row.value)}"${row.value === selectedTag ? ' selected' : ''}>${esc(row.label)}</option>`).join('')}</select></label>`
+    : `<label class="field">镜像 Tag<input name="imageTag" required placeholder="输入要推送的镜像 Tag…"></label>`
   return `<div class="notice"><b>⚠</b><div><strong>高风险操作</strong><span>推送镜像会创建远程任务，提交前必须二次确认。</span></div></div>
     ${parameter ? `<div class="kv"><span>镜像仓库</span><b class="value">${esc(parameter.remoteRepo || '—')}</b><span>镜像名</span><b class="value">${esc(parameter.imageName || '—')}</b></div>` : ''}
     <form class="form" data-form="push" data-key="${attr(appKey(item))}">
-      <label class="field">镜像 Tag<input name="imageTag" required placeholder="例如 20261228.1"></label>
+      ${tagField}
       <label class="field">目标集群<select name="dstClusterId" required><option value="">请选择目标集群</option>${choices}</select></label>
       <div class="form-actions"><button class="button danger" type="submit"${choices ? '' : ' disabled'}>确认推送…</button></div>
     </form>`
@@ -556,7 +586,11 @@ async function openDrawer(type, key, extra = {}) {
   render()
   const item = key ? itemByKey(key) : null
   if (type === 'databases') { state.drawer.loading = false; render(); return }
-  if (type === 'task') { await refreshTask(extra.taskId, true); return }
+  if (type === 'task') {
+    await refreshTask(extra.taskId, true)
+    if (state.drawer?.type === 'task' && !state.drawer.error) await loadTaskLog(extra.taskId)
+    return
+  }
   if (!item || !state.snapshot?.project?.path) return
   const projectPath = state.snapshot.project.path
   try {
@@ -574,8 +608,17 @@ async function openDrawer(type, key, extra = {}) {
       if (!result.ok) throw new Error(result.error || '本地调试配置加载失败')
       state.debug.set(key, result)
     } else if (type === 'push') {
-      result = await request('hub.getImagePushParameter', { projectPath, sourceAppId: item.appId })
-      if (!result.ok) throw new Error(result.error || '镜像参数加载失败')
+      const cachedRuntime = state.runtime.get(key)
+      const runtimePromise = cachedRuntime?.runtime && !cachedRuntime.runtime.error
+        ? Promise.resolve(cachedRuntime)
+        : request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false }).catch(error => ({ ok: false, runtime: null, error: error?.message || String(error) }))
+      const [paramRes, runtimeRes] = await Promise.all([
+        request('hub.getImagePushParameter', { projectPath, sourceAppId: item.appId }),
+        runtimePromise
+      ])
+      if (!paramRes.ok) throw new Error(paramRes.error || '镜像参数加载失败')
+      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, runtimeRes)
+      result = { ...paramRes, runtime: runtimeRes?.runtime || cachedRuntime?.runtime || null }
     }
     if (!state.drawer || state.drawer.type !== type || state.drawer.key !== key) return
     state.drawer.data = result; state.drawer.loading = false; render()
@@ -728,7 +771,7 @@ app.addEventListener('click', async event => {
     const matchedAppId = detail?.matchedAppId || template?.matchedAppId
     const item = matchedAppId ? (state.snapshot?.apps || []).find(row => row.appId === matchedAppId) : null
     if (!item) { toast('未找到绑定应用，暂不能推镜像'); return }
-    await openDrawer('push', appKey(item))
+    await openDrawer('push', appKey(item), { prefillTag: target.dataset.pushTag || '' })
     return
   }
   if (target.dataset.build) { await triggerBuild(Number(target.dataset.build)); return }
