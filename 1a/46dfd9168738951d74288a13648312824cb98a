@@ -1,0 +1,60 @@
+orca-plugin.json
+  010c7e5b73567d66 8,19-21
+src/panel.css
+  010c7e5b73567d66 1-7,11,17-152,178-205
+  e67e99ba0256ac82 8-10,12-16,153-177
+src/panel.js
+  e67e99ba0256ac82 6-8,140,245-312,320-369,505-508,703-712
+  010c7e5b73567d66 1-5,9-139,141-244,313-319,370-504,509-702,713-782
+src/panel.html
+  010c7e5b73567d66 1-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "1a46dfd9168738951d74288a13648312824cb98a",
+  "prompts": {
+    "010c7e5b73567d66": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba56-b811-7892-80dd-4e8a8fde2d9f",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 5199,
+      "total_deletions": 145,
+      "accepted_lines": 5035,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/5a362126b642bbcdf01183ba9b32e1d869ac19d97cced8a615896d71c619378c",
+      "token_usage": {
+        "input_tokens": 388135,
+        "output_tokens": 80227,
+        "cache_read_tokens": 18799044,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    },
+    "e67e99ba0256ac82": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d45881d60ffeWgv7RMrmgM2psq",
+        "model": "opencodego/deepseek-v4.1-flash-fast"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 186,
+      "total_deletions": 29,
+      "accepted_lines": 179,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/ba5a0afa7089ed8bfa014f22facb1d42092b03046554a818cbeeda0cad24160b",
+      "token_usage": {
+        "input_tokens": 772988,
+        "output_tokens": 35015,
+        "cache_read_tokens": 10620544,
+        "cache_creation_tokens": 0,
+        "total_cost": null
+      }
+    }
+  }
+}
