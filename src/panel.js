@@ -43,9 +43,54 @@ const ICONS = {
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
   refresh: '<path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.5-2.6L20 8M4 16l2.4 2.6A7 7 0 0 0 17.9 16"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-  copy: '<rect width="12" height="12" x="9" y="9" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'
+  copy: '<rect width="12" height="12" x="9" y="9" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>'
 }
 function icon(name) { return `<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>` }
+function selectHtml(options, { id = '', name = '', className = '', required = false, ariaLabel = '', title = '', disabled = false } = {}) {
+  const attrs = [
+    id ? `id="${attr(id)}"` : '',
+    name ? `name="${attr(name)}"` : '',
+    className ? `class="${attr(className)}"` : '',
+    ariaLabel ? `aria-label="${attr(ariaLabel)}"` : '',
+    title ? `title="${attr(title)}"` : '',
+    required ? 'required' : '',
+    disabled ? 'disabled' : ''
+  ].filter(Boolean).join(' ')
+  const wrapClass = className === 'project-select' ? 'select-wrap project-select-wrap' : 'select-wrap'
+  return `<span class="${wrapClass}"><select${attrs ? ` ${attrs}` : ''}>${options}</select>${icon('chevron')}</span>`
+}
+const ELLIPSIS_SELECTOR = '.project-select, .branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-target, .image-tag, .image-full, .image-digest, .build-log-toggle span, .build-log-meta > span, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge'
+function applyTooltips() {
+  app.querySelectorAll(ELLIPSIS_SELECTOR).forEach(el => {
+    if (el.getAttribute('title')) return
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
+    if (text) el.setAttribute('title', text)
+  })
+  app.querySelectorAll('select').forEach(select => {
+    const text = (select.selectedOptions?.[0]?.textContent || '').trim()
+    if (text) select.setAttribute('title', text)
+  })
+  app.querySelectorAll('.combo-wrap input').forEach(input => { if (input.value) input.setAttribute('title', input.value) })
+}
+function syncBranchMenu(input, open) {
+  const menu = input?.closest('.combo-wrap')?.querySelector('.combo-menu')
+  if (!menu) return
+  if (!open) { menu.hidden = true; input.setAttribute('aria-expanded', 'false'); return }
+  const query = String(input.value || '').trim().toLowerCase()
+  let visible = 0
+  menu.querySelectorAll('.combo-option').forEach(option => {
+    const branch = option.dataset.branchOption || ''
+    const match = !query || branch.toLowerCase().includes(query)
+    option.hidden = !match
+    option.setAttribute('aria-selected', String(branch === input.value))
+    if (match) visible += 1
+  })
+  const empty = menu.querySelector('.combo-empty')
+  if (empty) empty.hidden = visible > 0
+  menu.hidden = false
+  input.setAttribute('aria-expanded', 'true')
+}
 function envTone(appItem) {
   const value = `${appItem.envName || ''} ${appItem.envType || ''}`.toLowerCase()
   if (appItem.envCategory === 'prod' || /\b(pro|prod|production)\b/.test(value)) return 'pro'
@@ -122,9 +167,9 @@ function render() {
   ensureExpanded()
   const snapshot = state.snapshot
   const project = snapshot?.project
-  const branch = snapshot?.focusedBranch || snapshot?.git?.branch || state.workspace.branch || '未识别分支'
   const projectOptions = [`<option value="${AUTO}"${state.selected === AUTO ? ' selected' : ''}>自动跟随当前工作区</option>`]
     .concat(state.projects.map(p => `<option value="${attr(p.path)}"${state.selected === p.path ? ' selected' : ''}>${esc(p.name)}</option>`)).join('')
+  const activeProjectLabel = state.selected === AUTO ? '自动跟随当前工作区' : (state.projects.find(p => p.path === state.selected)?.name || String(state.selected))
   const serviceCount = groupServices(state.snapshot?.apps || []).length
   const buildCount = state.snapshot?.buildTemplates?.length || 0
   const gitUrl = snapshot?.git?.webUrl || ''
@@ -132,7 +177,7 @@ function render() {
     <header class="sticky">
       <div class="project-row">
         <label class="sr-only" for="project-select">项目</label>
-        <select id="project-select" class="project-select" aria-label="选择项目" title="${attr(branch)}">${projectOptions}</select>
+        ${selectHtml(projectOptions, { id: 'project-select', className: 'project-select', ariaLabel: '选择项目', title: activeProjectLabel })}
         <button class="icon-button" data-open="${attr(gitUrl)}" aria-label="打开 Git 仓库" title="Git 仓库"${gitUrl ? '' : ' disabled'}>${icon('gitlab')}</button>
         <button class="icon-button" data-tab-jump="builds" aria-label="查看构建记录" title="构建记录">${icon('history')}</button>
         <button class="icon-button ${state.refreshing ? 'is-spinning' : ''}" data-action="refresh" aria-label="刷新当前项目" title="刷新">${icon('refresh')}</button>
@@ -146,6 +191,7 @@ function render() {
     ${drawerHtml()}
     ${modalHtml()}
   </div>`
+  applyTooltips()
   if (state.tab === 'builds') queueBuildLogPreviews()
 }
 function noticesHtml() {
@@ -270,7 +316,8 @@ function deployImageChoices(runtime, primary) {
 }
 function imageTagFieldHtml(name, rows, label = '镜像 Tag') {
   if (rows.length) {
-    return `<label class="field">${esc(label)}<select name="${attr(name)}" required>${rows.map(row => `<option value="${attr(row.tag)}">${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')}</select></label>`
+    const options = rows.map(row => `<option value="${attr(row.tag)}">${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')
+    return `<label class="field">${esc(label)}${selectHtml(options, { name, required: true })}</label>`
   }
   return `<label class="field">${esc(label)}<input name="${attr(name)}" required placeholder="输入镜像 Tag…"></label>`
 }
@@ -563,13 +610,13 @@ function pushDrawerHtml(d, item) {
   const selectedTag = String(d.prefillTag || '').trim() || tags[0]?.value || ''
   const choices = (data.targetClusters || []).map(row => `<option value="${row.clusterId}">${esc(row.clusterName)}${row.isPro ? ' · PRO' : ''}${row.sameService ? ' · 同服务' : ''}</option>`).join('')
   const tagField = tags.length
-    ? `<label class="field">镜像 Tag<select name="imageTag" required>${tags.map(row => `<option value="${attr(row.value)}"${row.value === selectedTag ? ' selected' : ''}>${esc(row.label)}</option>`).join('')}</select></label>`
+    ? `<label class="field">镜像 Tag${selectHtml(tags.map(row => `<option value="${attr(row.value)}"${row.value === selectedTag ? ' selected' : ''}>${esc(row.label)}</option>`).join(''), { name: 'imageTag', required: true })}</label>`
     : `<label class="field">镜像 Tag<input name="imageTag" required placeholder="输入要推送的镜像 Tag…"></label>`
   return `<div class="notice"><b>⚠</b><div><strong>高风险操作</strong><span>推送镜像会创建远程任务，提交前必须二次确认。</span></div></div>
     ${parameter ? `<div class="kv"><span>镜像仓库</span><b class="value">${esc(parameter.remoteRepo || '—')}</b><span>镜像名</span><b class="value">${esc(parameter.imageName || '—')}</b></div>` : ''}
     <form class="form" data-form="push" data-key="${attr(appKey(item))}">
       ${tagField}
-      <label class="field">目标集群<select name="dstClusterId" required><option value="">请选择目标集群</option>${choices}</select></label>
+      <label class="field">目标集群${selectHtml(`<option value="">请选择目标集群</option>${choices}`, { name: 'dstClusterId', required: true })}</label>
       <div class="form-actions"><button class="button danger" type="submit"${choices ? '' : ' disabled'}>确认推送…</button></div>
     </form>`
 }
@@ -598,8 +645,8 @@ function deployDrawerHtml(d, item) {
   const selectedTag = tags[0]?.tag || ''
   return `<div class="notice"><b>⚠</b><div><strong>仅支持非 PRO 环境</strong><span>发布会更新远端应用镜像，提交前必须二次确认。</span></div></div>
     <form class="form" data-form="deploy" data-key="${attr(appKey(item))}">
-      <label class="field">应用版本<select name="appVersionId" required>${versions.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === selectedVersionId ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
-      <label class="field">镜像 Tag<select name="imageTag" required>${tags.map(row => `<option value="${attr(row.tag)}"${row.tag === selectedTag ? ' selected' : ''}>${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')}</select></label>
+      <label class="field">应用版本${selectHtml(versions.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === selectedVersionId ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join(''), { name: 'appVersionId', required: true })}</label>
+      <label class="field">镜像 Tag${selectHtml(tags.map(row => `<option value="${attr(row.tag)}"${row.tag === selectedTag ? ' selected' : ''}>${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join(''), { name: 'imageTag', required: true })}</label>
       <div class="form-actions"><button class="button danger" type="submit"${tags.length ? '' : ' disabled'}>确认发布…</button></div>
     </form>
     <div class="section"><div class="section-title">相关操作</div><div class="actions">
@@ -697,9 +744,9 @@ function canaryDrawerHtml(d, item) {
     </div>` : `<div class="section"><div class="section-title">当前灰发任务</div><div class="meta">当前应用没有进行中的灰发任务。</div></div>`
   const createHtml = !active ? `<div class="section"><div class="section-title">创建灰发发布</div>
       ${runtime ? `<form class="form" data-form="start-canary" data-key="${attr(appKey(item))}">
-        <label class="field">旧版本（承载当前流量）<select name="retainAppVersionId" required>${retainChoices.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === defaultRetain ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
+        <label class="field">旧版本（承载当前流量）${selectHtml(retainChoices.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === defaultRetain ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join(''), { name: 'retainAppVersionId', required: true })}</label>
         ${imageTagFieldHtml('imageTag', tags, '目标镜像 Tag')}
-        <label class="field">目标版本（可选）<select name="canaryAppVersionId"><option value="">自动创建新版本</option>${versions.map(version => `<option value="${attr(version.appVersionId)}">${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
+        <label class="field">目标版本（可选）${selectHtml(`<option value="">自动创建新版本</option>${versions.map(version => `<option value="${attr(version.appVersionId)}">${esc(versionOptionLabel(version))}</option>`).join('')}`, { name: 'canaryAppVersionId' })}</label>
         <label class="field">副本数<input name="replicas" type="number" min="1" max="1000" step="1" required value="${primary?.replicaNum || 1}"></label>
         <label class="field">流量阶梯（逗号分隔，%）<input name="trafficSteps" required value="1,10,50,100" placeholder="1,10,50,100"></label>
         <label class="field">间隔秒数<input name="intervalSecond" type="number" min="1" max="86400" step="1" required value="30"></label>
@@ -754,16 +801,15 @@ function buildModalHtml(m) {
   const candidates = m.candidates || []
   const appOptions = candidates.map(app => `<option value="${attr(app.appId)}"${m.appId === app.appId ? ' selected' : ''}>${esc(`${envLabel(app)} · ${app.appName}`)}</option>`).join('')
     + `<option value="__standalone__"${m.appId === '__standalone__' ? ' selected' : ''}>独立模板构建（不绑定应用）</option>`
-  const branchOptions = (m.branches || []).map(branch => `<option value="${attr(branch)}"></option>`).join('')
+  const branchOptions = (m.branches || []).map(branch => `<button type="button" class="combo-option" role="option" data-branch-option="${attr(branch)}" title="${attr(branch)}">${esc(branch)}</button>`).join('')
   return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-stop>
     <h2 id="modal-title">确认开始构建</h2>
     <p>此操作会在 CCloud 创建真实构建任务。</p>
     ${m.error ? `<div class="notice error"><b>⛔</b><div><strong>触发失败</strong><span>${esc(m.error)}</span></div></div>` : ''}
     <form class="form" data-form="build">
       <label class="field">构建模板<input readonly value="${attr(m.templateName)}"></label>
-      <label class="field">绑定应用<select name="buildAppId">${appOptions}</select></label>
-      <label class="field">构建分支<input name="buildBranch" required list="build-branch-list" value="${attr(m.branch ?? m.defaultBranch)}" placeholder="输入 Git 分支名…"></label>
-      <datalist id="build-branch-list">${branchOptions}</datalist>
+      <label class="field">绑定应用${selectHtml(appOptions, { name: 'buildAppId' })}</label>
+      <label class="field">构建分支<span class="combo-wrap"><input name="buildBranch" required role="combobox" autocomplete="off" aria-expanded="false" aria-controls="build-branch-list" aria-autocomplete="list" value="${attr(m.branch ?? m.defaultBranch)}" placeholder="输入 Git 分支名…" title="${attr(m.branch ?? m.defaultBranch)}">${icon('chevron')}<div class="combo-menu" id="build-branch-list" role="listbox" hidden>${branchOptions || '<div class="combo-empty">暂无已知分支，可直接输入</div>'}<div class="combo-empty" hidden>无匹配分支，可直接输入</div></div></span></label>
       <div class="branch-default-row"><span>默认分支：<code>${esc(m.defaultBranch)}</code></span><button type="button" class="button build-link" data-build-default-branch="${attr(m.defaultBranch)}">用默认分支</button></div>
       <label class="check-row"><input type="checkbox" name="incremental"${m.incremental ? ' checked' : ''}> 增量构建（--incremental）</label>
       ${m.gitHint?.warning ? `<div class="notice"><b>⚠</b><div><span>${esc(m.gitHint.warning)}</span></div></div>` : ''}
@@ -1166,6 +1212,24 @@ async function submitDatabaseChange(form) {
 }
 
 app.addEventListener('click', async event => {
+  const comboInput = event.target.closest?.('.combo-wrap [name="buildBranch"]')
+  if (comboInput) { syncBranchMenu(comboInput, true); return }
+  const comboOption = event.target.closest?.('[data-branch-option]')
+  if (comboOption) {
+    const input = comboOption.closest('.combo-wrap')?.querySelector('[name="buildBranch"]')
+    if (input) {
+      input.value = comboOption.dataset.branchOption || ''
+      input.title = input.value
+      if (state.modal?.kind === 'build') state.modal.branch = input.value
+      syncBranchMenu(input, false)
+      input.focus()
+    }
+    return
+  }
+  if (!event.target.closest?.('.combo-wrap')) document.querySelectorAll('.combo-menu:not([hidden])').forEach(menu => {
+    const input = menu.closest('.combo-wrap')?.querySelector('input')
+    if (input) syncBranchMenu(input, false)
+  })
   const clicked = event.target.closest('button, [data-close]')
   const stopper = event.target.closest('[data-stop]')
   if (stopper && (!clicked || !stopper.contains(clicked))) return
@@ -1202,7 +1266,7 @@ app.addEventListener('click', async event => {
   if (target.dataset.build) { openBuildConfirm(Number(target.dataset.build)); return }
   if (target.dataset.buildDefaultBranch !== undefined) {
     const input = document.querySelector('.modal [name="buildBranch"]')
-    if (input) { input.value = target.dataset.buildDefaultBranch; if (state.modal?.kind === 'build') state.modal.branch = input.value; input.focus() }
+    if (input) { input.value = target.dataset.buildDefaultBranch; input.title = input.value; if (state.modal?.kind === 'build') state.modal.branch = input.value; syncBranchMenu(input, false); input.focus() }
     return
   }
   if (target.dataset.buildLog) { toggleBuildLog(Number(target.dataset.buildLog)); return }
@@ -1224,7 +1288,13 @@ app.addEventListener('change', async event => {
   if (state.modal?.kind === 'build' && event.target.name === 'incremental') { state.modal.incremental = event.target.checked; return }
 })
 app.addEventListener('input', event => {
-  if (state.modal?.kind === 'build' && event.target.name === 'buildBranch') { state.modal.branch = event.target.value; return }
+  if (state.modal?.kind === 'build' && event.target.name === 'buildBranch') {
+    state.modal.branch = event.target.value
+    if (event.target.value) event.target.title = event.target.value
+    else event.target.removeAttribute('title')
+    syncBranchMenu(event.target, true)
+    return
+  }
   if (event.target.id === 'search') {
     const cursor = event.target.selectionStart
     state.search = event.target.value; persistUi(); render()
@@ -1247,8 +1317,38 @@ app.addEventListener('submit', async event => {
     if (form.dataset.form === 'build') await submitBuild(form)
   } catch (error) { toast(error?.message || String(error)) }
 })
+app.addEventListener('keydown', event => {
+  const input = event.target.closest?.('.combo-wrap [name="buildBranch"]')
+  if (!input) return
+  const menu = input.closest('.combo-wrap')?.querySelector('.combo-menu')
+  if (!menu) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (menu.hidden) syncBranchMenu(input, true)
+    const options = [...menu.querySelectorAll('.combo-option')].filter(option => !option.hidden)
+    if (!options.length) return
+    const current = options.findIndex(option => option.getAttribute('aria-selected') === 'true')
+    const nextIndex = event.key === 'ArrowDown' ? (current + 1) % options.length : (current - 1 + options.length) % options.length
+    options.forEach((option, index) => option.setAttribute('aria-selected', String(index === nextIndex)))
+  } else if (event.key === 'Enter' && !menu.hidden) {
+    const selected = [...menu.querySelectorAll('.combo-option')].find(option => !option.hidden && option.getAttribute('aria-selected') === 'true')
+    if (selected) {
+      event.preventDefault()
+      input.value = selected.dataset.branchOption || ''
+      input.title = input.value
+      if (state.modal?.kind === 'build') state.modal.branch = input.value
+      syncBranchMenu(input, false)
+    }
+  }
+})
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
+    const openCombo = document.querySelector('.combo-menu:not([hidden])')
+    if (openCombo) {
+      const input = openCombo.closest('.combo-wrap')?.querySelector('input')
+      if (input) syncBranchMenu(input, false)
+      return
+    }
     if (state.modal) state.modal = null
     else if (state.drawer) state.drawer = null
     else state.menu = ''
