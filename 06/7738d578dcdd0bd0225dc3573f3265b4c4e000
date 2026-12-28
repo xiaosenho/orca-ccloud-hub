@@ -1,0 +1,31 @@
+src/panel.js
+  e67e99ba0256ac82 70-79,394,452-466,471-472,474-476,480,589-593,611-621,774
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "067738d578dcdd0bd0225dc3573f3265b4c4e000",
+  "prompts": {
+    "e67e99ba0256ac82": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d45881d60ffeWgv7RMrmgM2psq",
+        "model": "opencodego/deepseek-v4.1-flash-fast"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 50,
+      "total_deletions": 7,
+      "accepted_lines": 61,
+      "overriden_lines": 1,
+      "messages_url": "https://gitai.cvte.com/cas/b224484ac1009eca925b0e998fe096044e5f3e53e4873283b1de937fd3e34711",
+      "token_usage": {
+        "input_tokens": 976216,
+        "output_tokens": 56794,
+        "cache_read_tokens": 15338240,
+        "cache_creation_tokens": 0,
+        "total_cost": null
+      }
+    }
+  }
+}
