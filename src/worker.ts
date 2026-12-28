@@ -64,16 +64,22 @@ import {
   detectLocalLanIpv4,
   fetchAppRoutes,
   fetchAppRuntimeHealth,
+  fetchCanaryStatus,
   fetchImagePushParameter,
   fetchLocalDebugConfig,
   fetchPipelineSearch,
   fetchPipelineSummary,
   runAddLocalDebugConfig,
   runAppDeploy,
+  runControlCanary,
+  runCreateAppVersion,
+  runDeleteAppVersion,
   runDisableLocalDebugConfig,
   runPipelineDatabaseChange,
   runPipelineSqlAudit,
   runPushAppImage,
+  runSetAppTraffic,
+  runStartCanary,
   SAFE_IMAGE_TAG_RE
 } from './ccloud-ops.ts'
 import {
@@ -1917,6 +1923,313 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
           message: res.message,
           ...(res.authRequired ? { authRequired: true } : {})
         }
+      } finally {
+        release()
+      }
+    }),
+
+    // --- Feature 1b: Canary Release, Version Management & Traffic Weights ---
+
+    orca.panels.handle('hub.getCanaryStatus', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          status: null,
+          active: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          error: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await fetchCanaryStatus({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          jobId: input.jobId,
+          signal: controller.signal,
+          timeoutMs: runtimeTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.error ?? 'ccloud-cli 未登录')
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          active: res.active,
+          ...(res.authRequired ? { authRequired: true } : {}),
+          error: res.error ?? null
+        }
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.startCanary', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '灰发发布'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runStartCanary({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          retainAppVersionId: input.retainAppVersionId,
+          imageTag: input.imageTag,
+          replicas: input.replicas,
+          trafficSteps: input.trafficSteps,
+          intervalSecond: input.intervalSecond,
+          canaryAppVersionId: input.canaryAppVersionId ?? null,
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.controlCanary', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const actionLabels: Record<string, string> = {
+        pause: '暂停灰发',
+        resume: '恢复灰发',
+        'step-up': '推进灰发阶梯',
+        cancel: '取消灰发'
+      }
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: actionLabels[input.action] ?? '控制灰发'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runControlCanary({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          action: input.action,
+          jobId: input.jobId,
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.createAppVersion', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '新建应用版本'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runCreateAppVersion({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          imageTag: input.imageTag,
+          replicas: input.replicas,
+          pre: Boolean(input.pre),
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.deleteAppVersion', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '删除应用版本'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runDeleteAppVersion({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          appVersionId: input.appVersionId,
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return res
+      } finally {
+        release()
+      }
+    }),
+
+    orca.panels.handle('hub.setAppTraffic', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const parsed = await readProjectCCloud(canonical, catalog)
+
+      const guard = checkProGuard({
+        apps: parsed.apps,
+        appId: input.appId,
+        clusterId: input.clusterId,
+        envCategory: input.envCategory,
+        envType: input.envType,
+        envName: input.envName,
+        actionLabel: '调整应用流量'
+      })
+      if (guard.blocked) {
+        return { ok: false, blocked: true, message: guard.message }
+      }
+
+      const cliRes = await resolveReadyCliPath(ctx.signal)
+      if (!cliRes.cliPath) {
+        return {
+          ok: false,
+          ...(cliRes.authRequired ? { authRequired: true } : {}),
+          message: cliRes.error ?? 'ccloud-cli 不可用'
+        }
+      }
+
+      const { controller, release } = trackBuildAbort(ctx.signal)
+      try {
+        const res = await runSetAppTraffic({
+          cliPath: cliRes.cliPath,
+          appId: input.appId,
+          clusterId: input.clusterId,
+          traffic: input.traffic,
+          signal: controller.signal,
+          timeoutMs: deployTimeoutMs,
+          execFileRunner
+        })
+        if (res.authRequired) {
+          markUnauthenticated(cliRes.cliPath, res.message)
+        }
+        if (res.ok) {
+          runtimeCache.delete(appDetailKey(input.clusterId, input.appId))
+        }
+        return res
       } finally {
         release()
       }

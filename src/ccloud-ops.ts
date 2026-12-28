@@ -26,9 +26,14 @@ import type {
   AppPodRuntime,
   AppRoutesSummary,
   AppRuntimeHealth,
+  AppTrafficWeight,
   AppVersionRuntime,
   AuditDatabaseSqlResult,
   BuildTaskSummary,
+  CanaryControlAction,
+  CanaryExecution,
+  CanaryJobStatus,
+  CanaryVersionInfo,
   CCloudApp,
   ImagePushParameter,
   LocalDebugRule,
@@ -63,6 +68,11 @@ const MAX_SQL_LENGTH = 1_048_576
 const UNSUPPORTED_LOCAL_DEBUG_RE =
   /跨云|cross[- ]?cloud|not supported|当前内网鲸云|找不到应用|app not found|不存在|未找到该应用/i
 const OUTCOME_UNKNOWN_RE = /DATABASE_CHANGE_START_OUTCOME_UNKNOWN/i
+const NO_ACTIVE_CANARY_RE =
+  /没有进行中的\s*canary|no active canary|canary job.*not.*(?:found|exist)|当前应用没有.*(?:灰度|canary)|no.*canary.*job/i
+const CANARY_TERMINAL_STATES = new Set(['COMPLETE', 'COMPLETED', 'FAILED', 'CANCELED', 'CANCELLED'])
+const CANARY_ACTIVE_STATES = new Set(['EXECUTING', 'PAUSE', 'PAUSED', 'RUNNING', 'PENDING', 'WAITING'])
+const NETWORK_ERROR_RE = /ECONNRESET|ETIMEDOUT|socket hang up|network|EPIPE|EAI_AGAIN/i
 
 function asNonEmptyString(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
@@ -399,6 +409,872 @@ export async function runAppDeploy(params: {
   }
 
   return { ok: true, message: `已提交部署 ${cleanTag}，正在跟踪滚动更新…` }
+}
+
+// ============================================================================
+// Feature 1b: Canary Release, Version Management & Traffic Weights
+// ============================================================================
+
+function asPositiveInteger(raw: unknown): number | null {
+  const n = asFiniteNumber(raw)
+  if (n === null || !Number.isInteger(n) || n <= 0) return null
+  return n
+}
+
+function asNullableNonNegInt(raw: unknown): number | null {
+  const n = asFiniteNumber(raw)
+  if (n === null || n < 0) return null
+  return Math.floor(n)
+}
+
+function parseCanaryVersionInfo(raw: unknown): CanaryVersionInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const nested =
+    rec.appVersion && typeof rec.appVersion === 'object' && !Array.isArray(rec.appVersion)
+      ? (rec.appVersion as Record<string, unknown>)
+      : null
+  const src = nested ?? rec
+  const appVersionId =
+    asNonEmptyString(src.appVersionId) ?? asNonEmptyString(rec.appVersionId)
+  const versionName = asNonEmptyString(src.versionName) ?? asNonEmptyString(rec.versionName)
+  const versionNum = asFiniteNumber(src.versionNum ?? rec.versionNum)
+  const imageTag = asNonEmptyString(src.imageTag) ?? asNonEmptyString(rec.imageTag)
+  const scenario = asNonEmptyString(src.scenario) ?? asNonEmptyString(rec.scenario)
+  const trafficWeight = asFiniteNumber(
+    rec.trafficWeight ??
+      src.trafficWeight ??
+      (typeof rec.weight === 'number' ? rec.weight : undefined) ??
+      (typeof rec.traffic === 'number' ? rec.traffic : undefined)
+  )
+  const replicaNum = asNullableNonNegInt(
+    src.replicaNum ?? rec.replicaNum ?? src.replicas ?? rec.replicas
+  )
+  const readyReplicaNum = asNullableNonNegInt(
+    src.readyReplicaNum ??
+      rec.readyReplicaNum ??
+      src.availableReplicas ??
+      rec.availableReplicas
+  )
+
+  if (
+    !appVersionId &&
+    !imageTag &&
+    !versionName &&
+    versionNum === null &&
+    replicaNum === null &&
+    trafficWeight === null
+  ) {
+    return null
+  }
+  return {
+    appVersionId,
+    versionNum,
+    versionName,
+    scenario,
+    imageTag,
+    trafficWeight,
+    replicaNum,
+    readyReplicaNum
+  }
+}
+
+function parseCanaryExecution(raw: unknown): CanaryExecution | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const step = asFiniteNumber(
+    rec.step ?? rec.stepIndex ?? rec.trafficStep ?? rec.index ?? rec.seq
+  )
+  const trafficWeight = asFiniteNumber(
+    rec.trafficWeight ?? rec.weight ?? (typeof rec.traffic === 'number' ? rec.traffic : undefined)
+  )
+  const status = asNonEmptyString(rec.status ?? rec.state)
+  const startTime = asNonEmptyString(rec.startTime ?? rec.startedAt)
+  const endTime = asNonEmptyString(rec.endTime ?? rec.finishedAt ?? rec.endedAt)
+  const estimatedRemainSeconds = asFiniteNumber(
+    rec.estimatedRemainSeconds ??
+      rec.estimatedRemainTime ??
+      rec.remainSeconds ??
+      rec.remainingSeconds ??
+      rec.restTime
+  )
+  const log = asNonEmptyString(rec.log ?? rec.message ?? rec.error)
+  if (
+    step === null &&
+    trafficWeight === null &&
+    !status &&
+    !startTime &&
+    !endTime &&
+    estimatedRemainSeconds === null &&
+    !log
+  ) {
+    return null
+  }
+  return {
+    step,
+    trafficWeight,
+    status,
+    startTime,
+    endTime,
+    estimatedRemainSeconds,
+    log
+  }
+}
+
+export function parseCanaryStatusOutput(
+  rawStdout: string,
+  fallbackJobId?: number | null
+): CanaryJobStatus | null {
+  const data = extractDataField(rawStdout)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  let rec = data as Record<string, unknown>
+  for (const key of ['canaryJob', 'canaryStatus', 'job', 'canaryInfo']) {
+    const nested = rec[key]
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      rec = { ...(nested as Record<string, unknown>), ...rec }
+    }
+  }
+
+  const status = asNonEmptyString(rec.status ?? rec.jobStatus ?? rec.state)
+  let retainAppVersion = parseCanaryVersionInfo(
+    rec.retainAppVersion ?? rec.oldAppVersion ?? rec.retainVersion
+  )
+  if (!retainAppVersion) {
+    const id = asNonEmptyString(rec.retainAppVersionId)
+    if (id) {
+      retainAppVersion = {
+        appVersionId: id,
+        versionNum: null,
+        versionName: null,
+        scenario: null,
+        imageTag: null,
+        trafficWeight: null,
+        replicaNum: null,
+        readyReplicaNum: null
+      }
+    }
+  }
+  let canaryAppVersion = parseCanaryVersionInfo(
+    rec.canaryAppVersion ?? rec.newAppVersion ?? rec.canaryVersion
+  )
+  if (!canaryAppVersion) {
+    const id = asNonEmptyString(rec.canaryAppVersionId)
+    if (id) {
+      canaryAppVersion = {
+        appVersionId: id,
+        versionNum: null,
+        versionName: null,
+        scenario: null,
+        imageTag: null,
+        trafficWeight: null,
+        replicaNum: null,
+        readyReplicaNum: null
+      }
+    }
+  }
+
+  const rawExecutions = Array.isArray(rec.executions)
+    ? rec.executions
+    : Array.isArray(rec.executionList)
+      ? rec.executionList
+      : Array.isArray(rec.steps)
+        ? rec.steps
+        : []
+  const executions: CanaryExecution[] = []
+  for (const item of rawExecutions) {
+    const parsed = parseCanaryExecution(item)
+    if (parsed) executions.push(parsed)
+  }
+  const log = asNonEmptyString(rec.log ?? rec.canaryLog)
+  const jobId =
+    asPositiveInteger(rec.jobId ?? rec.canaryJobId ?? rec.id) ??
+    (fallbackJobId !== undefined && fallbackJobId !== null && isPositiveIntId(fallbackJobId)
+      ? fallbackJobId
+      : null)
+
+  if (!status && !retainAppVersion && !canaryAppVersion && executions.length === 0) {
+    return null
+  }
+
+  return {
+    jobId,
+    status: (status ?? 'UNKNOWN').toUpperCase(),
+    retainAppVersion,
+    canaryAppVersion,
+    executions,
+    log
+  }
+}
+
+export function isActiveCanaryStatus(status: CanaryJobStatus | null): boolean {
+  if (!status) return false
+  const normalized = status.status.toUpperCase()
+  if (CANARY_TERMINAL_STATES.has(normalized)) return false
+  if (CANARY_ACTIVE_STATES.has(normalized)) return true
+  return normalized !== 'UNKNOWN'
+}
+
+export async function fetchCanaryStatus(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  jobId?: number | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  status: CanaryJobStatus | null
+  active: boolean
+  authRequired?: boolean
+  error?: string | null
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, status: null, active: false, error: '无效的 appId 或 clusterId' }
+  }
+  const jobId =
+    params.jobId === undefined || params.jobId === null ? null : asPositiveInteger(params.jobId)
+  if (params.jobId !== undefined && params.jobId !== null && jobId === null) {
+    return { ok: false, status: null, active: false, error: '无效的 jobId' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'canary-status',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      ...(jobId ? ['--job-id', String(jobId)] : []),
+      '--request-timeout',
+      '12'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_RUNTIME_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return { ok: false, status: null, active: false, error: '查询灰发状态已取消' }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      status: null,
+      active: false,
+      authRequired: true,
+      error: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.exitCode !== 0) {
+    if (NO_ACTIVE_CANARY_RE.test(combined)) {
+      return { ok: true, status: null, active: false }
+    }
+    return {
+      ok: false,
+      status: null,
+      active: false,
+      error: res.timedOut
+        ? '查询灰发状态超时'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '查询灰发状态失败')
+    }
+  }
+
+  const parsed = parseCanaryStatusOutput(res.stdout, jobId)
+  if (!parsed) {
+    return { ok: false, status: null, active: false, error: '无法解析 canary-status 返回数据' }
+  }
+  return { ok: true, status: parsed, active: isActiveCanaryStatus(parsed) }
+}
+
+export function normalizeCanaryTrafficSteps(
+  raw: string | undefined | null
+): { ok: boolean; value?: string; message?: string } {
+  const input = String(raw ?? '').trim() || '1,10,50,100'
+  const parts = input.split(',').map((part) => part.trim())
+  if (parts.length > 50) return { ok: false, message: '流量阶梯数量过多（最多 50 个）' }
+  const values = new Set<number>()
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return { ok: false, message: '流量阶梯必须是 1-100 的整数，使用英文逗号分隔' }
+    }
+    const n = Number(part)
+    if (!Number.isInteger(n) || n < 1 || n > 100) {
+      return { ok: false, message: '流量阶梯必须位于 1-100 之间' }
+    }
+    values.add(n)
+  }
+  values.add(100)
+  return { ok: true, value: [...values].sort((a, b) => a - b).join(',') }
+}
+
+function validateReplicaCount(raw: number): number | null {
+  const n = asFiniteNumber(raw)
+  if (n === null || !Number.isInteger(n) || n < 1 || n > 1000) return null
+  return n
+}
+
+export async function runStartCanary(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  retainAppVersionId: string
+  imageTag: string
+  replicas: number
+  trafficSteps?: string
+  intervalSecond?: number
+  canaryAppVersionId?: string | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  message: string
+  jobId?: number | null
+  canaryAppVersionId?: string | null
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const retainId = String(params.retainAppVersionId ?? '').trim()
+  const cleanTag = String(params.imageTag ?? '').trim()
+  const replicas = validateReplicaCount(params.replicas)
+  const steps = normalizeCanaryTrafficSteps(params.trafficSteps)
+  const intervalSecond =
+    params.intervalSecond === undefined || params.intervalSecond === null
+      ? 30
+      : asPositiveInteger(params.intervalSecond)
+  const canaryVersionId = params.canaryAppVersionId
+    ? String(params.canaryAppVersionId).trim()
+    : ''
+
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  if (!SAFE_VERSION_ID_RE.test(retainId)) {
+    return { ok: false, message: '请选择有效的旧版本（retainAppVersionId）' }
+  }
+  if (!SAFE_IMAGE_TAG_RE.test(cleanTag)) {
+    return { ok: false, message: '无效的镜像 Tag（仅允许字母、数字及 . _ -）' }
+  }
+  if (replicas === null) {
+    return { ok: false, message: '副本数必须为 1-1000 的正整数' }
+  }
+  if (!steps.ok || !steps.value) {
+    return { ok: false, message: steps.message ?? '无效的流量阶梯' }
+  }
+  if (intervalSecond === null || intervalSecond > 86_400) {
+    return { ok: false, message: '间隔秒数必须为 1-86400 的正整数' }
+  }
+  if (canaryVersionId && !SAFE_VERSION_ID_RE.test(canaryVersionId)) {
+    return { ok: false, message: '无效的目标应用版本 ID' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'canary',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      '--retain-app-version-id',
+      retainId,
+      '--image-tag',
+      cleanTag,
+      '--replicas',
+      String(replicas),
+      '--traffic-steps',
+      steps.value,
+      '--interval-second',
+      String(intervalSecond),
+      ...(canaryVersionId ? ['--canary-app-version-id', canaryVersionId] : []),
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '创建灰发请求已中断，后端可能已受理，请先刷新灰发状态核验（勿盲目重试）'
+    }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '创建灰发超时，后端可能已受理，请先刷新灰发状态核验（勿盲目重试）'
+    }
+  }
+  if (res.exitCode !== 0) {
+    const isNetErr = NETWORK_ERROR_RE.test(combined)
+    return {
+      ok: false,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? '创建灰发时网络中断，后端可能已受理，请先刷新灰发状态核验（勿盲目重试）'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '创建灰发失败')
+    }
+  }
+
+  const data = extractDataField(res.stdout)
+  let jobId: number | null = null
+  let canaryAppVersionId: string | null = canaryVersionId || null
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>
+    const job =
+      rec.canaryJob && typeof rec.canaryJob === 'object' && !Array.isArray(rec.canaryJob)
+        ? (rec.canaryJob as Record<string, unknown>)
+        : null
+    const version =
+      rec.canaryAppVersion &&
+      typeof rec.canaryAppVersion === 'object' &&
+      !Array.isArray(rec.canaryAppVersion)
+        ? (rec.canaryAppVersion as Record<string, unknown>)
+        : null
+    jobId = asPositiveInteger(rec.jobId ?? rec.canaryJobId ?? job?.jobId ?? job?.id)
+    canaryAppVersionId =
+      asNonEmptyString(rec.canaryAppVersionId ?? version?.appVersionId ?? rec.appVersionId) ??
+      canaryAppVersionId
+  }
+
+  return {
+    ok: true,
+    jobId,
+    canaryAppVersionId,
+    message: `已创建灰发发布${jobId ? ` #${jobId}` : ''}（${cleanTag} · ${replicas} 副本 · 阶梯 ${steps.value} · 间隔 ${intervalSecond}s）`
+  }
+}
+
+export async function runControlCanary(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  action: CanaryControlAction
+  jobId?: number | null
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  message: string
+  jobId?: number | null
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const meta: Record<
+    CanaryControlAction,
+    { command: string; confirmFlag: boolean; label: string }
+  > = {
+    pause: { command: 'canary-pause', confirmFlag: false, label: '暂停灰发' },
+    resume: { command: 'canary-resume', confirmFlag: true, label: '恢复灰发' },
+    'step-up': { command: 'canary-step-up', confirmFlag: true, label: '推进灰发阶梯' },
+    cancel: { command: 'canary-cancel', confirmFlag: true, label: '取消灰发' }
+  }
+  if (!Object.prototype.hasOwnProperty.call(meta, params.action)) {
+    return { ok: false, message: '无效的灰发控制动作' }
+  }
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  const jobId =
+    params.jobId === undefined || params.jobId === null ? null : asPositiveInteger(params.jobId)
+  if (params.jobId !== undefined && params.jobId !== null && jobId === null) {
+    return { ok: false, message: '无效的 jobId' }
+  }
+  const action = meta[params.action]
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      action.command,
+      ...(action.confirmFlag ? ['--yes'] : []),
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      ...(jobId ? ['--job-id', String(jobId)] : []),
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: `${action.label}请求已中断，后端可能已受理，请先刷新状态核验（勿盲目重试）`
+    }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: `${action.label}超时，后端可能已受理，请先刷新状态核验（勿盲目重试）`
+    }
+  }
+  if (res.exitCode !== 0) {
+    const isNetErr = NETWORK_ERROR_RE.test(combined)
+    return {
+      ok: false,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? `${action.label}时网络中断，后端可能已受理，请先刷新状态核验（勿盲目重试）`
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? `${action.label}失败`)
+    }
+  }
+
+  const data = extractDataField(res.stdout)
+  let acceptedJobId: number | null = jobId
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>
+    const job =
+      rec.canaryJob && typeof rec.canaryJob === 'object' && !Array.isArray(rec.canaryJob)
+        ? (rec.canaryJob as Record<string, unknown>)
+        : null
+    acceptedJobId = asPositiveInteger(rec.jobId ?? rec.canaryJobId ?? job?.jobId ?? job?.id) ?? acceptedJobId
+  }
+  return {
+    ok: true,
+    jobId: acceptedJobId,
+    message: `${action.label}请求已提交${acceptedJobId ? `（#${acceptedJobId}）` : ''}，正在刷新实际状态…`
+  }
+}
+
+export async function runCreateAppVersion(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  imageTag: string
+  replicas: number
+  pre?: boolean
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  message: string
+  appVersionId?: string | null
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanTag = String(params.imageTag ?? '').trim()
+  const replicas = validateReplicaCount(params.replicas)
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  if (!SAFE_IMAGE_TAG_RE.test(cleanTag)) {
+    return { ok: false, message: '无效的镜像 Tag（仅允许字母、数字及 . _ -）' }
+  }
+  if (replicas === null) {
+    return { ok: false, message: '副本数必须为 1-1000 的正整数' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'new-app-version',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      '--replicas',
+      String(replicas),
+      '--image-tag',
+      cleanTag,
+      ...(params.pre ? ['--pre'] : []),
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '创建应用版本请求已中断，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+    }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '创建应用版本超时，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+    }
+  }
+  if (res.exitCode !== 0) {
+    const isNetErr = NETWORK_ERROR_RE.test(combined)
+    return {
+      ok: false,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? '创建应用版本时网络中断，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '创建应用版本失败')
+    }
+  }
+
+  const data = extractDataField(res.stdout)
+  let appVersionId: string | null = null
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>
+    const version =
+      rec.appVersion && typeof rec.appVersion === 'object' && !Array.isArray(rec.appVersion)
+        ? (rec.appVersion as Record<string, unknown>)
+        : null
+    appVersionId = asNonEmptyString(rec.appVersionId ?? version?.appVersionId)
+  }
+  const kind = params.pre ? '预发版本（PRE_RELEASE）' : '发布版本（RELEASE）'
+  return {
+    ok: true,
+    appVersionId,
+    message: `已创建${kind}：${cleanTag} · ${replicas} 副本${appVersionId ? ` · ${appVersionId.slice(0, 8)}` : ''}，请刷新版本列表并确认就绪`
+  }
+}
+
+export async function runDeleteAppVersion(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  appVersionId: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  message: string
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  const cleanVersionId = String(params.appVersionId ?? '').trim()
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  if (!SAFE_VERSION_ID_RE.test(cleanVersionId)) {
+    return { ok: false, message: '无效的 appVersionId' }
+  }
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'delete-app-version',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      '--app-version-id',
+      cleanVersionId,
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '删除应用版本请求已中断，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+    }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '删除应用版本超时，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+    }
+  }
+  if (res.exitCode !== 0) {
+    const isNetErr = NETWORK_ERROR_RE.test(combined)
+    return {
+      ok: false,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? '删除应用版本时网络中断，后端可能已受理，请先刷新版本列表核验（勿盲目重试）'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '删除应用版本失败')
+    }
+  }
+  return {
+    ok: true,
+    message: `已删除应用版本 ${cleanVersionId.slice(0, 8)}，请核对保留版本的流量结果`
+  }
+}
+
+export async function runSetAppTraffic(params: {
+  cliPath: string
+  appId: string
+  clusterId: number
+  traffic: readonly AppTrafficWeight[]
+  signal?: AbortSignal
+  timeoutMs?: number
+  execFileRunner?: ExecFileRunner
+}): Promise<{
+  ok: boolean
+  message: string
+  outcomeUnknown?: boolean
+  authRequired?: boolean
+}> {
+  const runner = params.execFileRunner ?? defaultExecFileRunner
+  if (!SAFE_APP_ID_RE.test(params.appId) || !isPositiveIntId(params.clusterId)) {
+    return { ok: false, message: '无效的 appId 或 clusterId' }
+  }
+  const rows = Array.isArray(params.traffic) ? params.traffic : []
+  if (rows.length !== 2) {
+    return { ok: false, message: '流量权重必须恰好包含两个 RELEASE 版本' }
+  }
+  const seen = new Set<string>()
+  const normalized: AppTrafficWeight[] = []
+  for (const row of rows) {
+    const id = String(row?.appVersionId ?? '').trim()
+    const weight = asFiniteNumber(row?.weight)
+    if (!SAFE_VERSION_ID_RE.test(id)) {
+      return { ok: false, message: '无效的 appVersionId' }
+    }
+    if (seen.has(id)) {
+      return { ok: false, message: '两个版本的 appVersionId 不能重复' }
+    }
+    seen.add(id)
+    if (weight === null || !Number.isInteger(weight) || weight < 0 || weight > 100) {
+      return { ok: false, message: '流量权重必须为 0-100 的整数' }
+    }
+    normalized.push({ appVersionId: id, weight })
+  }
+  const total = normalized.reduce((sum, row) => sum + row.weight, 0)
+  if (total !== 100) {
+    return { ok: false, message: `流量权重合计必须为 100（当前 ${total}）` }
+  }
+  const trafficValue = normalized.map((row) => `${row.appVersionId}=${row.weight}`).join(',')
+
+  const res = await runner(
+    params.cliPath,
+    [
+      'app',
+      'traffic',
+      '--yes',
+      '--app-id',
+      params.appId,
+      '--cluster-id',
+      String(params.clusterId),
+      '--traffic',
+      trafficValue,
+      '--traffic-type',
+      'WEIGHT',
+      '--request-timeout',
+      '25'
+    ],
+    {
+      timeoutMs: params.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+      signal: params.signal,
+      env: buildAugmentedEnv(params.cliPath)
+    }
+  )
+
+  if (res.aborted || params.signal?.aborted) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '调整流量请求已中断，后端可能已受理，请先刷新运行状态核验（勿盲目重试）'
+    }
+  }
+  const combined = `${res.stderr}\n${res.stdout}`
+  if (res.exitCode !== 0 && isAuthRequiredError(combined)) {
+    return {
+      ok: false,
+      authRequired: true,
+      message: 'ccloud-cli 登录已失效，请执行 ccloud-cli auth login'
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      outcomeUnknown: true,
+      message: '调整流量超时，后端可能已受理，请先刷新运行状态核验（勿盲目重试）'
+    }
+  }
+  if (res.exitCode !== 0) {
+    const isNetErr = NETWORK_ERROR_RE.test(combined)
+    return {
+      ok: false,
+      ...(isNetErr ? { outcomeUnknown: true } : {}),
+      message: isNetErr
+        ? '调整流量时网络中断，后端可能已受理，请先刷新运行状态核验（勿盲目重试）'
+        : sanitizeCliErrorMessage(res.stderr, res.stdout, res.errorMessage ?? '调整流量失败')
+    }
+  }
+  return {
+    ok: true,
+    message: `已提交流量权重（WEIGHT）：${normalized
+      .map((row) => `${row.appVersionId.slice(0, 8)}=${row.weight}%`)
+      .join(' / ')}，请刷新确认终态`
+  }
 }
 
 // ============================================================================

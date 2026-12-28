@@ -232,6 +232,65 @@ function imageMetaHtml(version) {
   if (!full) return ''
   return `<div class="meta mono" title="${attr(full)}">镜像 ${esc(version.imageTag || full)}</div>`
 }
+function shortVersionId(id) {
+  const value = String(id || '')
+  return value.length > 10 ? `${value.slice(0, 8)}…` : value
+}
+function versionLabel(version) {
+  if (!version) return ''
+  const name = version.versionName || (version.versionNum !== null && version.versionNum !== undefined ? `v${version.versionNum}` : '')
+  if (name) return String(name)
+  const id = String(version.appVersionId || '')
+  return id ? shortVersionId(id) : '未知版本'
+}
+function versionOptionLabel(version) {
+  if (!version) return ''
+  const parts = [versionLabel(version)]
+  if (version.scenario) parts.push(String(version.scenario))
+  if (version.trafficWeight !== null && version.trafficWeight !== undefined) parts.push(`流量 ${version.trafficWeight}%`)
+  if (version.imageTag) parts.push(String(version.imageTag))
+  return parts.join(' · ')
+}
+function deployImageChoices(runtime, primary) {
+  const rows = [], seen = new Set()
+  const add = (tag, extra = {}) => {
+    const clean = String(tag || '').trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    rows.push({ tag: clean, buildTime: null, ...extra })
+  }
+  for (const image of runtime?.images || []) {
+    const clean = String(image?.tag || '').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    rows.push({ tag: clean, buildTime: image.buildTime || null, current: clean === primary?.imageTag })
+  }
+  if (primary?.imageTag) add(primary.imageTag, { current: true })
+  return rows
+}
+function imageTagFieldHtml(name, rows, label = '镜像 Tag') {
+  if (rows.length) {
+    return `<label class="field">${esc(label)}<select name="${attr(name)}" required>${rows.map(row => `<option value="${attr(row.tag)}">${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')}</select></label>`
+  }
+  return `<label class="field">${esc(label)}<input name="${attr(name)}" required placeholder="输入镜像 Tag…"></label>`
+}
+function formatTimestamp(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  const pad = n => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+function canaryStatusLabel(status) {
+  const value = String(status || '').toUpperCase()
+  const map = { EXECUTING: '执行中', RUNNING: '执行中', PAUSE: '已暂停', PAUSED: '已暂停', PENDING: '等待中', WAITING: '等待中', COMPLETE: '已完成', COMPLETED: '已完成', FAILED: '失败', CANCELED: '已取消', CANCELLED: '已取消' }
+  return map[value] || value || '未知'
+}
+function isCanaryActiveStatus(status) {
+  if (!status) return false
+  const value = String(status.status || '').toUpperCase()
+  return ['EXECUTING', 'PAUSE', 'PAUSED', 'RUNNING', 'PENDING', 'WAITING'].includes(value)
+}
 function runtimeHealthHtml(runtime) {
   if (runtime.error) return `<span class="health error" title="${attr(runtime.error)}">⛔ 异常</span>`
   if (runtime.unreadyPods > 0 || runtime.totalRestarts > 0) return `<span class="health warn">⚠ ${runtime.unreadyPods} 未就绪 · ${runtime.totalRestarts} 重启</span>`
@@ -242,9 +301,11 @@ function moreMenuHtml(item, detail) {
   return `<div class="popover" role="menu">
     ${detail?.apolloUrl ? `<button role="menuitem" data-open="${attr(detail.apolloUrl)}">Apollo 配置</button>` : ''}
     ${detail?.apmUrl ? `<button role="menuitem" data-open="${attr(detail.apmUrl)}">APM</button>` : ''}
-    ${detail?.containerMonitorUrl || detail?.grafanaContainerMonitorUrl ? `<button role="menuitem" data-open="${attr(detail.containerMonitorUrl || detail.grafanaContainerMonitorUrl)}">容器监控</button>` : ''}
     ${detail?.nginxAccessLogUrl ? `<button role="menuitem" data-open="${attr(detail.nginxAccessLogUrl)}">Nginx 日志</button>` : ''}
     <button role="menuitem" data-drawer="routes" data-key="${attr(key)}">域名与路由</button>
+    <button role="menuitem" data-drawer="runtime" data-key="${attr(key)}">容器状态监控</button>
+    <button role="menuitem" data-drawer="versions" data-key="${attr(key)}">版本管理</button>
+    <button role="menuitem" data-drawer="canary" data-key="${attr(key)}">灰发${isPro(item) ? '（PRO 只读）' : ''}</button>
     <button role="menuitem" data-drawer="debug" data-key="${attr(key)}"${isPro(item) ? ' disabled title="PRO 环境禁止本地调试"' : ''}>本地调试${isPro(item) ? '（PRO 禁止）' : ''}</button>
     <button role="menuitem" data-drawer="push" data-key="${attr(key)}">推送镜像</button>
     <button role="menuitem" data-drawer="databases" data-key="${attr(key)}">数据库与缓存</button>
@@ -412,6 +473,8 @@ function drawerHtml() {
 }
 function drawerBodyHtml(d, item) {
   if (d.type === 'runtime') return runtimeDrawerHtml(d, item)
+  if (d.type === 'versions') return versionsDrawerHtml(d, item)
+  if (d.type === 'canary') return canaryDrawerHtml(d, item)
   if (d.type === 'routes') return routesDrawerHtml(d)
   if (d.type === 'debug') return debugDrawerHtml(d, item)
   if (d.type === 'push') return pushDrawerHtml(d, item)
@@ -422,16 +485,44 @@ function drawerBodyHtml(d, item) {
 }
 function runtimeDrawerHtml(d, item) {
   const runtime = d.data?.runtime
-  if (!runtime) return `<div class="empty">暂无运行态数据。</div>`
+  if (!runtime) return `<div class="empty">暂无容器运行态数据。</div>`
+  const detail = detailFor(item) || {}
   const primary = runtime.primaryVersion
+  const versions = runtime.versions?.length ? runtime.versions : primary ? [primary] : []
+  const versionMap = new Map(versions.map(version => [version.appVersionId, version]))
   const image = primary ? [primary.imageName, primary.imageTag].filter(Boolean).join(':') : ''
+  const links = []
+  const addLink = (label, url) => {
+    if (!url || links.some(row => row.url === url)) return
+    links.push({ label, url })
+  }
+  addLink('容器监控平台 ↗', detail.containerMonitorUrl)
+  addLink('Grafana 容器监控 ↗', detail.grafanaContainerMonitorUrl)
+  addLink('CCloud 控制台 ↗', item?.appUrl)
+  const pods = runtime.pods || []
   return `${runtimeHealthHtml(runtime)}
+    <div class="section"><div class="section-title">容器监控入口</div>
+      <div class="actions">${links.map(link => `<button class="button" data-open="${attr(link.url)}">${esc(link.label)}</button>`).join('') || '<span class="meta">未配置外部容器监控地址</span>'}</div>
+      <div class="meta">未就绪 Pod ${runtime.unreadyPods ?? 0} · 总重启 ${runtime.totalRestarts ?? 0}</div>
+    </div>
     <div class="section"><div class="section-title">当前版本</div>
-      ${primary ? `<div class="kv"><span>版本</span><b class="value">${esc(primary.versionName || primary.versionNum || primary.appVersionId)}</b><span>副本</span><b>${primary.readyReplicaNum}/${primary.replicaNum}</b><span>流量</span><b>${esc(primary.trafficState || '—')} ${primary.trafficWeight ?? ''}</b></div>` : '<div class="empty">暂无主版本</div>'}
+      ${primary ? `<div class="kv"><span>版本</span><b class="value">${esc(versionLabel(primary))}</b><span>镜像</span><b class="value mono" title="${attr(image)}">${esc(primary.imageTag || image || '—')}</b><span>副本</span><b>${primary.readyReplicaNum}/${primary.replicaNum}</b><span>流量</span><b>${esc(primary.trafficState || '—')} ${primary.trafficWeight !== null && primary.trafficWeight !== undefined ? `${primary.trafficWeight}%` : ''}</b></div>` : '<div class="empty">暂无主版本</div>'}
       ${image ? `<div class="image-ref"><span class="section-title">镜像标签优先</span><div class="copy-row"><strong title="${attr(image)}">${esc(primary.imageTag || image)}</strong><button class="button" data-copy="${attr(image)}">复制完整值</button></div></div>` : ''}
     </div>
-    <div class="section"><div class="section-title">Pod（${runtime.pods.length}）</div>${runtime.pods.map(pod => `<div class="kv"><span title="${attr(pod.podName)}">${esc(pod.podName)}</span><b class="value ${pod.ready ? '' : 'danger-copy'}">${pod.ready ? '就绪' : '未就绪'} · ${esc(pod.phase)} · ${pod.restartCount} 重启</b></div>`).join('') || '<div class="empty">暂无 Pod</div>'}</div>
-    <div class="form-actions"><button class="button" data-reload-drawer="runtime" data-key="${attr(appKey(item))}">刷新运行态</button></div>`
+    ${versions.length > 1 ? `<div class="section"><div class="section-title">全部版本（${versions.length}）</div>${versions.map(version => `<div class="version-line"><span title="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))} · ${esc(version.scenario || '—')}</span><b>${version.readyReplicaNum}/${version.replicaNum} · 流量 ${version.trafficWeight ?? 0}%</b></div>`).join('')}</div>` : ''}
+    <div class="section"><div class="section-title">Pod（${pods.length}）</div>
+      ${pods.map(pod => {
+        const version = pod.appVersionId ? versionMap.get(pod.appVersionId) : null
+        const versionText = version ? versionLabel(version) : pod.appVersionId ? shortVersionId(pod.appVersionId) : '—'
+        const startText = formatTimestamp(pod.startTime)
+        return `<div class="pod-card">
+          <div class="pod-head"><strong title="${attr(pod.podName)}">${esc(pod.podName)}</strong><span class="state-badge ${pod.ready ? 'is-ok' : 'is-bad'}">${pod.ready ? '就绪' : '未就绪'}</span></div>
+          <div class="pod-meta"><span>版本 ${esc(versionText)}</span><span>${esc(pod.phase)}</span><span>重启 ${pod.restartCount}</span></div>
+          <div class="pod-meta"><span>IP ${esc(pod.podIP || '—')}</span>${startText ? `<span>启动 ${esc(startText)}</span>` : ''}</div>
+        </div>`
+      }).join('') || '<div class="empty">暂无 Pod</div>'}
+    </div>
+    <div class="form-actions"><button class="button" data-reload-drawer="runtime" data-key="${attr(appKey(item))}">刷新容器状态</button><button class="button" data-drawer="versions" data-key="${attr(appKey(item))}">版本管理</button><button class="button" data-drawer="canary" data-key="${attr(appKey(item))}">灰发</button></div>`
 }
 function routesDrawerHtml(d) {
   const routes = d.data?.routes
@@ -498,14 +589,127 @@ function databasesDrawerHtml(d, item) {
 function deployDrawerHtml(d, item) {
   const runtime = d.data?.runtime
   const primary = runtime?.primaryVersion
-  const tags = runtime?.images || []
-  if (!primary) return `<div class="empty">未找到可发布的主版本。</div>`
+  const versions = runtime?.versions?.length ? runtime.versions : primary ? [primary] : []
+  const tags = deployImageChoices(runtime, primary)
+  if (!primary && !versions.length) return `<div class="empty">未找到可发布的主版本。</div>`
+  const selectedVersionId = versions.some(version => version.appVersionId === d.versionId)
+    ? d.versionId
+    : primary?.appVersionId || versions[0]?.appVersionId || ''
+  const selectedTag = tags[0]?.tag || ''
   return `<div class="notice"><b>⚠</b><div><strong>仅支持非 PRO 环境</strong><span>发布会更新远端应用镜像，提交前必须二次确认。</span></div></div>
     <form class="form" data-form="deploy" data-key="${attr(appKey(item))}">
-      <label class="field">应用版本<input readonly name="appVersionId" value="${attr(primary.appVersionId)}"></label>
-      <label class="field">镜像 Tag<select name="imageTag" required>${tags.map(row => `<option value="${attr(row.tag)}">${esc(row.tag)}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')}</select></label>
+      <label class="field">应用版本<select name="appVersionId" required>${versions.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === selectedVersionId ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
+      <label class="field">镜像 Tag<select name="imageTag" required>${tags.map(row => `<option value="${attr(row.tag)}"${row.tag === selectedTag ? ' selected' : ''}>${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')}</select></label>
       <div class="form-actions"><button class="button danger" type="submit"${tags.length ? '' : ' disabled'}>确认发布…</button></div>
+    </form>
+    <div class="section"><div class="section-title">相关操作</div><div class="actions">
+      <button class="button" data-drawer="versions" data-key="${attr(appKey(item))}">版本管理</button>
+      <button class="button" data-drawer="canary" data-key="${attr(appKey(item))}">灰发</button>
+      <button class="button" data-drawer="runtime" data-key="${attr(appKey(item))}">容器状态监控</button>
+    </div></div>`
+}
+function trafficFormHtml(releases, item, disabled) {
+  let weight0 = Number(releases[0].trafficWeight)
+  let weight1 = Number(releases[1].trafficWeight)
+  if (!Number.isFinite(weight0) || !Number.isFinite(weight1) || weight0 + weight1 !== 100) {
+    weight0 = 100
+    weight1 = 0
+  }
+  return `<div class="meta">提交终态权重；WEIGHT 模式会清除两个版本当前的 HTTP 自定义灰发规则。</div>
+    <form class="form" data-form="traffic" data-key="${attr(appKey(item))}" data-v0="${attr(releases[0].appVersionId)}" data-v1="${attr(releases[1].appVersionId)}">
+      <label class="field">${esc(versionLabel(releases[0]))} 权重（%）<input name="weight0" type="number" min="0" max="100" step="1" required value="${weight0}"></label>
+      <label class="field">${esc(versionLabel(releases[1]))} 权重（%）<input name="weight1" type="number" min="0" max="100" step="1" required value="${weight1}"></label>
+      <div class="form-actions"><button class="button danger" type="submit"${disabled ? ' disabled' : ''}>调整流量…</button></div>
     </form>`
+}
+function versionsDrawerHtml(d, item) {
+  const runtime = d.data?.runtime
+  const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
+  const primary = runtime?.primaryVersion
+  const canary = d.data?.canary
+  const canaryActive = Boolean(canary?.active)
+  const proBlocked = isPro(item)
+  const releases = versions.filter(version => String(version.scenario || '').toUpperCase() === 'RELEASE')
+  const tags = deployImageChoices(runtime, primary)
+  return `${proBlocked ? `<div class="notice"><b>🔒</b><div><strong>PRO 环境只读</strong><span>PRO 环境禁止从 Hub 新建/删除版本或调整流量。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>版本变更需二次确认</strong><span>新建/删除版本与流量权重调整均会修改远端应用配置。</span></div></div>`}
+    ${canaryActive ? `<div class="notice"><b>⚠</b><div><strong>灰发进行中</strong><span>灰度任务进行中时不能直接调整流量权重，请先到「灰发」抽屉完成或取消当前任务。</span></div></div>` : ''}
+    <div class="section"><div class="section-title">版本列表（${versions.length}）</div>
+      ${versions.map(version => `<div class="version-card">
+        <div class="version-head"><strong title="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))}</strong><span class="state-badge">${esc(version.scenario || 'VERSION')}</span></div>
+        <div class="version-meta">镜像 ${esc(version.imageTag || '—')} · 副本 ${version.readyReplicaNum}/${version.replicaNum} · 流量 ${version.trafficWeight ?? 0}%</div>
+        <div class="version-meta mono" title="${attr(version.appVersionId)}">ID ${esc(shortVersionId(version.appVersionId))}</div>
+        <div class="actions">
+          <button class="button" data-version-deploy="${attr(version.appVersionId)}" data-key="${attr(appKey(item))}"${proBlocked ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>发布此版本…</button>
+          <button class="button danger" data-version-delete="${attr(version.appVersionId)}" data-key="${attr(appKey(item))}"${proBlocked ? ' disabled title="PRO 环境禁止从 Hub 删除版本"' : ''}>删除…</button>
+        </div>
+      </div>`).join('') || '<div class="empty">暂无版本信息，请刷新运行态。</div>'}
+    </div>
+    <div class="section"><div class="section-title">新建应用版本</div>
+      <div class="meta">基于最近发布配置创建；每个应用最多 1 个 PRE_RELEASE、2 个 RELEASE。</div>
+      <form class="form" data-form="create-version" data-key="${attr(appKey(item))}">
+        ${imageTagFieldHtml('imageTag', tags, '镜像 Tag')}
+        <label class="field">副本数<input name="replicas" type="number" min="1" max="1000" step="1" required value="${primary?.replicaNum || 1}"></label>
+        <label class="check-row"><input type="checkbox" name="pre"> 创建为 PRE_RELEASE 预发版本（--pre）</label>
+        <div class="form-actions"><button class="button danger" type="submit"${proBlocked ? ' disabled' : ''}>新建版本…</button></div>
+      </form>
+    </div>
+    <div class="section"><div class="section-title">流量权重（WEIGHT）</div>
+      ${releases.length === 2 ? trafficFormHtml(releases, item, proBlocked || canaryActive) : `<div class="meta">仅支持在两个 RELEASE 版本之间调整权重（当前 RELEASE 版本数：${releases.length}）。</div>`}
+    </div>
+    <div class="form-actions"><button class="button" data-reload-drawer="versions" data-key="${attr(appKey(item))}">刷新版本列表</button><button class="button" data-drawer="canary" data-key="${attr(appKey(item))}">灰发</button><button class="button" data-drawer="runtime" data-key="${attr(appKey(item))}">容器状态监控</button></div>`
+}
+function canaryVersionDetailHtml(label, version) {
+  if (!version) return `<div class="kv"><span>${esc(label)}</span><b>—</b></div>`
+  const id = version.appVersionId || ''
+  return `<div class="kv"><span>${esc(label)}</span><b class="value">${esc(versionLabel(version))}</b><span>镜像</span><b class="value mono">${esc(version.imageTag || '—')}</b><span>流量/副本</span><b>${version.trafficWeight !== null && version.trafficWeight !== undefined ? `流量 ${version.trafficWeight}%` : '流量 —'} · ${version.readyReplicaNum ?? '—'}/${version.replicaNum ?? '—'}</b>${id ? `<span>版本 ID</span><code class="value mono" title="${attr(id)}">${esc(shortVersionId(id))}</code>` : ''}</div>`
+}
+function canaryDrawerHtml(d, item) {
+  const canary = d.data?.canary || {}
+  const status = canary.status || null
+  const active = Boolean(canary.active || isCanaryActiveStatus(status))
+  const runtime = d.data?.runtime
+  const proBlocked = isPro(item)
+  const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
+  const releases = versions.filter(version => String(version.scenario || '').toUpperCase() === 'RELEASE')
+  const retainChoices = releases.length ? releases : versions
+  const primary = runtime?.primaryVersion
+  const defaultRetain = retainChoices.some(version => version.appVersionId === primary?.appVersionId)
+    ? primary.appVersionId
+    : retainChoices[0]?.appVersionId || ''
+  const tags = deployImageChoices(runtime, primary)
+  const statusHtml = status ? `<div class="section"><div class="section-title">当前灰发任务</div>
+      <div class="kv"><span>任务状态</span><b class="value"><span class="state-badge ${active ? 'is-active' : 'is-done'}">${esc(canaryStatusLabel(status.status))}</span> ${status.status && canaryStatusLabel(status.status) !== status.status ? `<span class="meta">${esc(status.status)}</span>` : ''}</b><span>Job ID</span><b class="value mono">${status.jobId ?? d.jobId ?? '—'}</b></div>
+      ${canaryVersionDetailHtml('旧版本', status.retainAppVersion)}
+      ${canaryVersionDetailHtml('灰发版本', status.canaryAppVersion)}
+      ${status.log ? `<div class="section-title">任务日志</div><pre class="log compact">${esc(String(status.log).slice(-4000))}</pre>` : ''}
+      <div class="section-title">执行阶梯（${status.executions?.length || 0}）</div>
+      ${(status.executions || []).map(execution => `<div class="execution-card">
+        <div class="execution-head"><strong>阶梯 ${execution.step ?? '—'}${execution.trafficWeight !== null && execution.trafficWeight !== undefined ? ` · 流量 ${execution.trafficWeight}%` : ''}</strong><span class="state-badge">${esc(execution.status ? canaryStatusLabel(execution.status) : '—')}</span></div>
+        <div class="version-meta">${[execution.startTime ? `开始 ${formatTimestamp(execution.startTime)}` : '', execution.endTime ? `结束 ${formatTimestamp(execution.endTime)}` : '', execution.estimatedRemainSeconds !== null && execution.estimatedRemainSeconds !== undefined ? `预计剩余 ${execution.estimatedRemainSeconds}s` : ''].filter(Boolean).join(' · ') || '—'}</div>
+        ${execution.log ? `<pre class="log compact">${esc(String(execution.log).slice(-2000))}</pre>` : ''}
+      </div>`).join('') || '<div class="meta">暂无执行阶梯明细。</div>'}
+      <div class="actions">
+        <button class="button" data-canary-control="pause" data-key="${attr(appKey(item))}"${active && !proBlocked ? '' : ' disabled'}>暂停…</button>
+        <button class="button" data-canary-control="resume" data-key="${attr(appKey(item))}"${active && !proBlocked ? '' : ' disabled'}>恢复…</button>
+        <button class="button" data-canary-control="step-up" data-key="${attr(appKey(item))}"${active && !proBlocked ? '' : ' disabled'}>推进阶梯…</button>
+        <button class="button danger" data-canary-control="cancel" data-key="${attr(appKey(item))}"${active && !proBlocked ? '' : ' disabled'}>取消灰发…</button>
+      </div>
+    </div>` : `<div class="section"><div class="section-title">当前灰发任务</div><div class="meta">当前应用没有进行中的灰发任务。</div></div>`
+  const createHtml = !active ? `<div class="section"><div class="section-title">创建灰发发布</div>
+      ${runtime ? `<form class="form" data-form="start-canary" data-key="${attr(appKey(item))}">
+        <label class="field">旧版本（承载当前流量）<select name="retainAppVersionId" required>${retainChoices.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === defaultRetain ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
+        ${imageTagFieldHtml('imageTag', tags, '目标镜像 Tag')}
+        <label class="field">目标版本（可选）<select name="canaryAppVersionId"><option value="">自动创建新版本</option>${versions.map(version => `<option value="${attr(version.appVersionId)}">${esc(versionOptionLabel(version))}</option>`).join('')}</select></label>
+        <label class="field">副本数<input name="replicas" type="number" min="1" max="1000" step="1" required value="${primary?.replicaNum || 1}"></label>
+        <label class="field">流量阶梯（逗号分隔，%）<input name="trafficSteps" required value="1,10,50,100" placeholder="1,10,50,100"></label>
+        <label class="field">间隔秒数<input name="intervalSecond" type="number" min="1" max="86400" step="1" required value="30"></label>
+        <div class="form-actions"><button class="button danger" type="submit"${proBlocked || !retainChoices.length ? ' disabled' : ''}>创建灰发…</button></div>
+      </form>` : `<div class="notice"><b>⚠</b><div><strong>暂无运行态版本数据</strong><span>无法创建灰发发布，请刷新运行态后重试。</span></div></div>`}
+    </div>` : ''
+  return `${proBlocked ? `<div class="notice"><b>🔒</b><div><strong>PRO 环境只读</strong><span>PRO 环境禁止从 Hub 创建或控制灰发任务。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>灰发属于高风险发布</strong><span>创建前请确认旧版本、目标镜像、副本数、流量阶梯和间隔；所有创建与控制动作均需二次确认。</span></div></div>`}
+    ${statusHtml}
+    ${createHtml}
+    <div class="form-actions"><button class="button" data-reload-drawer="canary" data-key="${attr(appKey(item))}">刷新灰发状态</button><button class="button" data-drawer="versions" data-key="${attr(appKey(item))}">版本管理</button><button class="button" data-drawer="runtime" data-key="${attr(appKey(item))}">容器状态监控</button></div>`
 }
 function taskDrawerHtml(d) {
   const task = d.data?.task
@@ -632,7 +836,7 @@ async function loadSecondary(projectPath, force) {
 
 async function openDrawer(type, key, extra = {}) {
   state.menu = ''
-  const titles = { runtime: '运行态', routes: '域名与路由', debug: '本地调试', push: '推送镜像', databases: '数据库与缓存', deploy: '发布', task: '任务状态与日志' }
+  const titles = { runtime: '容器状态监控', versions: '版本管理', canary: '灰发', routes: '域名与路由', debug: '本地调试', push: '推送镜像', databases: '数据库与缓存', deploy: '发布', task: '任务状态与日志' }
   state.drawer = { type, key, title: titles[type] || type, loading: !['databases'].includes(type), error: '', data: null, ...extra }
   render()
   const item = key ? itemByKey(key) : null
@@ -650,6 +854,27 @@ async function openDrawer(type, key, extra = {}) {
       result = await request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false })
       if (!result.ok) throw new Error(result.error || '运行态加载失败')
       state.runtime.set(key, result)
+    } else if (type === 'versions') {
+      const [runtimeRes, canaryRes] = await Promise.all([
+        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false }),
+        request('hub.getCanaryStatus', { projectPath, appId: item.appId, clusterId: item.clusterId }).catch(error => ({ ok: false, status: null, active: false, error: error?.message || String(error) }))
+      ])
+      if (!runtimeRes.ok) throw new Error(runtimeRes.error || '运行态加载失败')
+      state.runtime.set(key, runtimeRes)
+      result = { ...runtimeRes, canary: canaryRes?.ok ? canaryRes : { ok: false, status: null, active: false, error: canaryRes?.error || null } }
+    } else if (type === 'canary') {
+      const jobId = extra.jobId ?? null
+      const [runtimeRes, canaryRes] = await Promise.all([
+        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false }).catch(error => ({ ok: false, runtime: null, error: error?.message || String(error) })),
+        request('hub.getCanaryStatus', { projectPath, appId: item.appId, clusterId: item.clusterId, ...(jobId ? { jobId } : {}) })
+      ])
+      if (!canaryRes.ok) throw new Error(canaryRes.error || '灰发状态加载失败')
+      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, runtimeRes)
+      result = {
+        canary: canaryRes,
+        runtime: runtimeRes?.runtime || state.runtime.get(key)?.runtime || null,
+        runtimeError: runtimeRes?.ok ? null : (runtimeRes?.error || '运行态加载失败')
+      }
     } else if (type === 'routes') {
       result = await request('hub.getAppRoutes', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false })
       if (!result.ok) throw new Error(result.error || '路由加载失败')
@@ -768,11 +993,112 @@ async function submitDeploy(form) {
   const key = form.dataset.key, item = itemByKey(key)
   if (!item || isPro(item) || !state.snapshot?.project?.path) return
   const values = new FormData(form), appVersionId = String(values.get('appVersionId') || ''), imageTag = String(values.get('imageTag') || '')
-  askConfirm('确认发布到非 PRO 环境', '发布会更新远端应用镜像并触发滚动更新。', `${envLabel(item)} · ${item.appName} · ${imageTag}`, async () => {
+  const runtime = state.drawer?.data?.runtime
+  const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
+  const version = versions.find(row => row.appVersionId === appVersionId) || null
+  const versionText = version ? versionLabel(version) : shortVersionId(appVersionId)
+  askConfirm('确认发布到非 PRO 环境', '发布会更新远端应用镜像并触发滚动更新。', `${envLabel(item)} · ${item.appName} · 版本 ${versionText} · ${imageTag}`, async () => {
     const result = await request('hub.deployApp', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, appVersionId, imageTag, envCategory: item.envCategory, envType: item.envType, envName: item.envName })
     if (!result.ok) throw new Error(result.message || '发布失败')
     if (result.runtime) state.runtime.set(key, { ok: true, runtime: result.runtime })
     toast(result.message || '发布已提交'); state.drawer = null; render()
+  })
+}
+async function submitCreateVersion(form) {
+  const key = form.dataset.key, item = itemByKey(key)
+  if (!item || isPro(item) || !state.snapshot?.project?.path) return
+  const values = new FormData(form)
+  const imageTag = String(values.get('imageTag') || '').trim()
+  const replicas = Number(values.get('replicas'))
+  const pre = values.has('pre')
+  if (!imageTag) throw new Error('请选择或输入镜像 Tag')
+  if (!Number.isInteger(replicas) || replicas < 1 || replicas > 1000) throw new Error('副本数必须为 1-1000 的整数')
+  askConfirm('确认新建应用版本', '将基于最近发布配置创建新的应用版本，创建后仍需发布或切流才会生效。', `${envLabel(item)} · ${item.appName} · ${pre ? 'PRE_RELEASE' : 'RELEASE'} · ${imageTag} · ${replicas} 副本`, async () => {
+    const result = await request('hub.createAppVersion', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, imageTag, replicas, pre, envCategory: item.envCategory, envType: item.envType, envName: item.envName })
+    if (!result.ok) throw new Error(result.message || '新建应用版本失败')
+    toast(result.message || '应用版本已创建')
+    await openDrawer('versions', key)
+  })
+}
+async function deleteAppVersion(key, versionId) {
+  const item = itemByKey(key)
+  if (!item || isPro(item) || !state.snapshot?.project?.path) return
+  const versions = state.drawer?.data?.runtime?.versions || []
+  const version = versions.find(row => row.appVersionId === versionId) || null
+  const detail = `${envLabel(item)} · ${item.appName} · ${version ? versionLabel(version) : shortVersionId(versionId)}${version?.scenario ? ` · ${version.scenario}` : ''}${version?.imageTag ? ` · ${version.imageTag}` : ''} · 当前流量 ${version?.trafficWeight ?? 0}%`
+  askConfirm('确认删除应用版本', '删除版本属于高风险操作；若目标版本承载流量，底层可能先调整保留版本的流量再删除。删除后将刷新版本列表并核对流量结果。', detail, async () => {
+    const result = await request('hub.deleteAppVersion', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, appVersionId: versionId, envCategory: item.envCategory, envType: item.envType, envName: item.envName })
+    if (!result.ok) throw new Error(result.message || '删除应用版本失败')
+    toast(result.message || '应用版本已删除')
+    await openDrawer('versions', key)
+  })
+}
+async function submitTraffic(form) {
+  const key = form.dataset.key, item = itemByKey(key)
+  if (!item || isPro(item) || !state.snapshot?.project?.path) return
+  const values = new FormData(form)
+  const raw0 = String(values.get('weight0') ?? '').trim(), raw1 = String(values.get('weight1') ?? '').trim()
+  const weight0 = Number(raw0), weight1 = Number(raw1)
+  if (!raw0 || !raw1 || !Number.isInteger(weight0) || !Number.isInteger(weight1) || weight0 < 0 || weight0 > 100 || weight1 < 0 || weight1 > 100) throw new Error('流量权重必须为 0-100 的整数')
+  if (weight0 + weight1 !== 100) throw new Error(`流量权重合计必须为 100（当前 ${weight0 + weight1}）`)
+  const v0 = form.dataset.v0, v1 = form.dataset.v1
+  const runtime = state.drawer?.data?.runtime
+  const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
+  const a = versions.find(row => row.appVersionId === v0), b = versions.find(row => row.appVersionId === v1)
+  askConfirm('确认调整流量权重', '将提交两个 RELEASE 版本的最终流量权重，WEIGHT 模式会清除 HTTP 自定义灰发规则。', `${envLabel(item)} · ${item.appName} · ${a ? versionLabel(a) : shortVersionId(v0)} ${weight0}% / ${b ? versionLabel(b) : shortVersionId(v1)} ${weight1}%`, async () => {
+    const result = await request('hub.setAppTraffic', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, traffic: [{ appVersionId: v0, weight: weight0 }, { appVersionId: v1, weight: weight1 }], envCategory: item.envCategory, envType: item.envType, envName: item.envName })
+    if (!result.ok) throw new Error(result.message || '调整流量失败')
+    toast(result.message || '流量权重已提交')
+    await openDrawer('versions', key)
+  })
+}
+async function submitStartCanary(form) {
+  const key = form.dataset.key, item = itemByKey(key)
+  if (!item || isPro(item) || !state.snapshot?.project?.path) return
+  const values = new FormData(form)
+  const retainAppVersionId = String(values.get('retainAppVersionId') || '').trim()
+  const imageTag = String(values.get('imageTag') || '').trim()
+  const canaryAppVersionId = String(values.get('canaryAppVersionId') || '').trim()
+  const replicas = Number(values.get('replicas'))
+  const trafficSteps = String(values.get('trafficSteps') || '').trim()
+  const intervalSecond = Number(values.get('intervalSecond'))
+  if (!retainAppVersionId) throw new Error('请选择承载当前流量的旧版本')
+  if (!imageTag) throw new Error('请选择或输入目标镜像 Tag')
+  if (!Number.isInteger(replicas) || replicas < 1 || replicas > 1000) throw new Error('副本数必须为 1-1000 的整数')
+  if (!/^\d{1,3}(,\d{1,3})*$/.test(trafficSteps)) throw new Error('流量阶梯必须是逗号分隔的 1-100 整数')
+  if (!Number.isInteger(intervalSecond) || intervalSecond < 1 || intervalSecond > 86400) throw new Error('间隔秒数必须为 1-86400 的整数')
+  const runtime = state.drawer?.data?.runtime
+  const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
+  const retain = versions.find(row => row.appVersionId === retainAppVersionId) || null
+  const target = canaryAppVersionId ? versions.find(row => row.appVersionId === canaryAppVersionId) || null : null
+  askConfirm('确认创建灰发发布', '灰发会按流量阶梯逐步将请求切换到目标镜像，期间可暂停、推进或取消。', `${envLabel(item)} · ${item.appName} · 旧版本 ${retain ? versionLabel(retain) : shortVersionId(retainAppVersionId)} → ${imageTag} · ${replicas} 副本 · 阶梯 ${trafficSteps} · 间隔 ${intervalSecond}s${target ? ` · 目标版本 ${versionLabel(target)}` : canaryAppVersionId ? ` · 目标版本 ${shortVersionId(canaryAppVersionId)}` : ' · 自动创建新版本'}`, async () => {
+    const result = await request('hub.startCanary', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, retainAppVersionId, imageTag, replicas, trafficSteps, intervalSecond, ...(canaryAppVersionId ? { canaryAppVersionId } : {}), envCategory: item.envCategory, envType: item.envType, envName: item.envName })
+    if (!result.ok) throw new Error(result.message || '创建灰发失败')
+    toast(result.message || '灰发发布已创建')
+    await openDrawer('canary', key, result.jobId ? { jobId: result.jobId } : {})
+  })
+}
+async function controlCanary(key, action) {
+  const item = itemByKey(key)
+  if (!item || isPro(item) || !state.snapshot?.project?.path) return
+  const drawer = state.drawer
+  if (!drawer || drawer.type !== 'canary') return
+  const status = drawer.data?.canary?.status || null
+  const jobId = status?.jobId ?? drawer.jobId ?? null
+  const titles = { pause: '确认暂停灰发', resume: '确认恢复灰发', 'step-up': '确认推进灰发阶梯', cancel: '确认取消灰发' }
+  const messages = {
+    pause: '暂停后流量阶梯不再自动推进，直到恢复。',
+    resume: '恢复后将继续按既定流量阶梯自动推进。',
+    'step-up': '手动推进会跳过当前等待间隔，立即进入下一流量阶梯。',
+    cancel: '取消灰发会立即终止流量推进，属于高风险操作。'
+  }
+  const detail = `${envLabel(item)} · ${item.appName}${status ? ` · 状态 ${canaryStatusLabel(status.status)}` : ''}${jobId ? ` · #${jobId}` : ''}`
+  askConfirm(titles[action] || '确认控制灰发', messages[action] || '请确认灰发控制动作。', detail, async () => {
+    const result = await request('hub.controlCanary', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, action, ...(jobId ? { jobId } : {}), envCategory: item.envCategory, envType: item.envType, envName: item.envName })
+    if (!result.ok) throw new Error(result.message || '灰发控制失败')
+    toast(result.message || '灰发控制已提交')
+    const nextJobId = result.jobId ?? jobId
+    await openDrawer('canary', key, nextJobId ? { jobId: nextJobId } : {})
   })
 }
 async function submitPush(form) {
@@ -860,6 +1186,9 @@ app.addEventListener('click', async event => {
   if (target.dataset.copy !== undefined) { await copy(target.dataset.copy); return }
   if (target.dataset.drawer) { await openDrawer(target.dataset.drawer, target.dataset.key); return }
   if (target.dataset.reloadDrawer) { await openDrawer(target.dataset.reloadDrawer, target.dataset.key); return }
+  if (target.dataset.versionDeploy) { await openDrawer('deploy', target.dataset.key, { versionId: target.dataset.versionDeploy }); return }
+  if (target.dataset.versionDelete) { await deleteAppVersion(target.dataset.key, target.dataset.versionDelete); return }
+  if (target.dataset.canaryControl) { await controlCanary(target.dataset.key, target.dataset.canaryControl); return }
   if (target.dataset.pushTemplate) {
     const templateId = String(target.dataset.pushTemplate)
     const template = (state.snapshot?.buildTemplates || []).find(row => String(row.templateId) === templateId)
@@ -909,6 +1238,9 @@ app.addEventListener('submit', async event => {
   event.preventDefault()
   try {
     if (form.dataset.form === 'deploy') await submitDeploy(form)
+    if (form.dataset.form === 'create-version') await submitCreateVersion(form)
+    if (form.dataset.form === 'traffic') await submitTraffic(form)
+    if (form.dataset.form === 'start-canary') await submitStartCanary(form)
     if (form.dataset.form === 'push') await submitPush(form)
     if (form.dataset.form === 'debug') await submitDebug(form)
     if (form.dataset.form === 'db-change') await submitDatabaseChange(form)

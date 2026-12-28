@@ -533,6 +533,162 @@ export type DeployAppResult = {
   authRequired?: boolean
 }
 
+// --- Feature 1b: Canary Release, Version Management & Traffic Weights ---
+
+export type CanaryVersionInfo = {
+  appVersionId: string | null
+  versionNum: number | null
+  versionName: string | null
+  scenario: string | null
+  imageTag: string | null
+  trafficWeight: number | null
+  replicaNum: number | null
+  readyReplicaNum: number | null
+}
+
+export type CanaryExecution = {
+  step: number | null
+  trafficWeight: number | null
+  status: string | null
+  startTime: string | null
+  endTime: string | null
+  estimatedRemainSeconds: number | null
+  log: string | null
+}
+
+export type CanaryJobStatus = {
+  jobId: number | null
+  status: string
+  retainAppVersion: CanaryVersionInfo | null
+  canaryAppVersion: CanaryVersionInfo | null
+  executions: CanaryExecution[]
+  log: string | null
+}
+
+export type GetCanaryStatusInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  jobId?: number | null
+}
+
+export type GetCanaryStatusResult = {
+  ok: boolean
+  status: CanaryJobStatus | null
+  active: boolean
+  authRequired?: boolean
+  error?: string | null
+}
+
+export type StartCanaryInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  retainAppVersionId: string
+  imageTag: string
+  replicas: number
+  trafficSteps?: string
+  intervalSecond?: number
+  canaryAppVersionId?: string | null
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type StartCanaryResult = {
+  ok: boolean
+  message: string
+  jobId?: number | null
+  canaryAppVersionId?: string | null
+  outcomeUnknown?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+export type CanaryControlAction = 'pause' | 'resume' | 'step-up' | 'cancel'
+
+export type ControlCanaryInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  action: CanaryControlAction
+  jobId?: number | null
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type ControlCanaryResult = {
+  ok: boolean
+  message: string
+  jobId?: number | null
+  outcomeUnknown?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+export type CreateAppVersionInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  imageTag: string
+  replicas: number
+  pre?: boolean
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type CreateAppVersionResult = {
+  ok: boolean
+  message: string
+  appVersionId?: string | null
+  outcomeUnknown?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+export type DeleteAppVersionInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  appVersionId: string
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type DeleteAppVersionResult = {
+  ok: boolean
+  message: string
+  outcomeUnknown?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+}
+
+export type AppTrafficWeight = {
+  appVersionId: string
+  weight: number
+}
+
+export type SetAppTrafficInput = {
+  projectPath: string
+  appId: string
+  clusterId: number
+  traffic: AppTrafficWeight[]
+  envCategory?: EnvCategory
+  envType?: string
+  envName?: string
+}
+
+export type SetAppTrafficResult = {
+  ok: boolean
+  message: string
+  outcomeUnknown?: boolean
+  blocked?: boolean
+  authRequired?: boolean
+}
+
 // --- Feature 2: Local Debug Routing ---
 
 export type LocalDebugRule = {
@@ -797,6 +953,12 @@ declare module 'orca' {
     'hub.copyText': { input: CopyTextInput; output: CopyTextResult }
     'hub.getAppRuntime': { input: GetAppRuntimeInput; output: GetAppRuntimeResult }
     'hub.deployApp': { input: DeployAppInput; output: DeployAppResult }
+    'hub.getCanaryStatus': { input: GetCanaryStatusInput; output: GetCanaryStatusResult }
+    'hub.startCanary': { input: StartCanaryInput; output: StartCanaryResult }
+    'hub.controlCanary': { input: ControlCanaryInput; output: ControlCanaryResult }
+    'hub.createAppVersion': { input: CreateAppVersionInput; output: CreateAppVersionResult }
+    'hub.deleteAppVersion': { input: DeleteAppVersionInput; output: DeleteAppVersionResult }
+    'hub.setAppTraffic': { input: SetAppTrafficInput; output: SetAppTrafficResult }
     'hub.getLocalDebugConfig': {
       input: GetLocalDebugConfigInput
       output: GetLocalDebugConfigResult
