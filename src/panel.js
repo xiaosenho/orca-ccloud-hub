@@ -1,13 +1,24 @@
 // CCloud Hub HTML Webview. All CCloud operations stay in the existing trusted worker RPC layer.
 const AUTO = '__auto__'
-const STORE_KEY = 'ccloud-hub:webview:v3'
+const STORE_KEY = 'ccloud-hub:webview:v4'
+const CCLOUD_CLI_NPM_CMD = 'npm install -g @cvte/ccloud-cli@latest --@cvte:registry=https://artifactory.gz.cvte.cn/artifactory/api/npm/npm-local/'
+const CCLOUD_CLI_PNPM_CMD = 'pnpm add -g @cvte/ccloud-cli@latest --@cvte:registry=https://artifactory.gz.cvte.cn/artifactory/api/npm/npm-local/'
+const CCLOUD_CLI_LOGIN_CMD = 'ccloud-cli auth login'
+const BUILTIN_INTERNAL_HOSTS = new Set(['ccloud.gz.cvte.cn', 'ccloud.cvte.com'])
 const app = document.getElementById('app')
 const state = {
   loading: true, refreshing: false, projects: [], selected: AUTO, snapshot: null, cli: null,
-  tab: 'services', env: 'all', search: '', expanded: '', activeEnv: {}, menu: '', drawer: null, modal: null,
-  runtime: new Map(), routes: new Map(), debug: new Map(), tasks: new Map(), buildLogs: new Map(), buildLogPending: new Set(), buildLogOpen: new Set(), requestToken: '',
+  tab: 'services', env: 'all', search: '', expanded: null, activeEnv: {}, menu: '', drawer: null, modal: null,
+  runtime: new Map(), runtimeLoading: new Set(), routes: new Map(), debug: new Map(), tasks: new Map(), buildLogs: new Map(), buildLogPending: new Set(), buildLogOpen: new Set(), buildPolling: new Set(), requestToken: '',
+  checkedEnv: '', envChecking: false, initializingConfig: false, initMessage: '',
+  searchedTemplates: {}, templateSearchKeyword: '', templateSearching: false, templateSearchError: '',
   workspace: { workspaceId: null, branch: null, displayName: null }, error: '', settings: readStore()
 }
+// Ephemeral timers / pollers are never persisted.
+const timers = { build: new Map(), task: null, deploy: null, push: null, render: null }
+let toastTimer = 0
+let modalReturnFocus = null
+const CLI_STATES = ['missing', 'unauthenticated', 'error']
 
 function readStore() {
   try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {} } catch { return {} }
@@ -23,7 +34,9 @@ function scoped() {
   return state.settings[key] || (state.settings[key] = {})
 }
 function persistUi() {
-  Object.assign(scoped(), { tab: state.tab, env: state.env, expanded: state.expanded, search: state.search, activeEnv: state.activeEnv })
+  Object.assign(scoped(), { tab: state.tab, env: state.env, expanded: state.expanded ?? '', search: state.search, activeEnv: state.activeEnv })
+  if (state.selected === AUTO) delete state.settings.__selected
+  else state.settings.__selected = state.selected
   saveStore()
 }
 function restoreUi() {
@@ -31,7 +44,7 @@ function restoreUi() {
   state.tab = saved.tab === 'builds' ? 'builds' : 'services'
   state.env = ['all', 'test', 'prod'].includes(saved.env) ? saved.env : 'all'
   state.search = typeof saved.search === 'string' ? saved.search : ''
-  state.expanded = typeof saved.expanded === 'string' ? saved.expanded : ''
+  state.expanded = typeof saved.expanded === 'string' ? saved.expanded : null
   state.activeEnv = saved.activeEnv && typeof saved.activeEnv === 'object' ? saved.activeEnv : {}
 }
 function esc(value) {
@@ -139,17 +152,53 @@ async function copy(text) {
     toast('已复制完整值')
   } catch (error) { toast(error?.message || '复制失败') }
 }
-let toastTimer = 0
 function toast(message) {
   const host = document.getElementById('toast')
   if (!host) return
   host.textContent = message
+  host.classList.toggle('above-drawer', Boolean(state.drawer && !state.modal))
   host.classList.add('show')
   clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => host.classList.remove('show'), 2600)
+  toastTimer = window.setTimeout(() => host.classList.remove('show'), 3200)
 }
 function detailFor(item) { return state.snapshot?.details?.[appKey(item)] || null }
 function isPro(item) { return envTone(item) === 'pro' }
+function isInternalCloudApp(item) {
+  if (!item || isPro(item)) return false
+  if (item.appUrl) {
+    try { return BUILTIN_INTERNAL_HOSTS.has(new URL(item.appUrl).hostname.toLowerCase()) } catch { /* fall through */ }
+  }
+  return item.clusterId === 50
+}
+function databaseTarget(db) {
+  if (!db) return ''
+  const host = String(db.host || '').trim()
+  const port = Number.isInteger(Number(db.port)) && Number(db.port) > 0 ? Number(db.port) : null
+  const endpoint = host ? (port ? `${host}:${port}` : host) : ''
+  const identity = String(db.identity || '').trim()
+  if (db.engine === 'Redis') return endpoint || identity
+  if (endpoint && identity) return `${endpoint}/${identity}`
+  return endpoint || identity
+}
+function isDbChangeEligible(db) {
+  return Boolean(db && ['MySQL', 'Oceanbase', 'PolarDB'].includes(db.engine) && Number.isInteger(db.clusterId) && db.clusterId > 0 && Number.isInteger(db.resourceId) && db.resourceId > 0)
+}
+function containsCreateIndex(sql) { return /\bcreate\s+(?:unique\s+)?index\b/i.test(String(sql || '')) }
+function databasesFor(item) {
+  const detail = detailFor(item)
+  return detail?.databases?.length ? detail.databases : item?.databases || []
+}
+function preferredDatabase(item) {
+  const rows = databasesFor(item)
+  return rows.find(db => db.engine !== 'Redis') || rows[0] || null
+}
+function buildErrorText(result) {
+  const message = String(result?.message || result?.error || '操作失败')
+  if (result?.authRequired || /AUTH_REQUIRED/.test(message)) return `${message}（ccloud-cli 未登录或会话已过期，请在终端执行：${CCLOUD_CLI_LOGIN_CMD}）`
+  if (result?.errorCode === '155003') return `${message}（错误码 155003：构建触发参数或分支异常，请核对分支与模板配置）`
+  if (result?.errorCode === '155004') return `${message}（错误码 155004：模板配置或触发权限异常，请到鲸云核对模板）`
+  return message
+}
 function filteredApps() {
   const q = state.search.trim().toLowerCase()
   return (state.snapshot?.apps || []).filter(item => {
@@ -159,12 +208,111 @@ function filteredApps() {
   })
 }
 function ensureExpanded() {
+  if (state.expanded !== null) return
   const groups = groupServices(filteredApps())
-  if (!groups.length) { state.expanded = ''; return }
-  if (!groups.some(([name]) => name === state.expanded)) state.expanded = groups[0][0]
+  state.expanded = groups.length ? groups[0][0] : ''
 }
+function runningBuildCount() {
+  const seen = new Set()
+  const add = task => { if (task && task.taskId && !task.terminal) seen.add(task.taskId) }
+  for (const task of state.tasks.values()) add(task)
+  for (const template of state.snapshot?.buildTemplates || []) {
+    const detail = state.snapshot?.templateDetails?.[String(template.templateId)]
+    add(detail?.latestBuild)
+    add(state.snapshot?.localLatestBuilds?.[String(template.templateId)])
+  }
+  return seen.size
+}
+function focusDescriptor(el) {
+  if (!el || !(el instanceof HTMLElement)) return null
+  if (el.id) return { id: el.id, start: el.selectionStart, end: el.selectionEnd }
+  const form = el.closest('[data-form]')
+  if (form && el.name) return { form: form.dataset.form, formKey: form.dataset.key || '', name: el.name, start: el.selectionStart, end: el.selectionEnd }
+  if (el.dataset?.focusKey) return { focusKey: el.dataset.focusKey, start: el.selectionStart, end: el.selectionEnd }
+  if (el.dataset?.tab) return { selector: `[data-tab="${CSS.escape(el.dataset.tab)}"]` }
+  if (el.dataset?.env) return { selector: `[data-env="${CSS.escape(el.dataset.env)}"]` }
+  if (el.dataset?.drawer) {
+    const key = el.dataset.key || ''
+    const candidates = [...document.querySelectorAll(`[data-drawer="${CSS.escape(el.dataset.drawer)}"]`)]
+    const match = key ? candidates.find(node => (node.dataset.key || '') === key && !node.closest('.drawer')) : candidates.find(node => !node.closest('.drawer'))
+    if (match?.dataset.focusKey) return { focusKey: match.dataset.focusKey }
+    if (match) return { selector: key ? `[data-drawer="${CSS.escape(el.dataset.drawer)}"][data-key="${CSS.escape(key)}"]` : `[data-drawer="${CSS.escape(el.dataset.drawer)}"]` }
+  }
+  if (el.dataset?.reloadDrawer) {
+    const selector = `[data-reload-drawer="${CSS.escape(el.dataset.reloadDrawer)}"]`
+    const candidates = [...document.querySelectorAll(selector)]
+    if (candidates.length === 1) return { selector }
+  }
+  if (el.dataset?.action) return { selector: `[data-action="${CSS.escape(el.dataset.action)}"]` }
+  return null
+}
+function focusableIn(root) {
+  if (!root) return []
+  return [...root.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.offsetParent !== null || el === document.activeElement)
+}
+function captureRenderState() {
+  const content = app.querySelector('.content')
+  const drawer = app.querySelector('.drawer')
+  const drafts = {}
+  app.querySelectorAll('[data-form]').forEach(form => {
+    const key = `${form.dataset.form}|${form.dataset.key || ''}|${form.dataset.index || ''}`
+    const values = {}
+    form.querySelectorAll('input, textarea, select').forEach(field => {
+      if (!field.name || field.type === 'file') return
+      values[field.name] = field.type === 'checkbox' ? field.checked : field.value
+    })
+    drafts[key] = values
+  })
+  return { contentTop: content?.scrollTop || 0, drawerTop: drawer?.scrollTop || 0, focus: focusDescriptor(document.activeElement), drafts }
+}
+function restoreRenderState(saved) {
+  if (!saved) return
+  for (const [key, values] of Object.entries(saved.drafts || {})) {
+    const [formType, formKey, formIndex] = key.split('|')
+    const form = [...app.querySelectorAll('[data-form]')].find(el => el.dataset.form === formType && (el.dataset.key || '') === formKey && (el.dataset.index || '') === formIndex)
+    if (!form) continue
+    form.querySelectorAll('input, textarea, select').forEach(field => {
+      if (!field.name || !(field.name in values)) return
+      if (field.type === 'checkbox') field.checked = values[field.name]
+      else field.value = values[field.name]
+    })
+  }
+  const content = app.querySelector('.content')
+  if (content) content.scrollTop = saved.contentTop
+  const drawer = app.querySelector('.drawer')
+  if (drawer) drawer.scrollTop = saved.drawerTop
+  const focus = saved.focus
+  if (!focus) return
+  let el = null
+  if (focus.id) el = document.getElementById(focus.id)
+  else if (focus.form) {
+    const form = [...app.querySelectorAll('[data-form]')].find(node => node.dataset.form === focus.form && (!focus.formKey || (node.dataset.key || '') === focus.formKey))
+    el = form?.querySelector(`[name="${CSS.escape(focus.name)}"]`) || null
+  }
+  else if (focus.focusKey) el = app.querySelector(`[data-focus-key="${CSS.escape(focus.focusKey)}"]`)
+  else if (focus.selector) {
+    try { el = [...app.querySelectorAll(focus.selector)].find(node => !node.closest('.drawer, .modal')) || null } catch { el = null }
+  }
+  if (el && typeof el.focus === 'function' && !el.disabled) {
+    el.focus({ preventScroll: true })
+    if (typeof el.setSelectionRange === 'function' && focus.start !== null && focus.start !== undefined) {
+      const len = String(el.value || '').length
+      try { el.setSelectionRange(Math.min(focus.start, len), Math.min(focus.end ?? focus.start, len)) } catch { /* unsupported input type */ }
+    }
+  }
+}
+function positionPopover() {
+  app.querySelectorAll('.more-wrap .popover').forEach(menu => {
+    menu.classList.remove('is-up')
+    const rect = menu.getBoundingClientRect()
+    if (rect.bottom > window.innerHeight - 8 && rect.top > rect.height + 8) menu.classList.add('is-up')
+  })
+}
+let dialogKey = ''
 function render() {
   ensureExpanded()
+  const saved = captureRenderState()
   const snapshot = state.snapshot
   const project = snapshot?.project
   const projectOptions = [`<option value="${AUTO}"${state.selected === AUTO ? ' selected' : ''}>自动跟随当前工作区</option>`]
@@ -172,59 +320,162 @@ function render() {
   const activeProjectLabel = state.selected === AUTO ? '自动跟随当前工作区' : (state.projects.find(p => p.path === state.selected)?.name || String(state.selected))
   const serviceCount = groupServices(state.snapshot?.apps || []).length
   const buildCount = state.snapshot?.buildTemplates?.length || 0
+  const runningCount = runningBuildCount()
   const gitUrl = snapshot?.git?.webUrl || ''
-  app.innerHTML = `<div class="app">
+  const branch = snapshot?.focusedBranch || snapshot?.git?.branch || ''
+  const repoPath = snapshot?.git ? [snapshot.git.host, snapshot.git.repoPath].filter(Boolean).join('/') : ''
+  const sharedApollo = apolloLinks(snapshot?.apps || [])
+  const nextDialogKey = state.modal ? `modal:${state.modal.kind || 'confirm'}:${state.modal.title || ''}` : state.drawer ? `drawer:${state.drawer.type}:${state.drawer.key || ''}:${state.drawer.title || ''}` : ''
+  const dialogOpened = Boolean(nextDialogKey && nextDialogKey !== dialogKey)
+  const focusWasInDialog = Boolean(document.activeElement?.closest?.('.modal, .drawer'))
+  if (dialogOpened && !focusWasInDialog) modalReturnFocus = saved.focus || modalReturnFocus
+  else if (!nextDialogKey && dialogKey && saved.focus && !focusWasInDialog) modalReturnFocus = saved.focus
+  dialogKey = nextDialogKey
+  app.innerHTML = `<div class="app${state.drawer ? ' has-drawer' : ''}">
     <header class="sticky">
       <div class="project-row">
         <label class="sr-only" for="project-select">项目</label>
         ${selectHtml(projectOptions, { id: 'project-select', className: 'project-select', ariaLabel: '选择项目', title: activeProjectLabel })}
         <button class="icon-button" data-open="${attr(gitUrl)}" aria-label="打开 Git 仓库" title="Git 仓库"${gitUrl ? '' : ' disabled'}>${icon('gitlab')}</button>
-        <button class="icon-button" data-tab-jump="builds" aria-label="查看构建记录" title="构建记录">${icon('history')}</button>
-        <button class="icon-button ${state.refreshing ? 'is-spinning' : ''}" data-action="refresh" aria-label="刷新当前项目" title="刷新">${icon('refresh')}</button>
+        <button class="icon-button ${state.refreshing ? 'is-spinning' : ''}" data-action="refresh" aria-label="刷新当前项目" title="刷新" data-focus-key="refresh">${icon('refresh')}</button>
       </div>
+      ${snapshot?.project ? `<div class="repo-card">
+        <div class="repo-line"><span class="branch" title="${attr(branch)}">${branch ? `⎇ ${esc(branch)}` : '未识别当前分支'}</span>${snapshot.git?.repoPath ? `<span class="repo-path" title="${attr(repoPath)}">${esc(repoPath)}</span><button class="icon-button" data-copy="${attr(gitUrl || repoPath)}" aria-label="复制仓库链接" title="复制仓库链接"${gitUrl || repoPath ? '' : ' disabled'}>${icon('copy')}</button>` : ''}</div>
+        <div class="repo-actions">
+          <button class="button" data-open="${attr(gitUrl)}"${gitUrl ? '' : ' disabled'}>主页</button>
+          <button class="button" data-open="${attr(snapshot.git?.mergeRequestsUrl || '')}"${snapshot.git?.mergeRequestsUrl ? '' : ' disabled'}>MR</button>
+          <button class="button" data-open="${attr(snapshot.git?.pipelinesUrl || '')}"${snapshot.git?.pipelinesUrl ? '' : ' disabled'}>CI</button>
+          ${snapshot.git?.repoPath ? `<button class="button" data-copy="${attr(snapshot.git.repoPath)}">复制路径</button>` : ''}
+        </div>
+        ${sharedApollo.length ? `<div class="apollo-strip"><span>共享 Apollo</span>${sharedApollo.map(row => `<button class="button build-link" data-open="${attr(row.url)}" title="打开 Apollo ${attr(row.label)}">Apollo · ${esc(row.label)}</button>`).join('')}</div>` : ''}
+      </div>` : ''}
       <nav class="tabs" role="tablist" aria-label="CCloud Hub 功能">
-        <button class="tab" role="tab" data-tab="services" aria-selected="${state.tab === 'services'}">服务 · ${serviceCount}</button>
-        <button class="tab" role="tab" data-tab="builds" aria-selected="${state.tab === 'builds'}"><i class="tab-dot"></i>构建 · ${buildCount}</button>
+        <button class="tab" role="tab" id="tab-services" aria-controls="panel-content" aria-selected="${state.tab === 'services'}" tabindex="${state.tab === 'services' ? '0' : '-1'}" data-tab="services">服务 · ${serviceCount}</button>
+        <button class="tab" role="tab" id="tab-builds" aria-controls="panel-content" aria-selected="${state.tab === 'builds'}" tabindex="${state.tab === 'builds' ? '0' : '-1'}" data-tab="builds">${runningCount ? `<i class="tab-dot" title="${runningCount} 个构建进行中"></i>` : ''}构建 · ${buildCount}${runningCount ? ` · ${runningCount} 进行中` : ''}</button>
       </nav>
     </header>
-    <section class="content" role="tabpanel">${contentHtml()}</section>
+    <section class="content" id="panel-content" role="tabpanel" aria-labelledby="tab-${state.tab}">${contentHtml()}</section>
     ${drawerHtml()}
     ${modalHtml()}
   </div>`
   applyTooltips()
-  if (state.tab === 'builds') queueBuildLogPreviews()
+  restoreRenderState(saved)
+  if (dialogOpened) {
+    const dialog = app.querySelector('.modal, .drawer')
+    const first = dialog?.querySelector('[data-autofocus]') || focusableIn(dialog).find(node => !node.closest('.drawer-head') && !node.classList.contains('icon-button'))
+    if (first) first.focus({ preventScroll: true })
+  } else if (!nextDialogKey && modalReturnFocus) {
+    const target = modalReturnFocus
+    let el = null
+    if (target.id) el = document.getElementById(target.id)
+    else if (target.form) {
+      const form = [...app.querySelectorAll('[data-form]')].find(node => node.dataset.form === target.form && (!target.formKey || (node.dataset.key || '') === target.formKey))
+      el = form?.querySelector(`[name="${CSS.escape(target.name)}"]`) || null
+    } else if (target.focusKey) el = app.querySelector(`[data-focus-key="${CSS.escape(target.focusKey)}"]`)
+    else if (target.selector) { try { el = [...app.querySelectorAll(target.selector)].find(node => !node.closest('.drawer, .modal')) || null } catch { el = null } }
+    if (el && typeof el.focus === 'function') el.focus({ preventScroll: true })
+    if (el) modalReturnFocus = null
+  }
+  positionPopover()
+  if (state.tab === 'builds') { queueBuildLogPreviews(); ensureBuildPolling() }
+  if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(state.drawer.data.task.taskId)
+  hostToastAboveDrawer()
+}
+function hostToastAboveDrawer() {
+  const host = document.getElementById('toast')
+  if (host) host.classList.toggle('above-drawer', Boolean(state.drawer && !state.modal))
 }
 function noticesHtml() {
   const rows = []
   if (state.error) rows.push(`<div class="notice error"><b>⛔</b><div><strong>加载失败</strong><span>${esc(state.error)}</span></div></div>`)
-  if (state.cli && state.cli.state !== 'ready') rows.push(`<div class="notice ${state.cli.state === 'error' ? 'error' : ''}"><b>⚠</b><div><strong>CCloud CLI ${esc(state.cli.state)}</strong><span>${esc(state.cli.message || '请检查 CLI 安装和登录状态')}</span></div></div>`)
-  if (state.snapshot?.ccloudStatus && state.snapshot.ccloudStatus !== 'ok') rows.push(`<div class="notice"><b>⚠</b><div><strong>.ccloud.yml ${esc(state.snapshot.ccloudStatus)}</strong><span>${esc(state.snapshot.ccloudError || '当前项目暂无可用 CCloud 配置')}</span></div></div>`)
+  const cli = state.cli
+  if (cli && CLI_STATES.includes(cli.state)) {
+    const missing = cli.state === 'missing'
+    rows.push(`<div class="notice ${cli.state === 'error' ? 'error' : ''}"><b>⚠</b><div><strong>${missing ? '未检测到 ccloud-cli' : cli.state === 'unauthenticated' ? 'ccloud-cli 未登录或会话已过期（[AUTH_REQUIRED]）' : 'ccloud-cli 检测异常'}</strong>
+      <span>${esc(cli.message || (missing ? '请先全局安装 ccloud-cli，然后重新检测环境。' : `请在终端执行登录命令：${CCLOUD_CLI_LOGIN_CMD}`))}</span>
+      ${missing ? `<code>${esc(CCLOUD_CLI_NPM_CMD)}</code><code>${esc(CCLOUD_CLI_PNPM_CMD)}</code>` : `<code>${esc(CCLOUD_CLI_LOGIN_CMD)}</code>`}
+      <div class="notice-actions">
+        ${missing ? `<button class="button" data-copy="${attr(CCLOUD_CLI_NPM_CMD)}">复制 npm 命令</button><button class="button" data-copy="${attr(CCLOUD_CLI_PNPM_CMD)}">复制 pnpm 命令</button>` : `<button class="button" data-copy="${attr(CCLOUD_CLI_LOGIN_CMD)}">复制登录命令</button>`}
+        <button class="button" data-action="env-recheck"${state.envChecking ? ' disabled' : ''}>${state.envChecking ? '检测中…' : '重新检测环境'}</button>
+      </div></div></div>`)
+  }
+  const snap = state.snapshot
+  if (snap && snap.project && snap.ccloudStatus && snap.ccloudStatus !== 'ok') {
+    const missing = snap.ccloudStatus === 'missing'
+    const empty = snap.ccloudStatus === 'empty'
+    const cliReady = !cli || cli.state === 'ready' || !CLI_STATES.includes(cli.state)
+    const git = snap.git
+    rows.push(`<div class="notice"><b>⚠</b><div><strong>${missing ? '当前项目缺少 .ccloud.yml' : empty ? '.ccloud.yml 中暂无关联应用与构建模板' : '.ccloud.yml 读取异常'}</strong>
+      <span>${snap.ccloudStatus === 'error' ? esc(snap.ccloudError || '请检查 .ccloud.yml 文件格式') : '切工作区不会自动写入 .ccloud.yml。你可以核对 SSH remote 后手动点击下方按钮初始化。'}</span>
+      ${git && !git.hasStandardScpSshRemote ? `<span>ccloud-cli config init 需要标准 SCP 风格 SSH remote（git@gitlab.gz.cvte.cn:&lt;path&gt;.git），当前仓库尚未配置。</span>${git.suggestedSshRemoteCommand ? `<code>${esc(git.suggestedSshRemoteCommand)}</code>` : `<span>请在仓库内配置标准 SSH remote 后再执行初始化。</span>`}` : ''}
+      <div class="notice-actions">
+        ${git && !git.hasStandardScpSshRemote && git.suggestedSshRemoteCommand ? `<button class="button" data-copy="${attr(git.suggestedSshRemoteCommand)}">复制添加 remote 命令</button>` : ''}
+        ${!empty ? `<button class="button primary" data-action="init-config"${state.initializingConfig || !cliReady ? ' disabled' : ''} title="${cliReady ? '在当前仓库执行 ccloud-cli config init' : '请先安装并登录 ccloud-cli'}">${state.initializingConfig ? '正在初始化…' : '初始化 .ccloud.yml'}</button>` : ''}
+        <button class="button" data-action="refresh">重新读取</button>
+      </div></div></div>`)
+  }
   return rows.join('')
 }
 function contentHtml() {
   if (state.loading) return `<div class="skeleton" aria-label="正在加载"><i></i><i></i><i></i></div>`
   const notices = noticesHtml()
   if (!state.snapshot) return `${notices}<div class="empty">未找到可显示的项目。<br>切换 Orca 工作区或手动选择项目后重试。</div>`
-  return notices + (state.tab === 'builds' ? buildsHtml() : servicesHtml())
-}
-function servicesHtml() {
+  if (state.tab === 'builds') return notices + buildsHtml()
   const groups = groupServices(filteredApps())
-  if (!groups.length) return `<div class="empty">没有匹配的服务或环境。</div>`
-  return groups.map(([name, items]) => {
+  const toolbar = `<div class="toolbar">
+    <label class="sr-only" for="search">搜索服务、环境、集群</label>
+    <input id="search" class="search" type="search" placeholder="搜索服务、环境、集群…" value="${attr(state.search)}" autocomplete="off">
+    <div class="filter" role="group" aria-label="环境筛选">
+      ${[['all', '全部'], ['test', '测试'], ['prod', '正式']].map(([value, label]) => `<button class="chip" data-env="${value}" aria-pressed="${state.env === value}">${label}</button>`).join('')}
+    </div>
+  </div>`
+  if (!groups.length) return notices + toolbar + `<div class="empty">没有匹配的服务或环境。</div>`
+  const names = groups.map(([name]) => name)
+  let prefix = ''
+  if (names.length > 1) {
+    let i = 0
+    while (i < names[0].length && names.every(name => name[i] === names[0][i])) i += 1
+    prefix = names[0].slice(0, i)
+    if (prefix.length < 3) prefix = ''
+  }
+  const cards = groups.map(([name, items]) => {
     const open = name === state.expanded
     if (open) return `<article class="service expanded"><div class="service-body">${serviceDetailHtml(name, items)}</div></article>`
-    return `<article class="service collapsed"><button class="collapsed-service" data-service="${attr(name)}" aria-expanded="false"><i></i><span class="service-name" title="${attr(name)}">${esc(name)}</span><span class="count">${items.length} 环境 ›</span></button></article>`
+    const lead = prefix ? name.slice(0, prefix.length) : ''
+    const tail = prefix ? name.slice(prefix.length) || name : name
+    const health = groupHealth(items)
+    const tones = [...new Set(items.map(envTone))]
+    return `<article class="service collapsed"><button class="collapsed-service" data-service="${attr(name)}" aria-expanded="false"><i class="${health.dot}"></i><span class="service-name" title="${attr(name)}">${lead ? `<span class="name-lead">${esc(lead)}</span>` : ''}<span class="name-tail">${esc(tail)}</span></span><span class="collapsed-right">${health.abnormal ? `<span class="collapsed-abnormal">⚠ ${health.abnormal} 异常</span>` : ''}<span class="env-dots" aria-label="环境">${tones.map(tone => `<i class="env-dot env-${tone}" title="${tone === 'dev' ? 'DEV' : tone === 'fat' ? 'FAT' : 'PRO'}"></i>`).join('')}</span><span class="count">${items.length} 环境 ›</span></span></button></article>`
   }).join('')
+  return notices + toolbar + cards
 }
+function groupHealth(items) {
+  let bad = 0, warn = 0, ok = 0, loaded = 0
+  for (const item of items) {
+    const entry = state.runtime.get(appKey(item))
+    const runtime = entry?.runtime
+    if (entry) loaded += 1
+    if (entry && entry.ok === false) { bad += 1; continue }
+    if (runtime?.error) { bad += 1; continue }
+    if (!runtime) continue
+    const primary = runtime.primaryVersion
+    if ((runtime.unreadyPods || 0) > 0 || (primary && primary.readyReplicaNum < primary.replicaNum)) bad += 1
+    else if ((runtime.totalRestarts || 0) > 0 || (runtime.pods || []).some(pod => !pod.ready)) warn += 1
+    else ok += 1
+  }
+  if (bad) return { dot: 'dot-bad', abnormal: bad }
+  if (warn) return { dot: 'dot-warn', abnormal: warn }
+  if (ok) return { dot: '', abnormal: 0 }
+  return { dot: 'dot-idle', abnormal: 0 }
+}
+function servicesHtml() { return '' }
 function apolloLinks(items) {
   const seen = new Set()
   const rows = []
   for (const item of items) {
     const detail = detailFor(item)
     if (!detail?.apolloUrl || !detail.apolloAppId) continue
-    let origin = ''
-    try { origin = new URL(detail.apolloUrl).origin } catch { origin = detail.apolloUrl }
-    const scope = `${origin}|${detail.apolloAppId}`
+    const scope = String(detail.apolloAppId)
     if (seen.has(scope)) continue
     seen.add(scope)
     rows.push({ url: detail.apolloUrl, label: detail.apolloAppId })
@@ -240,36 +491,64 @@ function selectedEnvironment(service, items) {
   const saved = state.activeEnv[service]
   return sorted.find(item => appKey(item) === saved) || sorted.find(item => envTone(item) === 'fat') || sorted[0]
 }
+function envTabLabels(items) {
+  const counts = new Map()
+  for (const item of items) {
+    const label = envLabel(item)
+    counts.set(label, (counts.get(label) || 0) + 1)
+  }
+  return new Map(items.map(item => {
+    const label = envLabel(item)
+    if ((counts.get(label) || 0) <= 1) return [appKey(item), label]
+    const suffix = String(item.appId || '').slice(0, 6)
+    const cluster = item.clusterName ? `${item.clusterName} ` : `集群 ${item.clusterId} `
+    return [appKey(item), `${label} · ${cluster}#${suffix}`]
+  }))
+}
 function serviceDetailHtml(service, items) {
   const item = selectedEnvironment(service, items)
   if (!item) return ''
   const key = appKey(item)
   const detail = detailFor(item)
-  const runtime = state.runtime.get(key)
+  const entry = state.runtime.get(key)
+  const runtime = entry?.runtime
+  const loadingRuntime = state.runtimeLoading.has(key)
   const tone = envTone(item)
   const openMenu = state.menu === key
-  const primary = runtime?.runtime?.primaryVersion
-  const healthy = primary ? `${primary.readyReplicaNum}/${primary.replicaNum}` : '运行态'
-  const unhealthy = runtime?.runtime && (runtime.runtime.unreadyPods > 0 || runtime.runtime.error)
+  const primary = runtime?.primaryVersion
+  let healthText = '运行态', healthClass = 'is-idle'
+  if (loadingRuntime && !entry) healthText = '加载中…'
+  else if (entry?.ok === false) { healthText = '异常 · 重试'; healthClass = 'is-unhealthy' }
+  else if (runtime?.error) { healthText = '异常 · 重试'; healthClass = 'is-unhealthy' }
+  else if (primary) {
+    const unready = primary.readyReplicaNum < primary.replicaNum || (runtime.unreadyPods || 0) > 0
+    healthText = `${primary.readyReplicaNum}/${primary.replicaNum}`
+    healthClass = unready ? 'is-unhealthy' : (runtime.totalRestarts || 0) > 0 ? 'is-warn' : ''
+    if (unready) healthText += ' 未就绪'
+    else if ((runtime.totalRestarts || 0) > 0) healthText += ` · ${runtime.totalRestarts} 重启`
+  } else if (runtime) healthText = '无主版本 · 重试'
   const shortHash = primary?.imageTag?.match(/[0-9a-f]{4,10}/i)?.[0] || ''
-  const databases = detail?.databases?.length ? detail.databases : item.databases || []
-  const db = databases[0]
-  const address = db ? [db.host, db.port].filter(Boolean).join(':') : ''
+  const databases = databasesFor(item)
+  const db = preferredDatabase(item)
+  const target = databaseTarget(db)
+  const labels = envTabLabels(items)
+  const pro = isPro(item)
+  const consoleClass = pro ? 'hero-button primary' : 'hero-button secondary'
   return `<section class="env-card selected-${tone}" data-app-key="${attr(key)}">
-    <div class="service-title-row"><button class="service-title-button" data-service="${attr(service)}" aria-expanded="true" title="折叠 ${attr(service)}">${esc(service)}</button><button class="health-pill ${unhealthy ? 'is-unhealthy' : ''}" data-drawer="runtime" data-key="${attr(key)}"><i></i>${esc(healthy)}</button></div>
+    <div class="service-title-row"><button class="service-title-button" data-service="${attr(service)}" aria-expanded="true" title="折叠 ${attr(service)}">${esc(service)}</button><button class="health-pill ${healthClass}" data-drawer="runtime" data-key="${attr(key)}" data-focus-key="health-${attr(key)}" title="查看容器状态监控"><i></i>${esc(healthText)}</button></div>
     <div class="env-tabs" role="group" aria-label="切换 ${attr(service)} 环境">${sortedEnvironments(items).map(envItem => {
       const envKey = appKey(envItem), envToneValue = envTone(envItem), active = envKey === key
-      return `<button class="env-tab env-${envToneValue}" data-active-env="${attr(envKey)}" data-service-name="${attr(service)}" aria-pressed="${active}">${esc(envLabel(envItem))}</button>`
+      return `<button class="env-tab env-${envToneValue}" data-active-env="${attr(envKey)}" data-service-name="${attr(service)}" aria-pressed="${active}" title="${attr(labels.get(envKey))}">${esc(labels.get(envKey))}</button>`
     }).join('')}</div>
     <div class="selected-env-body">
       <div class="env-meta"><span title="${attr([item.clusterName, item.teamName, item.envName].filter(Boolean).join(' · '))}">${esc([item.clusterName || `集群 ${item.clusterId}`, item.teamName, item.envName].filter(Boolean).join(' · '))}</span><code>${esc(shortHash)}</code></div>
-      ${primary ? imageMetaHtml(primary) : ''}
+      ${primary ? imageMetaHtml(primary) : runtime?.error ? `<div class="meta">运行态加载失败：${esc(runtime.error)}</div>` : ''}
       <div class="primary-actions">
-        <button class="hero-button env-${tone}" data-open="${attr(item.appUrl || '')}"${item.appUrl ? '' : ' disabled'}>控制台</button>
-        <button class="hero-button deploy-button" data-drawer="deploy" data-key="${attr(key)}"${isPro(item) ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>${isPro(item) ? 'PRO 禁止发布' : '部署'}</button>
-        <span class="more-wrap"><button class="menu-button icon-more" data-menu="${attr(key)}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${openMenu}">${icon('more')}</button>${openMenu ? moreMenuHtml(item, detail) : ''}</span>
+        <button class="${consoleClass}" data-open="${attr(item.appUrl || '')}"${item.appUrl ? '' : ' disabled'}>控制台</button>
+        <button class="hero-button deploy-button" data-drawer="deploy" data-key="${attr(key)}"${pro ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>${pro ? 'PRO 禁止发布' : '部署'}</button>
+        <span class="more-wrap"><button class="menu-button icon-more" data-menu="${attr(key)}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${openMenu}" data-focus-key="menu-${attr(key)}">${icon('more')}</button>${openMenu ? moreMenuHtml(item, detail) : ''}</span>
       </div>
-      ${db ? `<div class="db-summary"><div class="db-copy"><span><b class="db-kind">${esc(db.engine === 'Redis' ? 'CACHE' : 'SQL')}</b><strong title="${attr(db.identity)}">${esc(db.identity)}</strong></span><code title="${attr(address)}">${esc(address || '未提供地址')}</code></div>${address ? `<button class="copy-icon" data-copy="${attr(address)}" aria-label="复制完整数据库地址">${icon('copy')}</button>` : ''}${db.resourceId && db.engine !== 'Redis' ? `<button class="db-button" data-db-studio="0" data-key="${attr(key)}">DB</button>` : ''}</div>` : ''}
+      ${db ? `<div class="db-summary"><div class="db-copy"><span><b class="db-kind">${esc(db.engine === 'Redis' ? 'CACHE' : 'SQL')}</b><strong title="${attr(db.identity)}">${esc(db.identity)}</strong></span><code title="${attr(target)}">${esc(target || '未提供地址')}</code></div>${target ? `<button class="copy-icon" data-copy="${attr(target)}" aria-label="复制完整数据库地址" title="复制 ${attr(target)}">${icon('copy')}</button>` : ''}<span class="actions" style="margin-top:0">${db.resourceId && db.engine !== 'Redis' ? `<button class="db-button" data-db-studio="${databases.indexOf(db)}" data-key="${attr(key)}">DB</button>` : ''}${databases.length > 1 ? `<button class="db-button" data-drawer="databases" data-key="${attr(key)}" title="查看全部 ${databases.length} 个数据库/缓存">全部 ${databases.length}</button>` : ''}</span></div>` : ''}
     </div>
   </section>`
 }
@@ -297,7 +576,27 @@ function versionOptionLabel(version) {
   if (version.imageTag) parts.push(String(version.imageTag))
   return parts.join(' · ')
 }
-function deployImageChoices(runtime, primary) {
+function sessionBuiltTagForApp(item, runtime) {
+  const candidates = []
+  for (const task of state.tasks.values()) if (task?.image?.imageTag) candidates.push(task)
+  for (const task of Object.values(state.snapshot?.localLatestBuilds || {})) if (task?.image?.imageTag) candidates.push(task)
+  candidates.sort((a, b) => Number(b.triggerTime || 0) - Number(a.triggerTime || 0))
+  const primaryImage = String(runtime?.primaryVersion?.imageName || '').toLowerCase()
+  const direct = candidates.find(task => task.appId && task.appId === item.appId)
+  if (direct) return direct
+  if (primaryImage) {
+    const byImage = candidates.find(task => String(task.image?.imageName || '').toLowerCase() === primaryImage)
+    if (byImage) return byImage
+  }
+  const templates = state.snapshot?.buildTemplates || []
+  for (const task of candidates) {
+    const template = templates.find(row => row.templateId === task.templateId)
+    const detail = task.templateId ? state.snapshot?.templateDetails?.[String(task.templateId)] : null
+    if ((detail?.matchedAppId || template?.matchedAppId) === item.appId) return task
+  }
+  return candidates[0] || null
+}
+function deployImageChoices(runtime, primary, item) {
   const rows = [], seen = new Set()
   const add = (tag, extra = {}) => {
     const clean = String(tag || '').trim()
@@ -305,6 +604,8 @@ function deployImageChoices(runtime, primary) {
     seen.add(clean)
     rows.push({ tag: clean, buildTime: null, ...extra })
   }
+  const built = item ? sessionBuiltTagForApp(item, runtime) : null
+  if (built?.image?.imageTag) add(built.image.imageTag, { current: false, built: true })
   for (const image of runtime?.images || []) {
     const clean = String(image?.tag || '').trim()
     if (!clean || seen.has(clean)) continue
@@ -313,6 +614,9 @@ function deployImageChoices(runtime, primary) {
   }
   if (primary?.imageTag) add(primary.imageTag, { current: true })
   return rows
+}
+function deployTagOptionsHtml(tags, selectedTag) {
+  return tags.map(row => `<option value="${attr(row.tag)}"${row.tag === selectedTag ? ' selected' : ''}>${row.built ? '★ 本次构建 · ' : ''}${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join('')
 }
 function imageTagFieldHtml(name, rows, label = '镜像 Tag') {
   if (rows.length) {
@@ -345,19 +649,25 @@ function runtimeHealthHtml(runtime) {
 }
 function moreMenuHtml(item, detail) {
   const key = appKey(item)
-  return `<div class="popover" role="menu">
-    ${detail?.apolloUrl ? `<button role="menuitem" data-open="${attr(detail.apolloUrl)}">Apollo 配置</button>` : ''}
-    ${detail?.apmUrl ? `<button role="menuitem" data-open="${attr(detail.apmUrl)}">APM</button>` : ''}
-    ${detail?.nginxAccessLogUrl ? `<button role="menuitem" data-open="${attr(detail.nginxAccessLogUrl)}">Nginx 日志</button>` : ''}
-    <button role="menuitem" data-drawer="routes" data-key="${attr(key)}">域名与路由</button>
-    <button role="menuitem" data-drawer="runtime" data-key="${attr(key)}">容器状态监控</button>
-    <button role="menuitem" data-drawer="versions" data-key="${attr(key)}">版本管理</button>
-    <button role="menuitem" data-drawer="canary" data-key="${attr(key)}">灰发${isPro(item) ? '（PRO 只读）' : ''}</button>
-    <button role="menuitem" data-drawer="debug" data-key="${attr(key)}"${isPro(item) ? ' disabled title="PRO 环境禁止本地调试"' : ''}>本地调试${isPro(item) ? '（PRO 禁止）' : ''}</button>
-    <button role="menuitem" data-drawer="push" data-key="${attr(key)}">推送镜像</button>
-    <button role="menuitem" data-drawer="databases" data-key="${attr(key)}">数据库与缓存</button>
-    <button role="menuitem" class="${isPro(item) ? 'danger' : ''}" data-drawer="deploy" data-key="${attr(key)}"${isPro(item) ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>发布${isPro(item) ? '（PRO 禁止）' : ''}</button>
-  </div>`
+  const pro = isPro(item)
+  const internal = isInternalCloudApp(item)
+  const entry = []
+  if (detail?.apolloUrl) entry.push(`<button role="menuitem" data-open="${attr(detail.apolloUrl)}">Apollo 配置</button>`)
+  if (detail?.logSystemUrl) entry.push(`<button role="menuitem" data-open="${attr(detail.logSystemUrl)}">应用日志</button>`)
+  entry.push(`<button role="menuitem" data-drawer="routes" data-key="${attr(key)}">域名与路由</button>`)
+  const ops = []
+  if (detail?.apmUrl) ops.push(`<button role="menuitem" data-open="${attr(detail.apmUrl)}">APM</button>`)
+  if (detail?.nginxAccessLogUrl) ops.push(`<button role="menuitem" data-open="${attr(detail.nginxAccessLogUrl)}">Nginx 日志</button>`)
+  ops.push(`<button role="menuitem" data-drawer="runtime" data-key="${attr(key)}">容器状态监控</button>`)
+  const change = [
+    `<button role="menuitem" data-drawer="versions" data-key="${attr(key)}">版本管理</button>`,
+    `<button role="menuitem" data-drawer="canary" data-key="${attr(key)}">灰发${pro ? '（PRO 只读）' : ''}</button>`,
+    `<button role="menuitem" data-drawer="debug" data-key="${attr(key)}"${pro || !internal ? ` disabled title="${pro ? 'PRO 环境禁止本地调试' : '仅内网 CCloud 非 PRO 环境支持本地调试'}"` : ''}>本地调试${pro ? '（PRO 禁止）' : !internal ? '（当前环境不支持）' : ''}</button>`,
+    `<button role="menuitem" data-drawer="push" data-key="${attr(key)}"${pro ? ' disabled title="PRO 环境禁止从 Hub 推送镜像"' : ''}>推送镜像${pro ? '（PRO 禁止）' : ''}</button>`,
+    `<button role="menuitem" data-drawer="databases" data-key="${attr(key)}">数据库与缓存</button>`
+  ]
+  const groups = [['入口', entry], ['运维', ops], ['变更', change]].filter(([, rows]) => rows.length)
+  return `<div class="popover" role="menu" aria-label="更多操作">${groups.map(([title, rows], index) => `${index ? '<hr>' : ''}<div class="popover-group-title">${title}</div>${rows.join('')}`).join('')}</div>`
 }
 function shortBuildType(buildName, taskCode) {
   const code = String(taskCode || '').toUpperCase()
@@ -405,6 +715,55 @@ function previewLogText(task, templateId) {
   ).filter(line => line.trim())
   return lines.slice(-5).join('\n') || `任务 #${task.taskId} · 日志为空`
 }
+function buildTaskMeta(template, detail) {
+  return {
+    kind: 'build',
+    templateId: template?.templateId ?? null,
+    appId: detail?.matchedAppId || template?.matchedAppId || null,
+    taskCode: detail?.taskCode || template?.taskCode || null,
+    imageRepo: detail?.imageRepo || template?.imageRepo || null,
+    imageName: detail?.imageName || template?.imageName || null,
+    ccloudOrigin: safeOrigin(detail?.templateUrl || template?.templateUrl || template?.buildHistoryUrl)
+  }
+}
+function safeOrigin(url) {
+  if (!url) return null
+  try {
+    const parsed = new URL(url)
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null
+    return parsed.origin
+  } catch { return null }
+}
+async function loadBuildLog(taskId, { initial = false } = {}) {
+  const key = String(taskId)
+  if (!state.buildLogPending) state.buildLogPending = new Set()
+  if (!state.buildLogOpen) state.buildLogOpen = new Set()
+  if (state.buildLogPending.has(key)) return
+  const prev = state.buildLogs.get(key)
+  if (!initial && prev && (prev.terminal || prev.error)) return
+  const position = initial || !prev ? 0 : Number(prev.position || 0)
+  if (!prev) state.buildLogs.set(key, { content: '', position: 0, loading: true, error: null, terminal: false })
+  state.buildLogPending.add(key)
+  try {
+    const result = await request('hub.getBuildLog', { taskId, position })
+    if (!result?.ok) throw new Error(buildErrorText(result))
+    const existing = state.buildLogs.get(key) || { content: '', position: 0 }
+    const content = initial || position === 0 ? String(result.content || '') : String(existing.content || '') + String(result.content || '')
+    state.buildLogs.set(key, { content, position: Number(result.position || content.length), loading: false, error: null, terminal: Boolean(result.terminal), phase: result.phase, stateDesc: result.stateDesc })
+    const task = [...state.tasks.values()].find(row => row.taskId === taskId) || state.drawer?.data?.task
+    if (task && (task.stateDesc !== result.stateDesc || Boolean(task.terminal) !== Boolean(result.terminal))) {
+      task.stateDesc = result.stateDesc
+      task.terminal = Boolean(result.terminal)
+      task.phase = result.phase || task.phase
+    }
+  } catch (error) {
+    const existing = state.buildLogs.get(key) || { content: '', position: 0 }
+    state.buildLogs.set(key, { ...existing, loading: false, error: error?.message || String(error) })
+  } finally {
+    state.buildLogPending.delete(key)
+    render()
+  }
+}
 function queueBuildLogPreviews() {
   if (state.tab !== 'builds' || state.loading || !state.snapshot) return
   if (!state.buildLogs) state.buildLogs = new Map()
@@ -415,18 +774,72 @@ function queueBuildLogPreviews() {
     const detail = state.snapshot.templateDetails?.[String(template.templateId)]
     const latest = state.tasks.get(template.templateId) || detail?.latestBuild || state.snapshot.localLatestBuilds?.[String(template.templateId)]
     const taskId = latest?.taskId
-    if (!taskId) continue
-    const key = String(taskId)
-    if (!state.buildLogOpen.has(key)) continue
-    if (state.buildLogs.has(key) || state.buildLogPending.has(key)) continue
-    state.buildLogPending.add(key)
-    request('hub.getBuildLog', { taskId, position: 0 }).then(result => {
-      state.buildLogPending.delete(key)
-      state.buildLogs.set(key, result?.ok ? { content: String(result.content || '') } : { error: result?.error || '日志加载失败' })
-    }).catch(error => {
-      state.buildLogPending.delete(key)
-      state.buildLogs.set(key, { error: error?.message || String(error) })
-    }).finally(() => { if (state.tab === 'builds') render() })
+    if (!taskId || !state.buildLogOpen.has(String(taskId))) continue
+    const cached = state.buildLogs.get(String(taskId))
+    if (cached && !cached.error && (cached.terminal || latest.terminal)) continue
+    // For running builds poll incremental log; for terminal builds load once.
+    void loadBuildLog(taskId, { initial: !cached || !cached.content })
+  }
+}
+function ensureBuildPolling() {
+  if (state.tab !== 'builds' || !state.snapshot) return
+  const templates = state.snapshot.buildTemplates || []
+  for (const template of templates) {
+    const detail = state.snapshot.templateDetails?.[String(template.templateId)]
+    const latest = state.tasks.get(template.templateId) || detail?.latestBuild || state.snapshot.localLatestBuilds?.[String(template.templateId)]
+    if (!latest?.taskId || latest.terminal) continue
+    if (timers.build.has(latest.taskId)) continue
+    scheduleBuildStatusPoll(latest.taskId, buildTaskMeta(template, detail))
+  }
+}
+function clearBuildPoll(taskId) {
+  const timer = timers.build.get(taskId)
+  if (timer) clearTimeout(timer)
+  timers.build.delete(taskId)
+  state.buildPolling.delete(taskId)
+}
+function scheduleBuildStatusPoll(taskId, meta, delay = 3000) {
+  if (!taskId || timers.build.has(taskId)) return
+  state.buildPolling.add(taskId)
+  const timer = window.setTimeout(() => {
+    timers.build.delete(taskId)
+    void pollBuildStatusOnce(taskId, meta || {})
+  }, delay)
+  timers.build.set(taskId, timer)
+}
+async function pollBuildStatusOnce(taskId, meta) {
+  try {
+    const result = await request('hub.getBuildStatus', { taskId, ...meta })
+    if (!result?.ok || !result.task) throw new Error(buildErrorText(result))
+    const task = result.task
+    if (meta.templateId) {
+      state.tasks.set(meta.templateId, task)
+      if (state.snapshot) {
+        if (!state.snapshot.localLatestBuilds) state.snapshot.localLatestBuilds = {}
+        state.snapshot.localLatestBuilds[String(meta.templateId)] = task
+        const detail = state.snapshot.templateDetails?.[String(meta.templateId)]
+        if (detail) detail.latestBuild = task
+      }
+    }
+    if (state.drawer?.type === 'task' && state.drawer.data?.task?.taskId === taskId) {
+      state.drawer.data = { ...(state.drawer.data || {}), task }
+    }
+    if (!task.terminal) scheduleBuildStatusPoll(taskId, meta, 3000)
+    else {
+      clearBuildPoll(taskId)
+      if (state.buildLogOpen.has(String(taskId))) await loadBuildLog(taskId, { initial: true })
+      else if (state.drawer?.type === 'task' && state.drawer.data?.task?.taskId === taskId) await loadTaskLog(taskId)
+    }
+    render()
+  } catch (error) {
+    clearBuildPoll(taskId)
+    const message = error?.message || String(error)
+    if (state.buildLogs.get(String(taskId))) state.buildLogs.set(String(taskId), { ...state.buildLogs.get(String(taskId)), error: message })
+    if (state.drawer?.type === 'task' && state.drawer.data?.task?.taskId === taskId) {
+      state.drawer.error = message; state.drawer.loading = false
+    }
+    toast(message)
+    render()
   }
 }
 function toggleBuildLog(taskId) {
@@ -436,11 +849,29 @@ function toggleBuildLog(taskId) {
   else state.buildLogOpen.add(key)
   render()
 }
+function logArtifactsHtml(task) {
+  const artifacts = task?.logArtifacts
+  const noImage = task && task.phase === 'succeeded' && !task.image?.imageTag
+  const notice = artifacts?.noImageNotice || (noImage && ['image', 'npm', 'build-log'].includes(task.logArtifacts?.kind) ? '' : '')
+  const rows = []
+  if (artifacts?.downloadUrl) rows.push(`<button class="button build-link" data-open="${attr(artifacts.downloadUrl)}">下载构建产物 ↗</button>`)
+  for (const url of artifacts?.publishUrls || []) rows.push(`<button class="button build-link" data-open="${attr(url)}">发布地址 ↗</button>`)
+  for (const apk of artifacts?.apkList || []) rows.push(`<code title="${attr(apk)}">APK: ${esc(apk)}</code>`)
+  if (artifacts?.noImageNotice) rows.push(`<span>${esc(artifacts.noImageNotice)}</span>`)
+  else if (noImage && task.phase === 'succeeded') rows.push(`<span>${esc('无镜像构建已完成，产物由构建脚本发布，可查看构建日志')}</span>`)
+  return rows.length ? `<div class="artifact-list">${rows.join('')}</div>` : ''
+}
 function buildsHtml() {
   const q = state.search.trim().toLowerCase()
   const templates = (state.snapshot?.buildTemplates || []).filter(t => !q || [t.name, t.branch, t.buildName, t.taskCode].some(x => String(x || '').toLowerCase().includes(q)))
-  if (!templates.length) return `<div class="empty">没有匹配的构建模板。</div>`
-  return templates.map(template => {
+  const toolbar = `<div class="toolbar"><label class="sr-only" for="search">搜索构建模板</label><input id="search" class="search" type="search" placeholder="搜索构建模板、分支…" value="${attr(state.search)}" autocomplete="off"></div>
+    <div class="repo-card" style="margin:0 0 10px">
+      <div class="repo-line" style="gap:6px"><input id="template-keyword" class="search" placeholder="按仓库/模板名搜索 CCloud 构建模板…" value="${attr(state.templateSearchKeyword)}" autocomplete="off" style="flex:1"><button class="button" data-action="search-templates"${state.templateSearching ? ' disabled' : ''}>${state.templateSearching ? '搜索中…' : '搜索模板'}</button></div>
+      ${state.templateSearchError ? `<div class="meta">${esc(state.templateSearchError)}</div>` : ''}
+      <div class="helper-text">按需调用 ccloud-cli 搜索更多构建模板并合并到列表。</div>
+    </div>`
+  if (!templates.length) return toolbar + `<div class="empty">没有匹配的构建模板。${state.snapshot?.buildTemplates?.length ? '' : '<br>可点击上方“搜索模板”从 CCloud 拉取模板。'}</div>`
+  return toolbar + templates.map(template => {
     const detail = state.snapshot?.templateDetails?.[String(template.templateId)]
     const latest = state.tasks.get(template.templateId) || detail?.latestBuild || state.snapshot?.localLatestBuilds?.[String(template.templateId)]
     const image = latest?.image || null
@@ -457,13 +888,16 @@ function buildsHtml() {
     const artifactKind = detail?.artifactKind || template.artifactKind
     const artifactText = artifactKind === 'image' || /harbor/i.test(artifactLabel) ? 'Harbor' : artifactLabel
     const buildHistoryUrl = template.buildHistoryUrl || detail?.buildHistoryUrl
+    const templateUrl = template.templateUrl || detail?.templateUrl
     const matchedAppId = detail?.matchedAppId || template.matchedAppId
     const matchedApp = matchedAppId ? (state.snapshot?.apps || []).find(item => item.appId === matchedAppId) : null
+    const canPushTemplate = artifactKind === 'image' && matchedApp && !isPro(matchedApp)
     const logText = previewLogText(latest, template.templateId)
     const logState = latest ? state.buildLogs?.get(String(latest.taskId)) : null
     const logPending = latest ? state.buildLogPending?.has(String(latest.taskId)) : false
     const logOpen = latest?.taskId ? state.buildLogOpen?.has(String(latest.taskId)) : false
     const logTone = latest?.phase === 'failed' || logState?.error ? ' is-error' : latest && !latest.terminal ? ' is-running' : ''
+    const running = Boolean(latest && !latest.terminal)
     return `<article class="build-card" data-template-id="${template.templateId}">
       <div class="build-head">
         <h3 title="${attr(template.name)}">${esc(template.name)}</h3>
@@ -472,24 +906,26 @@ function buildsHtml() {
       <p class="build-target" title="${attr(targetParts.join(' · '))}">绑定目标：${esc(targetParts.join(' · '))}</p>
       <div class="image-box">
         <div class="image-head">
-          <strong class="image-tag" title="${attr(tag ? `:${tag}` : latest?.stateDesc || '暂无镜像标签')}">${esc(tag ? `:${tag}` : latest?.stateDesc || '暂无镜像标签')}</strong>
-          <button class="copy-full" data-copy="${attr(fullRef)}"${fullRef ? '' : ' disabled'} aria-label="复制完整镜像引用">复制全量</button>
+          <strong class="image-tag" title="${attr(tag || latest?.stateDesc || '暂无镜像标签')}">${esc(tag || latest?.stateDesc || '暂无镜像标签')}</strong>
+          ${tag ? `<button class="copy-full" data-copy="${attr(tag)}" aria-label="复制镜像 Tag">复制 Tag</button>` : ''}
         </div>
         ${fullRef ? `<code class="image-full" title="${attr(fullRef)}">${esc(fullRef)}</code>` : ''}
         ${digest ? `<code class="image-digest" title="${attr(image.imageDigest)}">${esc(digest)}</code>` : ''}
+        ${latest?.taskId && fullRef ? `<div class="build-links"><button class="button build-link" data-copy="${attr(fullRef)}">复制完整镜像引用</button></div>` : ''}
+        ${logArtifactsHtml(latest)}
       </div>
       ${latest?.taskId ? (logOpen ? `<div class="build-log-box${logTone}">
         <div class="build-log-meta">
-          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}</span>
+          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}${running ? ' · 实时轮询中' : ''}</span>
           <div class="build-log-actions">
             <button class="log-open" data-build-log="${latest.taskId}">收起</button>
             <button class="log-open" data-task="${latest.taskId}" data-template="${template.templateId}">${logPending ? '加载中…' : '状态与日志 ›'}</button>
           </div>
         </div>
-        <pre class="build-log" aria-label="最近构建日志预览">${esc(logText)}</pre>
+        <pre class="build-log" aria-label="最近构建日志预览">${esc(logText)}${logState?.error ? `\n⚠ ${logState.error}` : ''}</pre>
       </div>` : `<div class="build-log-box is-collapsed">
         <button class="build-log-toggle" data-build-log="${latest.taskId}" aria-expanded="false">
-          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}</span>
+          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}${running ? ' · 运行中' : ''}</span>
           <strong>查看日志 ›</strong>
         </button>
       </div>`) : ''}
@@ -497,9 +933,10 @@ function buildsHtml() {
         <div class="build-links">
           ${artifactUrl ? `<button class="button build-link" data-open="${attr(artifactUrl)}" title="打开 ${attr(artifactText)}">${esc(artifactText)} ↗</button>` : ''}
           ${buildHistoryUrl ? `<button class="button build-link" data-open="${attr(buildHistoryUrl)}">构建记录</button>` : ''}
+          ${templateUrl ? `<button class="button build-link" data-open="${attr(templateUrl)}">模板页 ↗</button>` : ''}
         </div>
         <div class="build-actions">
-          <button class="button push-template-button" data-push-template="${template.templateId}" data-push-tag="${attr(tag)}"${matchedApp ? '' : ' disabled title="未找到绑定应用，暂不能从模板推镜像"'}>推镜像</button>
+          ${canPushTemplate ? `<button class="button push-template-button" data-push-template="${template.templateId}" data-push-tag="${attr(tag)}">推镜像</button>` : ''}
           <button class="button primary build-start-button" data-build="${template.templateId}">一键构建</button>
         </div>
       </div>
@@ -526,6 +963,7 @@ function drawerBodyHtml(d, item) {
   if (d.type === 'debug') return debugDrawerHtml(d, item)
   if (d.type === 'push') return pushDrawerHtml(d, item)
   if (d.type === 'databases') return databasesDrawerHtml(d, item)
+  if (d.type === 'db-change') return dbChangeDrawerHtml(d, item)
   if (d.type === 'deploy') return deployDrawerHtml(d, item)
   if (d.type === 'task') return taskDrawerHtml(d)
   return ''
@@ -574,16 +1012,24 @@ function runtimeDrawerHtml(d, item) {
 function routesDrawerHtml(d) {
   const routes = d.data?.routes
   if (!routes) return `<div class="empty">暂无路由。</div>`
-  return `<div class="section"><div class="section-title">HTTP / HTTPS</div>${routes.l5.map(row => `<div class="kv"><span>${row.ssl ? 'HTTPS' : 'HTTP'}</span><div class="copy-row value"><code title="${attr(row.url || `${row.hostName}${row.requestPath}`)}">${esc(row.url || `${row.hostName}${row.requestPath}`)}</code><button class="button" data-copy="${attr(row.url || `${row.hostName}${row.requestPath}`)}">复制</button></div></div>`).join('') || '<div class="empty">无 L5 路由</div>'}</div>
+  return `<div class="section"><div class="section-title">HTTP / HTTPS</div>${routes.l5.map(row => {
+    const url = row.url || `${row.hostName}${row.requestPath}`
+    return `<div class="kv"><span>${row.ssl ? 'HTTPS' : 'HTTP'}</span><div class="value"><div class="copy-row"><code title="${attr(url)}">${esc(url)}</code><button class="button" data-copy="${attr(url)}">复制</button>${row.url ? `<button class="button" data-open="${attr(row.url)}">打开</button>` : ''}</div></div></div>`
+  }).join('') || '<div class="empty">无 L5 路由</div>'}</div>
   <div class="section"><div class="section-title">TCP / UDP</div>${routes.l4.map(row => `<div class="kv"><span>${esc(row.protocol)}</span><div class="copy-row value"><code title="${attr(row.endpoint)}">${esc(row.endpoint)}</code><button class="button" data-copy="${attr(row.endpoint)}">复制</button></div></div>`).join('') || '<div class="empty">无 L4 路由</div>'}</div>`
 }
 function debugDrawerHtml(d, item) {
   const data = d.data || {}
-  return `<div class="notice"><b>⚠</b><div><strong>仅支持非 PRO 环境</strong><span>规则通过现有 Worker RPC 写入，停用前请确认影响范围。</span></div></div>
-    <div class="section"><div class="section-title">现有规则</div>${(data.rules || []).map(rule => `<div class="kv"><span title="${attr(rule.matchExpression)}">${esc(rule.matchExpression)}</span><div class="value">${esc(rule.localIp)} · ${rule.enabled ? '启用' : '停用'} ${rule.enabled ? `<button class="button danger" data-debug-disable="${attr(rule.matchExpression)}" data-key="${attr(appKey(item))}">停用</button>` : ''}</div></div>`).join('') || '<div class="empty">暂无规则</div>'}</div>
+  if (data.unsupported) {
+    return `<div class="notice"><b>🔒</b><div><strong>当前环境不支持本地调试</strong><span>${esc(data.reason || '本地调试仅支持内网 CCloud 非 PRO 环境。')}</span></div></div>`
+  }
+  const suggested = String(data.suggestedLocalIp || '')
+  const localValue = suggested && !/:\d+$/.test(suggested) ? `${suggested}:8080` : suggested
+  return `<div class="notice"><b>⚠</b><div><strong>仅支持内网 CCloud 非 PRO 环境</strong><span>规则通过现有 Worker RPC 写入，停用前请确认影响范围。</span></div></div>
+    <div class="section"><div class="section-title">现有规则</div>${(data.rules || []).map(rule => `<div class="kv"><span title="${attr(rule.matchExpression)}">${esc(rule.matchExpression)}</span><div class="value"><div class="copy-row"><code title="${attr(rule.localIp)}">${esc(rule.localIp)}</code><span class="state-badge ${rule.enabled ? 'is-ok' : ''}">${rule.enabled ? '启用' : '停用'}</span>${rule.enabled ? `<button class="button danger" data-debug-disable="${attr(rule.matchExpression)}" data-key="${attr(appKey(item))}">停用</button>` : `<button class="button" data-debug-enable="${attr(rule.matchExpression)}" data-debug-ip="${attr(rule.localIp)}" data-key="${attr(appKey(item))}">启用</button>`}</div></div></div>`).join('') || '<div class="empty">暂无规则</div>'}</div>
     <form class="form" data-form="debug" data-key="${attr(appKey(item))}">
       <label class="field">匹配表达式<input name="matchExpression" required placeholder="例如 x-debug-user=zhangsan"></label>
-      <label class="field">本地地址<input name="localAddr" required value="${attr(data.suggestedLocalIp || '')}" placeholder="127.0.0.1:8080"></label>
+      <label class="field">本地地址<input name="localAddr" required value="${attr(localValue)}" placeholder="例如 127.0.0.1:8080"><span class="helper-text">必须包含端口，例如 127.0.0.1:8080。</span></label>
       <div class="form-actions"><button class="button primary" type="submit">添加规则</button></div>
     </form>`
 }
@@ -603,32 +1049,41 @@ function pushTagChoices(d) {
   if (current) add(current, `${current} (当前运行)`)
   return rows
 }
+function pushGated(parameter) {
+  return parameter?.lastParamFound !== true || !parameter?.remoteRepo || !parameter?.imageName
+}
 function pushDrawerHtml(d, item) {
   const data = d.data || {}
   const parameter = data.parameter
+  const gated = data.gated || pushGated(parameter) || isPro(item)
+  const configUrl = data.sourceAppUrl || item?.appUrl || ''
+  if (gated) {
+    return `<div class="notice error"><b>⛔</b><div><strong>${isPro(item) ? 'PRO 环境禁止推送镜像' : '镜像推送参数未配置，已拦截'}</strong><span>${isPro(item) ? 'PRO 环境禁止从 Hub 推送镜像。' : `该应用尚未配置镜像推送参数（lastParamFound=${parameter ? String(Boolean(parameter.lastParamFound)) : 'false'}），请先前往鲸云完成推送仓库/镜像名配置。`}</span>
+      ${parameter ? `<div class="meta">镜像仓库：${esc(parameter.remoteRepo || '未配置')} · 镜像名：${esc(parameter.imageName || '未配置')}</div>` : ''}
+      <div class="notice-actions">${configUrl ? `<button class="button primary" data-open="${attr(configUrl)}">前往鲸云配置</button>` : ''}<button class="button" data-reload-drawer="push" data-key="${attr(item ? appKey(item) : '')}">重新检测</button></div></div></div>`
+  }
   const tags = pushTagChoices(d)
   const selectedTag = String(d.prefillTag || '').trim() || tags[0]?.value || ''
-  const choices = (data.targetClusters || []).map(row => `<option value="${row.clusterId}">${esc(row.clusterName)}${row.isPro ? ' · PRO' : ''}${row.sameService ? ' · 同服务' : ''}</option>`).join('')
+  const choices = (data.targetClusters || []).map(row => `<option value="${row.clusterId}">${row.isPro ? '[正式] ' : ''}${esc(row.clusterName)}${row.isPro ? ' · PRO' : ''}${row.sameService ? ' · 同服务' : ''}${row.envLabels?.length ? ` · ${esc(row.envLabels.join('/'))}` : ''}</option>`).join('')
   const tagField = tags.length
     ? `<label class="field">镜像 Tag${selectHtml(tags.map(row => `<option value="${attr(row.value)}"${row.value === selectedTag ? ' selected' : ''}>${esc(row.label)}</option>`).join(''), { name: 'imageTag', required: true })}</label>`
-    : `<label class="field">镜像 Tag<input name="imageTag" required placeholder="输入要推送的镜像 Tag…"></label>`
+    : `<label class="field">镜像 Tag<input name="imageTag" value="${attr(selectedTag)}" required placeholder="输入要推送的镜像 Tag…"></label>`
   return `<div class="notice"><b>⚠</b><div><strong>高风险操作</strong><span>推送镜像会创建远程任务，提交前必须二次确认。</span></div></div>
-    ${parameter ? `<div class="kv"><span>镜像仓库</span><b class="value">${esc(parameter.remoteRepo || '—')}</b><span>镜像名</span><b class="value">${esc(parameter.imageName || '—')}</b></div>` : ''}
+    <div class="kv"><span>镜像仓库</span><b class="value">${esc(parameter.remoteRepo)}</b><span>镜像名</span><b class="value">${esc(parameter.imageName)}</b><span>推送参数</span><b class="value"><span class="state-badge is-ok">lastParamFound=true</span></b></div>
     <form class="form" data-form="push" data-key="${attr(appKey(item))}">
       ${tagField}
       <label class="field">目标集群${selectHtml(`<option value="">请选择目标集群</option>${choices}`, { name: 'dstClusterId', required: true })}</label>
-      <div class="form-actions"><button class="button danger" type="submit"${choices ? '' : ' disabled'}>确认推送…</button></div>
+      <div class="form-actions"><button class="button danger solid" type="submit"${choices ? '' : ' disabled'}>确认推送…</button></div>
     </form>`
 }
 function databasesDrawerHtml(d, item) {
-  const detail = detailFor(item)
-  const rows = detail?.databases?.length ? detail.databases : item.databases || []
+  const rows = databasesFor(item)
   if (!rows.length) return `<div class="empty">未发现数据库或缓存依赖。</div>`
   return rows.map((db, index) => {
-    const address = [db.host, db.port].filter(Boolean).join(':')
-    const eligible = ['MySQL', 'Oceanbase', 'PolarDB'].includes(db.engine) && db.resourceId
+    const target = databaseTarget(db)
+    const eligible = isDbChangeEligible(db)
     return `<div class="section"><div class="section-title">${esc(db.engine)} · ${esc(db.name)}</div>
-      <div class="kv"><span>地址</span><div class="copy-row value"><code title="${attr(address)}">${esc(address || '未提供')}</code>${address ? `<button class="button" data-copy="${attr(address)}">复制</button>` : ''}</div><span>标识</span><div class="copy-row value"><code title="${attr(db.identity)}">${esc(db.identity)}</code><button class="button" data-copy="${attr(db.identity)}">复制</button></div></div>
+      <div class="kv"><span>连接目标</span><div class="copy-row value"><code title="${attr(target)}">${esc(target || '未提供')}</code>${target ? `<button class="button" data-copy="${attr(target)}">复制</button>` : ''}</div><span>标识</span><div class="copy-row value"><code title="${attr(db.identity)}">${esc(db.identity)}</code><button class="button" data-copy="${attr(db.identity)}">复制</button></div><span>来源</span><b class="value">${esc(db.source || 'config')}</b></div>
       <div class="actions">${db.resourceId && db.engine !== 'Redis' ? `<button class="button" data-db-studio="${index}" data-key="${attr(appKey(item))}">在 DB Studio 打开</button>` : ''}${eligible ? `<button class="button danger" data-db-change="${index}" data-key="${attr(appKey(item))}">数据库变更…</button>` : ''}</div>
     </div>`
   }).join('')
@@ -637,19 +1092,20 @@ function deployDrawerHtml(d, item) {
   const runtime = d.data?.runtime
   const primary = runtime?.primaryVersion
   const versions = runtime?.versions?.length ? runtime.versions : primary ? [primary] : []
-  const tags = deployImageChoices(runtime, primary)
-  if (!primary && !versions.length) return `<div class="empty">未找到可发布的主版本。</div>`
-  const selectedVersionId = versions.some(version => version.appVersionId === d.versionId)
-    ? d.versionId
-    : primary?.appVersionId || versions[0]?.appVersionId || ''
-  const selectedTag = tags[0]?.tag || ''
-  return `<div class="notice"><b>⚠</b><div><strong>仅支持非 PRO 环境</strong><span>发布会更新远端应用镜像，提交前必须二次确认。</span></div></div>
+  const tags = deployImageChoices(runtime, primary, item)
+  const pollNotice = d.polling || d.statusText ? `<div class="notice ${d.statusTone === 'danger' ? 'error' : d.statusTone === 'success' ? 'success' : ''}"><b>${d.statusTone === 'success' ? '✓' : d.statusTone === 'danger' ? '⛔' : '◌'}</b><div><strong>${d.polling ? '滚动更新轮询中' : '发布结果'}</strong><span>${esc(d.statusText || '正在轮询运行态…')}${d.polling ? `（第 ${d.pollAttempts || 0} 次，每 5 秒刷新）` : ''}</span>${d.polling ? `<div class="notice-actions"><button class="button" data-stop-deploy-poll>停止轮询</button></div>` : ''}</div></div>` : ''
+  if (!primary && !versions.length) return `${pollNotice}<div class="empty">未找到可发布的主版本。</div>`
+  const selectedVersionId = versions.some(version => version.appVersionId === d.selectedVersionId) ? d.selectedVersionId : versions.some(version => version.appVersionId === d.versionId) ? d.versionId : primary?.appVersionId || versions[0]?.appVersionId || ''
+  const selectedTag = d.selectedTag || tags[0]?.tag || ''
+  return `${pollNotice}
+    <div class="notice"><b>⚠</b><div><strong>仅支持非 PRO 环境</strong><span>发布会更新远端应用镜像，提交前必须二次确认。</span></div></div>
     <form class="form" data-form="deploy" data-key="${attr(appKey(item))}">
       <label class="field">应用版本${selectHtml(versions.map(version => `<option value="${attr(version.appVersionId)}"${version.appVersionId === selectedVersionId ? ' selected' : ''}>${esc(versionOptionLabel(version))}</option>`).join(''), { name: 'appVersionId', required: true })}</label>
-      <label class="field">镜像 Tag${selectHtml(tags.map(row => `<option value="${attr(row.tag)}"${row.tag === selectedTag ? ' selected' : ''}>${esc(row.tag)}${row.current ? ' (当前运行)' : ''}${row.buildTime ? ` · ${new Date(row.buildTime).toLocaleString()}` : ''}</option>`).join(''), { name: 'imageTag', required: true })}</label>
-      <div class="form-actions"><button class="button danger" type="submit"${tags.length ? '' : ' disabled'}>确认发布…</button></div>
+      <label class="field">镜像 Tag${selectHtml(deployTagOptionsHtml(tags, selectedTag), { name: 'imageTag', required: true })}</label>
+      <div class="form-actions"><button class="button danger solid" type="submit"${tags.length ? '' : ' disabled'}>确认发布…</button></div>
     </form>
     <div class="section"><div class="section-title">相关操作</div><div class="actions">
+      <button class="button" data-reload-drawer="deploy" data-key="${attr(appKey(item))}">刷新运行态</button>
       <button class="button" data-drawer="versions" data-key="${attr(appKey(item))}">版本管理</button>
       <button class="button" data-drawer="canary" data-key="${attr(appKey(item))}">灰发</button>
       <button class="button" data-drawer="runtime" data-key="${attr(appKey(item))}">容器状态监控</button>
@@ -762,10 +1218,48 @@ function taskDrawerHtml(d) {
   const task = d.data?.task
   if (!task) return `<div class="empty">未找到任务状态。</div>`
   const full = task.image?.fullImageRef || [task.image?.imageName, task.image?.imageTag].filter(Boolean).join(':')
-  return `<div class="notice ${task.phase === 'failed' ? 'error' : ''}"><b>${task.phase === 'failed' ? '⛔' : task.terminal ? '✓' : '◌'}</b><div><strong>${esc(task.stateDesc)}</strong><span>任务 #${task.taskId}${task.error ? ` · ${esc(task.error)}` : ''}</span></div></div>
+  const push = task.pushMeta || d.pushMeta
+  const noImage = !full && task.terminal && task.phase === 'succeeded'
+  return `<div class="notice ${task.phase === 'failed' ? 'error' : task.phase === 'succeeded' ? 'success' : ''}"><b>${task.phase === 'failed' ? '⛔' : task.terminal ? '✓' : '◌'}</b><div><strong>${esc(task.stateDesc)}${!task.terminal ? ' · 自动轮询中' : ''}</strong><span>任务 #${task.taskId}${task.kind === 'push-image' ? ' · 镜像推送' : ''}${task.error ? ` · ${esc(task.error)}` : ''}${!task.terminal ? '（每 3 秒刷新状态与日志）' : ''}</span></div></div>
+    ${push ? `<div class="kv"><span>推送来源</span><b class="value">${esc(push.sourceAppName || push.sourceAppId || '—')}</b><span>目标集群</span><b class="value">${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})</b><span>镜像</span><b class="value mono">${esc([push.remoteRepo, push.imageName].filter(Boolean).join('/'))}:${esc(push.imageTag || '')}</b></div>` : ''}
     ${full ? `<div class="image-ref"><span class="section-title">镜像标签优先</span><div class="copy-row"><strong title="${attr(full)}">${esc(task.image?.imageTag || full)}</strong><button class="button" data-copy="${attr(full)}">复制完整值</button></div></div>` : ''}
+    ${noImage && !task.logArtifacts?.noImageNotice ? `<div class="notice"><b>ℹ</b><div><span>${esc('无镜像构建已完成，产物由构建脚本发布，可查看构建日志')}</span></div></div>` : ''}
+    ${logArtifactsHtml(task)}
     <div class="section"><div class="section-title">日志（限高，可滚动）</div><pre class="log">${esc(d.data?.log || '点击“刷新日志”加载。')}</pre></div>
     <div class="form-actions">${!task.terminal ? `<button class="button danger" data-cancel-task="${task.taskId}">取消任务…</button>` : ''}<button class="button" data-refresh-task="${task.taskId}">刷新状态</button><button class="button" data-log-task="${task.taskId}">刷新日志</button>${task.taskUrl ? `<button class="button link" data-open="${attr(task.taskUrl)}">CCloud 任务</button>` : ''}</div>`
+}
+function dbChangeDrawerHtml(d, item) {
+  const { db } = databaseAt(d.key, d.dbIndex ?? 0)
+  if (!db) return `<div class="empty">未找到数据库信息。</div>`
+  const pro = isPro(item)
+  const audit = d.auditResult
+  const submit = d.submitResult
+  const sql = String(d.sql || '')
+  const verifyStep = String(d.verifyStep || '')
+  const auditHtml = d.auditError ? `<div class="notice error"><b>⛔</b><div><strong>SQL 预审失败</strong><span>${esc(d.auditError)}</span></div></div>` : audit ? `<div class="notice ${audit.passed === true ? 'success' : 'error'}"><b>${audit.passed === true ? '✓' : '⛔'}</b><div><strong>${audit.passed === true ? 'SQL 预审通过' : 'SQL 预审未通过'}${d.auditing ? '（更新中…）' : ''}</strong><span>${esc(audit.summary || '')}</span>${(audit.warnings || []).map(w => `<div class="meta">⚠ ${esc(w)}</div>`).join('')}${(audit.details || []).map(w => `<div class="meta">${esc(w)}</div>`).join('')}</div></div>` : ''
+  const submitHtml = submit ? `<div class="notice ${submit.outcome === 'started_confirmed' ? 'success' : submit.outcome === 'failed' ? 'error' : ''}"><b>${submit.outcome === 'started_confirmed' ? '✓' : submit.outcome === 'failed' ? '⛔' : '⚠'}</b><div><strong>${submit.outcome === 'started_confirmed' ? '数据库变更流水线已创建' : submit.outcome === 'failed' ? '数据库变更创建失败' : submit.outcome === 'started_unconfirmed' ? '提交结果未确认（started_unconfirmed）' : '提交结果未知（outcome_unknown）'}</strong><span>${esc(submit.message || '')}${submit.warning ? ` · ${esc(submit.warning)}` : ''}</span>${submit.pipelineId ? `<div class="meta">流水线 #${submit.pipelineId}${submit.currentSeq !== null && submit.currentSeq !== undefined ? ` · 第 ${submit.currentSeq} 次` : ''}${submit.pipelineState ? ` · ${esc(submit.pipelineState)}` : ''}</div>` : ''}${['started_unconfirmed', 'outcome_unknown'].includes(submit.outcome) ? '<div class="meta">结果不确定，已禁止重复提交；请用只读状态检查核对后再处理。</div>' : ''}<div class="notice-actions">${submit.pipelineUrl ? `<button class="button" data-open="${attr(submit.pipelineUrl)}">打开流水线 ↗</button>` : ''}</div></div></div>` : ''
+  const statusItems = d.statusResults || []
+  const statusHtml = d.statusError ? `<div class="notice error"><b>⛔</b><div><strong>只读状态查询失败</strong><span>${esc(d.statusError)}</span></div></div>` : statusItems.length ? `<div class="section"><div class="section-title">数据库变更流水线（只读）</div>${statusItems.map(row => `<div class="version-card"><div class="version-head"><strong title="${attr(row.name)}">${esc(row.name)}</strong><span class="state-badge">${esc(row.state || '—')}</span></div><div class="version-meta"><span>#${row.pipelineId}${row.psdcloudId && row.psdcloudId !== row.pipelineId ? ` · psdcloud ${row.psdcloudId}` : ''}</span>${row.currentNode ? `<span>节点：${esc(row.currentNode.title || '—')}${row.currentNode.state ? `（${esc(row.currentNode.state)}）` : ''}</span>` : ''}${row.updateTime ? `<span>更新 ${esc(row.updateTime)}</span>` : ''}</div>${row.pipelineUrl ? `<div class="actions"><button class="button" data-open="${attr(row.pipelineUrl)}">打开流水线 ↗</button></div>` : ''}</div>`).join('')}</div>` : ''
+  return `<div class="kv"><span>目标数据库</span><b class="value">${esc(db.engine)} · ${esc(db.identity)}</b><span>连接目标</span><b class="value mono">${esc(databaseTarget(db))}</b><span>资源</span><b class="value">${esc(item ? `${envLabel(item)} · ${item.appName} · 集群 ${item.clusterId}` : '—')}</b></div>
+    ${pro ? `<div class="notice error"><b>⛔</b><div><strong>PRO 环境数据库变更（高危）</strong><span>PRO 环境变更必须勾选 DBA 审批并由审批流程放行；提交前请仔细核对 SQL 与影响范围。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>数据库变更会创建真实流水线</strong><span>请先完成 SQL 预审，通过后仍需二次确认才会提交。</span></div></div>`}
+    ${submitHtml}
+    ${d.finalized ? `<div class="notice"><b>🔒</b><div><strong>已提交，禁止重复提交</strong><span>${['started_unconfirmed', 'outcome_unknown'].includes(submit?.outcome) ? '上次发起状态不确定，请使用下方“只读查询流水线状态”核对，确认安全后再由人工处理。' : '本次变更流水线已创建，如需继续操作请前往 CCloud 流水线。'}</span><div class="notice-actions"><button class="button" data-db-status="1"${d.statusChecking ? ' disabled' : ''}>${d.statusChecking ? '查询中…' : '只读查询流水线状态'}</button><button class="button" data-db-status-search="1"${d.statusChecking ? ' disabled' : ''}>查询历史变更流水线</button></div></div></div>` : ''}
+    <form class="form" data-form="db-change" data-key="${attr(d.key)}" data-index="${d.dbIndex ?? 0}">
+      <label class="field">SQL 语句<textarea name="sql" required placeholder="输入待预审 SQL，例如 ALTER TABLE ..."${d.finalized ? ' disabled' : ''}>${esc(sql)}</textarea></label>
+      ${containsCreateIndex(sql) ? `<div class="notice"><b>⚠</b><div><strong>检测到 CREATE INDEX 语句</strong><span>CREATE INDEX 可能锁表或耗时较长，请确认 DBA 审批、执行窗口与表规模。</span></div></div>` : ''}
+      <label class="check-row"><input type="checkbox" name="needDbaApproval"${d.needDbaApproval ? ' checked' : ''}${pro || d.finalized ? ' disabled' : ''}> 需要 DBA 审批${pro ? '（PRO 环境必须）' : ''}</label>
+      <label class="check-row"><input type="checkbox" name="needVerify"${d.needVerify ? ' checked' : ''}${d.finalized ? ' disabled' : ''}> 执行后验证</label>
+      ${d.needVerify ? `<label class="field">验收步骤（verifyStep）<input name="verifyStep" value="${attr(verifyStep)}" placeholder="例如：验证新表结构与数据行数"${d.finalized ? ' disabled' : ''}></label>` : ''}
+      ${auditHtml}
+      ${d.needDbaApproval && containsCreateIndex(sql) ? `<div class="helper-text">已勾选 DBA 审批；CREATE INDEX 与 PRO 环境变更需审批通过后才会推进。</div>` : ''}
+      <div class="form-actions">
+        <button class="button" type="button" data-db-audit="1"${d.auditing || d.finalized || !sql.trim() ? ' disabled' : ''}>${d.auditing ? '预审中…' : 'SQL 预审'}</button>
+        <button class="button danger solid" type="submit"${d.submitting || d.finalized || !sql.trim() || audit?.passed !== true ? ' disabled' : ''} title="${audit?.passed === true ? '' : '请先完成 SQL 预审并通过'}">${d.submitting ? '提交中…' : '提交数据库变更…'}</button>
+      </div>
+      ${audit?.passed === true ? '' : '<div class="helper-text">提交前必须先执行 SQL 预审且结果为通过。</div>'}
+    </form>
+    <div class="section"><div class="section-title">只读状态检查</div><div class="actions"><button class="button" data-db-status-search="1"${d.statusChecking ? ' disabled' : ''}>${d.statusChecking ? '查询中…' : '查询历史变更流水线（只读）'}</button></div></div>
+    ${statusHtml}`
 }
 
 function buildCandidateApps(template, detail) {
@@ -813,26 +1307,66 @@ function buildModalHtml(m) {
       <div class="branch-default-row"><span>默认分支：<code>${esc(m.defaultBranch)}</code></span><button type="button" class="button build-link" data-build-default-branch="${attr(m.defaultBranch)}">用默认分支</button></div>
       <label class="check-row"><input type="checkbox" name="incremental"${m.incremental ? ' checked' : ''}> 增量构建（--incremental）</label>
       ${m.gitHint?.warning ? `<div class="notice"><b>⚠</b><div><span>${esc(m.gitHint.warning)}</span></div></div>` : ''}
-      <div class="form-actions"><button type="button" class="button" data-close="modal">取消</button><button class="button primary" type="submit"${m.submitting ? ' disabled' : ''}>${m.submitting ? '触发中…' : '确认构建'}</button></div>
+      <div class="form-actions"><button type="button" class="button" data-close="modal"${m.submitting ? ' disabled' : ''}>取消</button><button class="button primary" type="submit"${m.submitting ? ' disabled' : ''}>${m.submitting ? '触发中…' : '确认构建'}</button></div>
     </form>
   </section></div>`
 }
 function modalHtml() {
   const m = state.modal
   if (!m) return ''
-  if (m.kind === 'db') return dbModalHtml(m)
   if (m.kind === 'build') return buildModalHtml(m)
   return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modal-title" data-stop>
     <h2 id="modal-title">${esc(m.title)}</h2><p>${esc(m.message)}</p>${m.detail ? `<p class="danger-copy">${esc(m.detail)}</p>` : ''}
-    <div class="form-actions"><button class="button" data-close="modal">取消</button><button class="button danger" data-confirm>确认执行</button></div>
+    <div class="form-actions"><button class="button" data-close="modal"${m.busy ? ' disabled' : ''}>取消</button><button class="button danger solid" data-confirm${m.busy ? ' disabled' : ''}>${m.busy ? '处理中…' : '确认执行'}</button></div>
   </section></div>`
 }
 
+function stopAllPolling() {
+  for (const timer of timers.build.values()) clearTimeout(timer)
+  timers.build.clear()
+  for (const key of ['task', 'deploy', 'push']) { if (timers[key]) clearTimeout(timers[key]); timers[key] = null }
+  state.buildPolling = new Set()
+}
+function mergeSearchedTemplates(snapshot) {
+  if (!snapshot?.project?.path) return snapshot
+  const searched = state.searchedTemplates[snapshot.project.path] || []
+  if (!searched.length) return snapshot
+  const existing = new Set((snapshot.buildTemplates || []).map(row => String(row.templateId)))
+  const extra = searched.filter(row => !existing.has(String(row.templateId)))
+  if (extra.length) snapshot.buildTemplates = [...(snapshot.buildTemplates || []), ...extra]
+  return snapshot
+}
+async function ensureRuntime(item, force = false) {
+  const key = appKey(item)
+  if (!state.snapshot?.project?.path) return
+  if (state.runtimeLoading.has(key)) return
+  if (!force && state.runtime.has(key)) return
+  state.runtimeLoading.add(key)
+  try {
+    const result = await request('hub.getAppRuntime', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, forceRefresh: Boolean(force) })
+    if (!result?.ok || !result.runtime) throw new Error(result?.error || '运行态加载失败')
+    state.runtime.set(key, { ok: true, runtime: result.runtime })
+  } catch (error) {
+    state.runtime.set(key, { ok: false, runtime: null, error: error?.message || String(error) })
+  } finally {
+    state.runtimeLoading.delete(key)
+    render()
+  }
+}
+function loadRuntimes(force = false) {
+  const groups = groupServices(state.snapshot?.apps || [])
+  for (const [name, items] of groups) {
+    const item = selectedEnvironment(name, items)
+    if (item) void ensureRuntime(item, force)
+  }
+}
 async function loadProjects() {
   state.loading = true; state.error = ''; render()
   try {
     const result = await request('hub.listProjects')
     state.projects = result.projects || []
+    const persisted = state.settings.__selected
+    state.selected = persisted && (persisted === AUTO || state.projects.some(p => p.path === persisted)) ? persisted : AUTO
     state.cli = result.cliStatus || state.cli
     state.workspace.workspaceId = result.focusedWorkspaceId
     state.workspace.branch = result.focusedBranch
@@ -843,30 +1377,40 @@ async function loadProjects() {
 }
 async function loadProject(force) {
   const previous = scopeKey()
-  state.loading = !state.snapshot; state.refreshing = Boolean(force); state.error = ''; state.drawer = null; state.menu = ''; render()
+  stopAllPolling()
+  state.loading = !state.snapshot; state.refreshing = Boolean(force); state.error = ''; state.drawer = null; state.menu = ''; state.modal = null; render()
   try {
     const input = state.selected === AUTO
       ? { mode: 'auto', workspaceId: state.workspace.workspaceId, branch: state.workspace.branch, displayName: state.workspace.displayName }
       : { mode: 'manual', path: state.selected }
     const snapshot = await request('hub.loadProject', input)
-    state.snapshot = snapshot
+    state.snapshot = mergeSearchedTemplates(snapshot)
     state.cli = state.cli || null
     if (previous !== scopeKey()) {
-      state.buildLogs = new Map(); state.buildLogPending = new Set(); state.buildLogOpen = new Set()
+      state.buildLogs = new Map(); state.buildLogPending = new Set(); state.buildLogOpen = new Set(); state.tasks = new Map()
+      state.runtime = new Map(); state.runtimeLoading = new Set(); state.routes = new Map(); state.debug = new Map()
+      state.env = 'all'; state.expanded = null; state.search = ''
+      state.templateSearchKeyword = ''; state.templateSearchError = ''
       restoreUi()
+      state.runtime = new Map(); state.runtimeLoading = new Set()
     }
     state.requestToken = `web-${Date.now()}-${Math.random().toString(36).slice(2)}`
     state.loading = false; state.refreshing = false; render()
-    if (snapshot?.project?.path) void loadSecondary(snapshot.project.path, force)
+    if (snapshot?.project?.path) {
+      void loadSecondary(snapshot.project.path, force)
+      loadRuntimes(false)
+    }
   } catch (error) {
     state.error = error?.message || String(error); state.loading = false; state.refreshing = false; render()
   }
 }
 async function loadSecondary(projectPath, force) {
   const token = state.requestToken
+  const searched = state.searchedTemplates[projectPath] || []
+  const extraTemplateIds = searched.map(row => row.templateId).filter(id => Number.isInteger(id))
   const [details, templates] = await Promise.allSettled([
     request('hub.loadAppDetails', { projectPath, requestToken: token, forceRefresh: Boolean(force) }),
-    request('hub.loadBuildTemplates', { projectPath, requestToken: token, forceRefresh: Boolean(force) })
+    request('hub.loadBuildTemplates', { projectPath, requestToken: token, forceRefresh: Boolean(force), ...(extraTemplateIds.length ? { extraTemplateIds } : {}) })
   ])
   if (token !== state.requestToken || !state.snapshot) return
   if (details.status === 'fulfilled' && !details.value.cancelled) {
@@ -877,52 +1421,142 @@ async function loadSecondary(projectPath, force) {
     state.snapshot.templateDetails = templates.value.templateDetails || state.snapshot.templateDetails
     state.cli = templates.value.cliStatus || state.cli
   }
+  state.snapshot = mergeSearchedTemplates(state.snapshot)
+  render()
+}
+async function checkCliEnvironment() {
+  state.envChecking = true; render()
+  try {
+    const status = await request('hub.checkEnvironment', { force: true })
+    state.cli = status
+    if (status?.state === 'ready') toast(`ccloud-cli 就绪${status.version ? ` (v${status.version})` : ''}`)
+    else if (status?.state === 'missing') toast('仍未检测到 ccloud-cli，请确认安装目录已在 PATH 中')
+    else if (status?.state === 'unauthenticated') toast(`ccloud-cli 未登录，请执行：${CCLOUD_CLI_LOGIN_CMD}`)
+    else toast(status?.message || 'ccloud-cli 检测异常')
+  } catch (error) { toast(error?.message || '环境检测失败') }
+  state.envChecking = false; render()
+}
+async function initCcloudConfig() {
+  if (state.initializingConfig || !state.snapshot?.project?.path) return
+  state.initializingConfig = true; render()
+  try {
+    const result = await request('hub.initCcloudConfig', { projectPath: state.snapshot.project.path })
+    if (!result?.ok) throw new Error(result?.message || '初始化失败')
+    toast(result.message || '.ccloud.yml 初始化完成')
+    state.initializingConfig = false
+    await loadProject(true)
+  } catch (error) {
+    state.initializingConfig = false
+    toast(error?.message || '初始化失败'); render()
+  }
+}
+async function searchBuildTemplates() {
+  const projectPath = state.snapshot?.project?.path
+  if (!projectPath || state.templateSearching) return
+  state.templateSearching = true; state.templateSearchError = ''
+  render()
+  try {
+    const result = await request('hub.searchBuildTemplates', { projectPath, ...(state.templateSearchKeyword.trim() ? { keyword: state.templateSearchKeyword.trim() } : {}) })
+    if (!result?.ok) throw new Error(result?.authRequired ? `${result.error || '搜索构建模板失败'}（请执行 ${CCLOUD_CLI_LOGIN_CMD}）` : (result?.error || '搜索构建模板失败'))
+    const found = result.templates || []
+    state.searchedTemplates[projectPath] = found
+    if (state.snapshot) {
+      state.snapshot = mergeSearchedTemplates(state.snapshot)
+      const token = state.requestToken
+      const extraTemplateIds = found.map(row => row.templateId).filter(id => Number.isInteger(id))
+      const templates = await request('hub.loadBuildTemplates', { projectPath, requestToken: token, forceRefresh: true, ...(extraTemplateIds.length ? { extraTemplateIds } : {}) })
+      if (token === state.requestToken && state.snapshot && !templates?.cancelled) {
+        state.snapshot.templateDetails = templates.templateDetails || state.snapshot.templateDetails
+        state.cli = templates.cliStatus || state.cli
+      }
+    }
+    toast(found.length ? `已搜索到 ${found.length} 个构建模板` : (result.keyword ? `未搜索到匹配“${result.keyword}”的构建模板` : '未搜索到构建模板'))
+  } catch (error) {
+    state.templateSearchError = error?.message || String(error)
+    toast(state.templateSearchError)
+  }
+  state.templateSearching = false
   render()
 }
 
 async function openDrawer(type, key, extra = {}) {
   state.menu = ''
-  const titles = { runtime: '容器状态监控', versions: '版本管理', canary: '灰发', routes: '域名与路由', debug: '本地调试', push: '推送镜像', databases: '数据库与缓存', deploy: '发布', task: '任务状态与日志' }
-  state.drawer = { type, key, title: titles[type] || type, loading: !['databases'].includes(type), error: '', data: null, ...extra }
-  render()
+  const titles = { runtime: '容器状态监控', versions: '版本管理', canary: '灰发', routes: '域名与路由', debug: '本地调试', push: '推送镜像', databases: '数据库与缓存', deploy: '发布', task: '任务状态与日志', 'db-change': '数据库变更' }
+  if (timers.task) { clearTimeout(timers.task); timers.task = null }
+  if (timers.deploy) { clearTimeout(timers.deploy); timers.deploy = null }
+  if (timers.push) { clearTimeout(timers.push); timers.push = null }
   const item = key ? itemByKey(key) : null
+  const subtitle = item ? `${envLabel(item)} · ${item.appName}` : (extra.subtitle || '')
+  if (type === 'db-change') {
+    const index = Number(extra.dbIndex ?? 0)
+    const { db } = databaseAt(key, index)
+    state.drawer = {
+      type, key, dbIndex: index, title: titles[type], subtitle: item && db ? `${envLabel(item)} · ${db.engine} · ${db.identity}` : subtitle,
+      loading: false, error: '', data: {}, sql: '', needDbaApproval: isPro(item), needVerify: true, verifyStep: '',
+      auditing: false, auditResult: null, auditError: '', submitting: false, submitResult: null, finalized: false,
+      statusChecking: false, statusResults: null, statusError: ''
+    }
+    render(); return
+  }
+  if (type === 'debug' && item && !isInternalCloudApp(item)) {
+    state.drawer = {
+      type, key, title: titles[type], subtitle, loading: false, error: '',
+      data: { unsupported: true, reason: isPro(item) ? 'PRO 环境禁止本地调试。' : '本地调试仅支持内网 CCloud（cluster 50 / ccloud.gz.cvte.cn）非 PRO 环境，当前环境不支持。' }
+    }
+    render(); return
+  }
+  if (type === 'push' && item && isPro(item)) {
+    state.drawer = { type, key, title: titles[type], subtitle, loading: false, error: '', data: { parameter: null, sourceAppUrl: item.appUrl, targetClusters: [], gated: true, runtime: null }, ...extra }
+    render(); return
+  }
+  state.drawer = { type, key, title: titles[type] || type, subtitle, loading: !['databases'].includes(type), error: '', data: null, ...extra }
+  render()
   if (type === 'databases') { state.drawer.loading = false; render(); return }
   if (type === 'task') {
-    await refreshTask(extra.taskId, true)
-    if (state.drawer?.type === 'task' && !state.drawer.error) await loadTaskLog(extra.taskId)
+    state.drawer.taskId = extra.taskId
+    state.drawer.taskKind = extra.kind || 'build'
+    state.drawer.templateId = extra.templateId ?? null
+    await refreshTask(extra.taskId, { initial: true })
+    if (state.drawer?.type === 'task' && !state.drawer.error) await loadTaskLog(extra.taskId, { initial: true })
+    if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(extra.taskId, 3000)
     return
   }
   if (!item || !state.snapshot?.project?.path) return
   const projectPath = state.snapshot.project.path
+  const force = Boolean(extra.forceRefresh)
   try {
     let result
     if (type === 'runtime' || type === 'deploy') {
-      result = await request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false })
+      result = await request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: force })
       if (!result.ok) throw new Error(result.error || '运行态加载失败')
-      state.runtime.set(key, result)
+      state.runtime.set(key, { ok: true, runtime: result.runtime })
+      if (type === 'deploy') {
+        const tags = deployImageChoices(result.runtime, result.runtime?.primaryVersion, item)
+        result = { ...result, initialTag: tags[0]?.tag || '' }
+      }
     } else if (type === 'versions') {
       const [runtimeRes, canaryRes] = await Promise.all([
-        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false }),
+        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: force }),
         request('hub.getCanaryStatus', { projectPath, appId: item.appId, clusterId: item.clusterId }).catch(error => ({ ok: false, status: null, active: false, error: error?.message || String(error) }))
       ])
       if (!runtimeRes.ok) throw new Error(runtimeRes.error || '运行态加载失败')
-      state.runtime.set(key, runtimeRes)
+      state.runtime.set(key, { ok: true, runtime: runtimeRes.runtime })
       result = { ...runtimeRes, canary: canaryRes?.ok ? canaryRes : { ok: false, status: null, active: false, error: canaryRes?.error || null } }
     } else if (type === 'canary') {
       const jobId = extra.jobId ?? null
       const [runtimeRes, canaryRes] = await Promise.all([
-        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false }).catch(error => ({ ok: false, runtime: null, error: error?.message || String(error) })),
+        request('hub.getAppRuntime', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: force }).catch(error => ({ ok: false, runtime: null, error: error?.message || String(error) })),
         request('hub.getCanaryStatus', { projectPath, appId: item.appId, clusterId: item.clusterId, ...(jobId ? { jobId } : {}) })
       ])
       if (!canaryRes.ok) throw new Error(canaryRes.error || '灰发状态加载失败')
-      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, runtimeRes)
+      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, { ok: true, runtime: runtimeRes.runtime })
       result = {
         canary: canaryRes,
         runtime: runtimeRes?.runtime || state.runtime.get(key)?.runtime || null,
         runtimeError: runtimeRes?.ok ? null : (runtimeRes?.error || '运行态加载失败')
       }
     } else if (type === 'routes') {
-      result = await request('hub.getAppRoutes', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: false })
+      result = await request('hub.getAppRoutes', { projectPath, appId: item.appId, clusterId: item.clusterId, forceRefresh: force })
       if (!result.ok) throw new Error(result.error || '路由加载失败')
       state.routes.set(key, result)
     } else if (type === 'debug') {
@@ -938,9 +1572,13 @@ async function openDrawer(type, key, extra = {}) {
         request('hub.getImagePushParameter', { projectPath, sourceAppId: item.appId }),
         runtimePromise
       ])
-      if (!paramRes.ok) throw new Error(paramRes.error || '镜像参数加载失败')
-      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, runtimeRes)
-      result = { ...paramRes, runtime: runtimeRes?.runtime || cachedRuntime?.runtime || null }
+      if (runtimeRes?.ok && runtimeRes.runtime) state.runtime.set(key, { ok: true, runtime: runtimeRes.runtime })
+      if (!paramRes.ok && !paramRes.parameter) throw new Error(buildErrorText(paramRes))
+      result = {
+        ...paramRes,
+        runtime: runtimeRes?.runtime || cachedRuntime?.runtime || null,
+        gated: pushGated(paramRes.parameter) || Boolean(paramRes.blocked)
+      }
     }
     if (!state.drawer || state.drawer.type !== type || state.drawer.key !== key) return
     state.drawer.data = result; state.drawer.loading = false; render()
@@ -950,44 +1588,150 @@ async function openDrawer(type, key, extra = {}) {
   }
 }
 function askConfirm(title, message, detail, action) {
-  state.modal = { title, message, detail, action }
+  state.modal = { title, message, detail, action, busy: false }
   render()
 }
 async function runConfirmed() {
   const modal = state.modal
-  if (!modal) return
-  state.modal = null; render()
-  try { await modal.action() } catch (error) { toast(error?.message || String(error)) }
+  if (!modal || modal.busy) return
+  const busyModal = { ...modal, busy: true }
+  state.modal = busyModal
+  render()
+  try { await modal.action() }
+  catch (error) { toast(error?.message || String(error)) }
+  finally {
+    if (state.modal && state.modal.busy) { state.modal = null; render() }
+  }
 }
-async function refreshTask(taskId, initial = false) {
+function clearTaskTimer() { if (timers.task) { clearTimeout(timers.task); timers.task = null } }
+function scheduleTaskPoll(taskId, delay = 3000) {
+  if (!taskId || timers.task) return
+  const drawer = state.drawer
+  if (!drawer || drawer.type !== 'task' || drawer.data?.task?.taskId !== taskId || drawer.data?.task?.terminal) return
+  timers.task = window.setTimeout(() => {
+    timers.task = null
+    void pollTaskOnce(taskId)
+  }, delay)
+}
+async function pollTaskOnce(taskId) {
+  const drawer = state.drawer
+  if (!drawer || drawer.type !== 'task' || drawer.data?.task?.taskId !== taskId) return
+  if (drawer.data?.task?.terminal) return
+  await refreshTask(taskId, { silent: true })
+  if (state.drawer?.type !== 'task' || state.drawer.data?.task?.taskId !== taskId) return
+  await loadTaskLog(taskId)
+  if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(taskId, 3000)
+}
+async function refreshTask(taskId, { initial = false, silent = false } = {}) {
   if (!state.drawer || state.drawer.type !== 'task') return
-  if (!initial) { state.drawer.loading = true; render() }
+  if (!initial && !silent) { state.drawer.loading = true; render() }
   try {
     const known = state.drawer.data?.task
-    const result = await request('hub.getBuildStatus', { taskId, kind: known?.kind, templateId: state.drawer.templateId || known?.templateId, appId: known?.appId, branch: known?.branch })
-    if (!result.ok || !result.task) throw new Error(result.error || '任务状态加载失败')
+    const pushMeta = known?.pushMeta || state.drawer.pushMeta || null
+    const result = await request('hub.getBuildStatus', {
+      taskId,
+      kind: known?.kind || state.drawer.taskKind || (pushMeta ? 'push-image' : 'build'),
+      templateId: state.drawer.templateId ?? known?.templateId ?? null,
+      appId: state.drawer.appId ?? known?.appId ?? null,
+      branch: state.drawer.branch ?? known?.branch ?? null,
+      taskCode: state.drawer.taskCode ?? null,
+      imageRepo: state.drawer.imageRepo ?? null,
+      imageName: state.drawer.imageName ?? null,
+      ccloudOrigin: state.drawer.ccloudOrigin ?? null,
+      ...(pushMeta ? { pushMeta } : {})
+    })
+    if (!result.ok || !result.task) throw new Error(buildErrorText(result))
+    if (state.drawer?.type !== 'task') return
     state.drawer.data = { ...(state.drawer.data || {}), task: result.task }
     state.drawer.loading = false
     if (state.drawer.templateId) state.tasks.set(state.drawer.templateId, result.task)
     render()
-  } catch (error) { state.drawer.error = error?.message || String(error); state.drawer.loading = false; render() }
+  } catch (error) {
+    if (state.drawer?.type === 'task') {
+      if (silent) { clearTaskTimer(); toast(error?.message || String(error)); state.drawer.loading = false }
+      else { state.drawer.error = error?.message || String(error); state.drawer.loading = false }
+      render()
+    }
+  }
 }
-async function loadTaskLog(taskId) {
+async function loadTaskLog(taskId, { initial = false } = {}) {
   if (!state.drawer || state.drawer.type !== 'task') return
   try {
-    const result = await request('hub.getBuildLog', { taskId, position: 0 })
-    if (!result.ok) throw new Error(result.error || '日志加载失败')
-    state.drawer.data = { ...(state.drawer.data || {}), log: String(result.content || '').slice(-12000) }
+    const position = !initial && state.drawer.logPosition ? Number(state.drawer.logPosition) : 0
+    const result = await request('hub.getBuildLog', { taskId, position })
+    if (!result.ok) throw new Error(buildErrorText(result))
+    if (state.drawer?.type !== 'task' || state.drawer.data?.task?.taskId !== taskId) return
+    const prev = String(state.drawer.data?.log || '')
+    const nextLog = position === 0 ? String(result.content || '') : `${prev}${String(result.content || '')}`
+    state.drawer.logPosition = Number(result.position || nextLog.length)
+    state.drawer.data = { ...(state.drawer.data || {}), log: nextLog.slice(-20000) }
+    const task = state.drawer.data.task
+    if (task && (task.stateDesc !== result.stateDesc || Boolean(task.terminal) !== Boolean(result.terminal))) {
+      state.drawer.data = { ...state.drawer.data, task: { ...task, stateDesc: result.stateDesc, terminal: Boolean(result.terminal), phase: result.phase || task.phase } }
+    }
     render()
-  } catch (error) { toast(error?.message || '日志加载失败') }
+  } catch (error) {
+    if (initial) { toast(error?.message || '日志加载失败') } else { if (state.drawer?.type === 'task') { state.drawer.data = { ...(state.drawer.data || {}), log: `${String(state.drawer.data?.log || '')}\n⚠ ${error?.message || '日志加载失败'}` }; render() } }
+  }
+}
+function clearDeployTimer() { if (timers.deploy) { clearTimeout(timers.deploy); timers.deploy = null } }
+function scheduleDeployPoll(key, delay = 5000) {
+  clearDeployTimer()
+  timers.deploy = window.setTimeout(() => { timers.deploy = null; void pollDeployOnce(key) }, delay)
+}
+async function pollDeployOnce(key) {
+  const drawer = state.drawer
+  if (!drawer || drawer.type !== 'deploy' || drawer.key !== key || !drawer.polling) return
+  const item = itemByKey(key)
+  if (!item || !state.snapshot?.project?.path) return
+  drawer.pollAttempts = (drawer.pollAttempts || 0) + 1
+  try {
+    const result = await request('hub.getAppRuntime', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, forceRefresh: true })
+    if (!result?.ok || !result.runtime) throw new Error(result?.error || '运行态刷新失败')
+    state.runtime.set(key, { ok: true, runtime: result.runtime })
+    const current = state.drawer
+    if (!current || current.type !== 'deploy' || current.key !== key || !current.polling) return
+    current.data = { ...(current.data || {}), runtime: result.runtime }
+    const runtime = result.runtime
+    const targetVer = (runtime.versions || []).find(v => v.appVersionId === current.selectedVersionId) || runtime.primaryVersion
+    const targetPods = (runtime.pods || []).filter(pod => !current.selectedVersionId || pod.appVersionId === current.selectedVersionId)
+    const failedPod = targetPods.find(pod => { const phase = String(pod.phase || '').toLowerCase(); return phase === 'failed' || phase.includes('error') || phase.includes('crash') })
+    const readyHint = targetVer ? `${targetVer.availableReplicas}/${targetVer.replicaNum} Ready · ${targetVer.imageTag || '—'}` : '等待新版本 Pod'
+    if (failedPod) {
+      current.polling = false; current.statusTone = 'danger'; current.statusText = `部署异常：Pod ${failedPod.podName} 状态为 ${failedPod.phase}`
+      clearDeployTimer()
+    } else if (targetVer && targetVer.imageTag === current.selectedTag && targetVer.replicaNum > 0 && targetVer.availableReplicas >= targetVer.replicaNum && targetVer.unavailableReplicas === 0) {
+      current.polling = false; current.statusTone = 'success'; current.statusText = `部署就绪（${readyHint}）`
+      clearDeployTimer()
+      toast(`部署就绪：${targetVer.imageTag}`)
+    } else if (current.pollAttempts >= 12) {
+      current.polling = false; current.statusTone = 'neutral'; current.statusText = `仍在滚动更新（${readyHint}），已停止自动轮询，可手动刷新或重新打开`
+      clearDeployTimer()
+    } else {
+      current.statusText = `滚动更新中…（${readyHint}）`
+      scheduleDeployPoll(key, 5000)
+    }
+    render()
+  } catch (error) {
+    const current = state.drawer
+    if (!current || current.type !== 'deploy' || current.key !== key || !current.polling) return
+    if (current.pollAttempts >= 12) {
+      current.polling = false; current.statusTone = 'neutral'; current.statusText = `状态轮询超时：${error?.message || String(error)}，可手动刷新运行态`
+      clearDeployTimer()
+    } else {
+      current.statusText = `滚动更新轮询重试中…（${error?.message || String(error)}）`
+      scheduleDeployPoll(key, 5000)
+    }
+    render()
+  }
 }
 function openBuildConfirm(templateId) {
   const template = state.snapshot?.buildTemplates?.find(row => row.templateId === templateId)
   if (!template || !state.snapshot?.project?.path) return
   const detail = state.snapshot?.templateDetails?.[String(templateId)]
   const latest = state.tasks.get(templateId) || detail?.latestBuild || state.snapshot?.localLatestBuilds?.[String(templateId)]
-  const defaultBranch = state.snapshot?.focusedBranch?.trim() || detail?.branch?.trim() || template.branch?.trim() || state.snapshot?.git?.branch?.trim() || 'main'
-  const branches = [...new Set([state.snapshot?.focusedBranch, state.snapshot?.git?.branch, detail?.branch, template.branch, latest?.branch].map(value => String(value || '').trim()).filter(Boolean))]
+  const defaultBranch = detail?.branch?.trim() || template.branch?.trim() || state.snapshot?.focusedBranch?.trim() || state.snapshot?.git?.branch?.trim() || 'main'
+  const branches = [...new Set([detail?.branch, template.branch, state.snapshot?.focusedBranch, state.snapshot?.git?.branch, latest?.branch].map(value => String(value || '').trim()).filter(Boolean))]
   const candidates = buildCandidateApps(template, detail)
   state.modal = {
     kind: 'build', templateId, templateName: template.name, defaultBranch, branches,
@@ -1007,6 +1751,7 @@ async function submitBuild(form) {
   if (!modal || modal.kind !== 'build' || modal.submitting) return
   const template = state.snapshot?.buildTemplates?.find(row => row.templateId === modal.templateId)
   if (!template || !state.snapshot?.project?.path) return
+  const detail = state.snapshot?.templateDetails?.[String(modal.templateId)]
   const values = new FormData(form)
   const branch = String(values.get('buildBranch') || '').trim()
   const appId = String(values.get('buildAppId') || '__standalone__')
@@ -1021,13 +1766,24 @@ async function submitBuild(form) {
       templateId: template.templateId,
       branch,
       appId: appId === '__standalone__' ? null : appId || null,
-      incremental
+      incremental,
+      ccloudOrigin: safeOrigin(detail?.templateUrl || template.templateUrl || template.buildHistoryUrl)
     })
-    if (!result.ok || !result.task) throw new Error(result.message || '构建触发失败')
+    if (!result.ok || !result.task) throw new Error(buildErrorText(result))
     state.tasks.set(template.templateId, result.task)
+    if (state.snapshot) {
+      if (!state.snapshot.localLatestBuilds) state.snapshot.localLatestBuilds = {}
+      state.snapshot.localLatestBuilds[String(template.templateId)] = result.task
+      const td = state.snapshot.templateDetails?.[String(template.templateId)]
+      if (td) td.latestBuild = result.task
+      state.buildLogs.delete(String(result.task.taskId))
+      state.buildLogPending.delete(String(result.task.taskId))
+    }
     state.modal = null
     toast(result.message || `已触发构建 #${result.task.taskId}（${branch}）`)
     render()
+    if (!result.task.terminal) scheduleBuildStatusPoll(result.task.taskId, buildTaskMeta(template, detail), 2500)
+    else if (state.buildLogOpen.has(String(result.task.taskId))) void loadBuildLog(result.task.taskId, { initial: true })
   } catch (error) {
     if (!state.modal || state.modal.kind !== 'build') return
     state.modal.submitting = false
@@ -1043,11 +1799,23 @@ async function submitDeploy(form) {
   const versions = runtime?.versions?.length ? runtime.versions : runtime?.primaryVersion ? [runtime.primaryVersion] : []
   const version = versions.find(row => row.appVersionId === appVersionId) || null
   const versionText = version ? versionLabel(version) : shortVersionId(appVersionId)
+  if (!appVersionId || !imageTag) throw new Error('请选择应用版本与镜像 Tag')
   askConfirm('确认发布到非 PRO 环境', '发布会更新远端应用镜像并触发滚动更新。', `${envLabel(item)} · ${item.appName} · 版本 ${versionText} · ${imageTag}`, async () => {
     const result = await request('hub.deployApp', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, appVersionId, imageTag, envCategory: item.envCategory, envType: item.envType, envName: item.envName })
     if (!result.ok) throw new Error(result.message || '发布失败')
     if (result.runtime) state.runtime.set(key, { ok: true, runtime: result.runtime })
-    toast(result.message || '发布已提交'); state.drawer = null; render()
+    toast(result.message || '发布已提交')
+    if (state.drawer && state.drawer.type === 'deploy' && state.drawer.key === key) {
+      state.drawer.data = { ...(state.drawer.data || {}), runtime: result.runtime || state.drawer.data?.runtime }
+      state.drawer.selectedTag = imageTag
+      state.drawer.selectedVersionId = appVersionId
+      state.drawer.polling = true
+      state.drawer.pollAttempts = 0
+      state.drawer.statusTone = 'neutral'
+      state.drawer.statusText = '部署已提交，正在轮询滚动更新状态…'
+      scheduleDeployPoll(key, 4000)
+      render()
+    }
   })
 }
 async function submitCreateVersion(form) {
@@ -1147,32 +1915,85 @@ async function controlCanary(key, action) {
     await openDrawer('canary', key, nextJobId ? { jobId: nextJobId } : {})
   })
 }
+function showPushTask(task, pushMeta) {
+  clearTaskTimer()
+  clearDeployTimer()
+  state.drawer = {
+    type: 'task', key: '', title: '任务状态与日志', subtitle: `镜像推送 #${task.taskId}`, loading: false, error: '',
+    data: { task, log: '' }, taskId: task.taskId, taskKind: 'push-image', pushMeta: pushMeta || task.pushMeta || null, logPosition: 0
+  }
+  render()
+  void loadTaskLog(task.taskId, { initial: true }).then(() => {
+    if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(task.taskId, 3000)
+  })
+}
 async function submitPush(form) {
   const key = form.dataset.key, item = itemByKey(key)
   if (!item || !state.snapshot?.project?.path) return
-  const values = new FormData(form), imageTag = String(values.get('imageTag') || ''), dstClusterId = Number(values.get('dstClusterId'))
-  const target = state.drawer?.data?.targetClusters?.find(row => row.clusterId === dstClusterId)
-  askConfirm('确认推送镜像', '推送会在目标集群创建真实任务。', `${imageTag} → ${target?.clusterName || dstClusterId}${target?.isPro ? ' · PRO' : ''}`, async () => {
-    const result = await request('hub.pushAppImage', { confirmed: true, projectPath: state.snapshot.project.path, sourceAppId: item.appId, imageTag, dstClusterId })
-    if (!result.ok || !result.task) throw new Error(result.message || '推送失败')
-    toast(result.message || '推送任务已创建'); state.drawer = { type: 'task', title: '任务状态与日志', key: '', loading: false, data: { task: result.task, log: '' } }; render()
+  const drawer = state.drawer
+  if (!drawer || drawer.type !== 'push') return
+  const data = drawer.data || {}
+  const parameter = data.parameter
+  if (isPro(item)) throw new Error('PRO 环境禁止从 Hub 推送镜像')
+  if (data.gated || pushGated(parameter)) {
+    toast('该应用尚未配置镜像推送参数（lastParamFound=false），已拦截提交')
+    render(); return
+  }
+  const values = new FormData(form), imageTag = String(values.get('imageTag') || '').trim(), dstClusterId = Number(values.get('dstClusterId'))
+  if (!imageTag || !Number.isInteger(dstClusterId) || dstClusterId <= 0) throw new Error('请选择有效的镜像 Tag 与目标集群')
+  const target = data.targetClusters?.find(row => row.clusterId === dstClusterId)
+  askConfirm('确认推送镜像', '推送会在目标集群创建真实任务。', `${imageTag} → ${target?.isPro ? '[正式] ' : ''}${target?.clusterName || dstClusterId}${target?.isPro ? ' · PRO' : ''}`, async () => {
+    const result = await request('hub.pushAppImage', { confirmed: true, projectPath: state.snapshot.project.path, sourceAppId: item.appId, imageTag, dstClusterId, ccloudOrigin: safeOrigin(data.sourceAppUrl || item.appUrl) })
+    if (!result.ok || !result.task) {
+      if (state.drawer?.type === 'push' && state.drawer.key === key) {
+        if (result.lastParamMissing || result.blocked) {
+          state.drawer.data = { ...(state.drawer.data || {}), gated: true, parameter: { ...(state.drawer.data?.parameter || {}), lastParamFound: false }, sourceAppUrl: result.sourceAppUrl || state.drawer.data?.sourceAppUrl }
+        }
+        render()
+      }
+      if (result.outcomeUnknown) throw new Error(`${result.message || '推送结果未知'}（结果不确定，请先核对任务记录，勿重复提交）`)
+      if (result.lastParamMissing) throw new Error(`${result.message || '推送被拦截'}（lastParamFound=false）`)
+      throw new Error(buildErrorText(result))
+    }
+    const pushMeta = result.task.pushMeta || {
+      sourceAppId: item.appId, sourceAppName: item.appName, remoteRepo: parameter.remoteRepo, imageName: parameter.imageName, imageTag,
+      dstClusterId, dstClusterName: target?.clusterName || `Cluster ${dstClusterId}`
+    }
+    toast(result.message || '推送任务已创建')
+    showPushTask(result.task, pushMeta)
   })
 }
 async function submitDebug(form) {
   const key = form.dataset.key, item = itemByKey(key)
-  if (!item || isPro(item) || !state.snapshot?.project?.path) return
-  const values = new FormData(form), matchExpression = String(values.get('matchExpression') || ''), localAddr = String(values.get('localAddr') || '')
+  if (!item || !state.snapshot?.project?.path) return
+  if (isPro(item)) throw new Error('PRO 环境禁止本地调试')
+  if (!isInternalCloudApp(item)) throw new Error('仅内网 CCloud 非 PRO 环境支持本地调试')
+  const values = new FormData(form), matchExpression = String(values.get('matchExpression') || '').trim(), localAddr = String(values.get('localAddr') || '').trim()
+  if (!matchExpression || !localAddr) throw new Error('请填写匹配表达式与本地地址')
+  if (!/:\d+$/.test(localAddr)) throw new Error('本地地址必须包含端口，例如 127.0.0.1:8080')
   const result = await request('hub.addLocalDebugConfig', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, envCategory: item.envCategory, envType: item.envType, envName: item.envName, matchExpression, localAddr })
-  if (!result.ok) throw new Error(result.message || '添加失败')
-  state.drawer.data = { ...(state.drawer.data || {}), rules: result.rules }; toast(result.message || '规则已添加'); render()
+  if (!result.ok) throw new Error(buildErrorText(result))
+  if (state.drawer?.type === 'debug') state.drawer.data = { ...(state.drawer.data || {}), rules: result.rules }
+  toast(result.message || '规则已添加'); render()
 }
 async function disableDebug(key, matchExpression) {
   const item = itemByKey(key)
   if (!item || isPro(item) || !state.snapshot?.project?.path) return
   askConfirm('确认停用本地调试', '停用后该流量规则将不再转发到本机。', matchExpression, async () => {
     const result = await request('hub.disableLocalDebugConfig', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, envCategory: item.envCategory, envType: item.envType, envName: item.envName, matchExpression })
-    if (!result.ok) throw new Error(result.message || '停用失败')
-    state.drawer.data = { ...(state.drawer.data || {}), rules: result.rules }; toast(result.message || '规则已停用'); render()
+    if (!result.ok) throw new Error(buildErrorText(result))
+    if (state.drawer?.type === 'debug') state.drawer.data = { ...(state.drawer.data || {}), rules: result.rules }
+    toast(result.message || '规则已停用'); render()
+  })
+}
+async function enableDebug(key, matchExpression, localIp) {
+  const item = itemByKey(key)
+  if (!item || isPro(item) || !isInternalCloudApp(item) || !state.snapshot?.project?.path) return
+  askConfirm('确认启用本地调试', '启用后该流量规则会重新转发到本机地址。', `${matchExpression} → ${localIp}`, async () => {
+    const result = await request('hub.addLocalDebugConfig', { projectPath: state.snapshot.project.path, appId: item.appId, clusterId: item.clusterId, envCategory: item.envCategory, envType: item.envType, envName: item.envName, matchExpression, localAddr: localIp })
+    if (!result.ok) throw new Error(buildErrorText(result))
+    if (state.drawer?.type === 'debug') state.drawer.data = { ...(state.drawer.data || {}), rules: result.rules }
+    toast(result.message || '规则已启用'); render()
   })
 }
 function databaseAt(key, index) {
@@ -1186,31 +2007,127 @@ async function openDbStudio(key, index) {
   const result = await request('hub.openInDbStudio', { projectPath: state.snapshot.project.path, workspaceId: state.snapshot.focusedWorkspaceId, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, database: db.identity, env: item.envName, host: db.host, port: db.port, appName: item.appName, instanceId: db.instanceId })
   toast(result.message || (result.ok ? '已在 DB Studio 打开' : '打开失败'))
 }
-function databaseChangeModal(key, index) {
-  const { item, db } = databaseAt(key, index)
-  if (!item || !db) return
-  state.modal = { title: '数据库变更', kind: 'db', key, index, message: `${envLabel(item)} · ${db.engine} · ${db.identity}`, detail: isPro(item) ? 'PRO 环境：提交前请完成审计并确认 DBA 审批。' : '先审计 SQL，再显式确认创建变更流水线。' }
-  render()
+function openDbChangeDrawer(key, index) { return openDrawer('db-change', key, { dbIndex: index }) }
+function dbAuditPayload(d, item, db) {
+  const needDbaApproval = isPro(item) ? true : Boolean(d.needDbaApproval)
+  const needVerify = Boolean(d.needVerify)
+  const verifyStep = String(d.verifyStep || '').trim()
+  return {
+    projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql: String(d.sql || ''),
+    needDbaApproval, needVerify, ...(needVerify && verifyStep ? { verifyStep } : {})
+  }
 }
-function dbModalHtml(m) {
-  const { item, db } = databaseAt(m.key, m.index)
-  return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="dialog" aria-modal="true" data-stop><h2>数据库变更</h2><p>${esc(m.message)}</p><p class="danger-copy">${esc(m.detail)}</p>
-    <form class="form" data-form="db-change" data-key="${attr(m.key)}" data-index="${m.index}"><label class="field">SQL<textarea name="sql" required placeholder="输入待审计 SQL"></textarea></label><label><input type="checkbox" name="needDbaApproval"${isPro(item) ? ' checked' : ''}> 需要 DBA 审批</label><label><input type="checkbox" name="needVerify" checked> 执行后验证</label><div class="form-actions"><button type="button" class="button" data-close="modal">取消</button><button class="button danger" type="submit">审计并确认…</button></div></form>
-  </section></div>`
+async function auditDatabaseSqlDrawer() {
+  const d = state.drawer
+  if (!d || d.type !== 'db-change' || d.auditing || d.finalized || !state.snapshot?.project?.path) return
+  const { item, db } = databaseAt(d.key, d.dbIndex ?? 0)
+  if (!item || !db || !db.resourceId) return
+  const form = app.querySelector('.drawer [data-form="db-change"]')
+  if (form) {
+    const sqlField = form.querySelector('[name="sql"]')
+    const verifyField = form.querySelector('[name="verifyStep"]')
+    if (sqlField) d.sql = sqlField.value
+    if (verifyField) d.verifyStep = verifyField.value
+  }
+  if (!String(d.sql || '').trim()) { toast('请先输入待预审的 SQL 语句'); return }
+  d.auditing = true; d.auditError = ''; d.auditResult = null
+  render()
+  try {
+    const result = await request('hub.auditDatabaseSql', dbAuditPayload(d, item, db))
+    if (state.drawer && state.drawer === d) {
+      d.auditResult = result
+      if (!result?.ok) d.auditError = buildErrorText(result)
+    }
+  } catch (error) {
+    if (state.drawer === d) d.auditError = error?.message || String(error)
+  } finally {
+    if (state.drawer === d) { d.auditing = false; render() }
+  }
 }
 async function submitDatabaseChange(form) {
+  const d = state.drawer
+  if (!d || d.type !== 'db-change' || d.submitting || d.finalized) throw new Error('当前数据库变更已提交或正在提交，禁止重复提交')
   const key = form.dataset.key, index = Number(form.dataset.index), { item, db } = databaseAt(key, index)
   if (!item || !db || !state.snapshot?.project?.path || !db.resourceId) return
-  const values = new FormData(form), sql = String(values.get('sql') || ''), needDbaApproval = values.has('needDbaApproval'), needVerify = values.has('needVerify')
-  const audit = await request('hub.auditDatabaseSql', { projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql, needDbaApproval, needVerify })
-  if (!audit.ok || audit.passed === false) throw new Error(audit.summary || audit.error || 'SQL 审计未通过')
-  askConfirm('确认创建数据库变更', audit.summary || 'SQL 审计已通过。', `${envLabel(item)} · ${db.identity} · ${sql.slice(0, 80)}`, async () => {
-    const result = await request('hub.startDatabaseChange', { projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql, needDbaApproval, needVerify, confirmed: true })
-    if (!result.ok) throw new Error(result.message || '数据库变更创建失败')
-    toast(result.message || '数据库变更已创建'); state.drawer = null; render()
+  if (!isDbChangeEligible(db)) throw new Error('该数据库类型或资源不满足数据库变更条件')
+  const values = new FormData(form), sql = String(values.get('sql') || form.querySelector('[name="sql"]')?.value || '').trim(), needVerify = values.has('needVerify')
+  if (!sql) throw new Error('请输入 SQL 语句')
+  const needDbaApproval = isPro(item) ? true : values.has('needDbaApproval')
+  d.sql = sql; d.needDbaApproval = needDbaApproval; d.needVerify = needVerify
+  d.verifyStep = String(values.get('verifyStep') ?? d.verifyStep ?? '')
+  if (d.auditResult?.passed !== true) throw new Error('请先完成 SQL 预审并通过后再提交')
+  const verifyStep = String(d.verifyStep || '').trim()
+  const payload = {
+    projectPath: state.snapshot.project.path, clusterId: item.clusterId, resourceId: db.resourceId, engine: db.engine, sql,
+    needDbaApproval, needVerify, ...(needVerify && verifyStep ? { verifyStep } : {}), confirmed: true
+  }
+  askConfirm('确认创建数据库变更', d.auditResult.summary || 'SQL 预审已通过。', `${envLabel(item)} · ${db.engine} · ${db.identity} · ${needDbaApproval ? 'DBA 审批' : '无需 DBA 审批'} · ${sql.slice(0, 80)}`, async () => {
+    d.submitting = true; render()
+    let result
+    try { result = await request('hub.startDatabaseChange', payload) }
+    finally { d.submitting = false }
+    d.submitResult = result || null
+    if (!result?.ok || result.outcome === 'failed') {
+      render()
+      throw new Error(buildErrorText(result || { message: '数据库变更创建失败' }))
+    }
+    if (result.outcome === 'started_confirmed') {
+      d.finalized = Boolean(result.pipelineId || result.psdcloudId)
+      toast(result.message || '数据库变更流水线已创建')
+    } else {
+      d.finalized = true
+      toast(result.warning || result.message || '提交结果不确定，已禁止重复提交，请用只读状态检查核对')
+    }
+    render()
   })
 }
+async function checkDbChangeStatus(useSummary) {
+  const d = state.drawer
+  if (!d || d.type !== 'db-change' || d.statusChecking || !state.snapshot?.project?.path) return
+  const { item, db } = databaseAt(d.key, d.dbIndex ?? 0)
+  if (!item || !db || !db.resourceId) return
+  d.statusChecking = true; d.statusError = ''
+  const submitted = d.submitResult
+  d.statusResults = null
+  render()
+  try {
+    let rows = []
+    if (useSummary && submitted?.psdcloudId && submitted?.pipelineId) {
+      const result = await request('hub.getPipelineSummary', { psdcloudId: submitted.psdcloudId, pipelineId: submitted.pipelineId, ccloudOrigin: safeOrigin(item.appUrl) })
+      if (!result?.ok) throw new Error(buildErrorText(result))
+      if (result.item) rows = [result.item]
+    }
+    if (!rows.length) {
+      const result = await request('hub.searchDatabaseChangePipelines', { projectPath: state.snapshot.project.path, teamId: item.teamId, resourceId: db.resourceId })
+      if (!result?.ok) throw new Error(buildErrorText(result))
+      rows = result.pipelines || []
+    }
+    if (state.drawer === d) d.statusResults = rows
+  } catch (error) {
+    if (state.drawer === d) d.statusError = error?.message || String(error)
+  } finally {
+    if (state.drawer === d) { d.statusChecking = false; render() }
+  }
+}
 
+function scheduleRender(delay = 220) {
+  if (timers.render) clearTimeout(timers.render)
+  timers.render = window.setTimeout(() => { timers.render = null; render() }, delay)
+}
+function closeDrawer() {
+  clearTaskTimer()
+  clearDeployTimer()
+  if (timers.push) { clearTimeout(timers.push); timers.push = null }
+  state.drawer = null
+  state.menu = ''
+  render()
+}
+function modalLocked() { return Boolean(state.modal && (state.modal.busy || state.modal.submitting)) }
+function closeModal() {
+  if (modalLocked()) return
+  state.modal = null
+  render()
+}
 app.addEventListener('click', async event => {
   const comboInput = event.target.closest?.('.combo-wrap [name="buildBranch"]')
   if (comboInput) { syncBranchMenu(comboInput, true); return }
@@ -1236,23 +2153,44 @@ app.addEventListener('click', async event => {
   const target = clicked
   if (!target) { if (state.menu) { state.menu = ''; render() } return }
   if (target.dataset.stop !== undefined) return
-  if (target.dataset.close === 'drawer') { state.drawer = null; state.menu = ''; render(); return }
-  if (target.dataset.close === 'modal') { state.modal = null; render(); return }
+  if (target.dataset.close === 'drawer') { closeDrawer(); return }
+  if (target.dataset.close === 'modal') { closeModal(); return }
   if (target.dataset.confirm !== undefined) { await runConfirmed(); return }
-  if (target.dataset.action === 'refresh') { await loadProject(true); return }
+  const action = target.dataset.action
+  if (action === 'refresh') { await loadProject(true); return }
+  if (action === 'env-recheck') { await checkCliEnvironment(); return }
+  if (action === 'init-config') { await initCcloudConfig(); return }
+  if (action === 'search-templates') { await searchBuildTemplates(); return }
   if (target.dataset.tabJump) { state.tab = target.dataset.tabJump; persistUi(); render(); return }
   if (target.dataset.tab) { state.tab = target.dataset.tab; persistUi(); render(); return }
   if (target.dataset.env) { state.env = target.dataset.env; persistUi(); render(); return }
   if (target.dataset.service) { state.expanded = state.expanded === target.dataset.service ? '' : target.dataset.service; persistUi(); render(); return }
-  if (target.dataset.activeEnv) { state.activeEnv[target.dataset.serviceName] = target.dataset.activeEnv; persistUi(); render(); return }
+  if (target.dataset.activeEnv) {
+    state.activeEnv[target.dataset.serviceName] = target.dataset.activeEnv
+    persistUi()
+    const selected = itemByKey(target.dataset.activeEnv)
+    if (selected) void ensureRuntime(selected)
+    render()
+    return
+  }
   if (target.dataset.menu) { state.menu = state.menu === target.dataset.menu ? '' : target.dataset.menu; render(); return }
   if (target.dataset.open) { openExternal(target.dataset.open); return }
   if (target.dataset.copy !== undefined) { await copy(target.dataset.copy); return }
   if (target.dataset.drawer) { await openDrawer(target.dataset.drawer, target.dataset.key); return }
-  if (target.dataset.reloadDrawer) { await openDrawer(target.dataset.reloadDrawer, target.dataset.key); return }
+  if (target.dataset.reloadDrawer) { await openDrawer(target.dataset.reloadDrawer, target.dataset.key, { forceRefresh: true }); return }
   if (target.dataset.versionDeploy) { await openDrawer('deploy', target.dataset.key, { versionId: target.dataset.versionDeploy }); return }
   if (target.dataset.versionDelete) { await deleteAppVersion(target.dataset.key, target.dataset.versionDelete); return }
   if (target.dataset.canaryControl) { await controlCanary(target.dataset.key, target.dataset.canaryControl); return }
+  if (target.dataset.stopDeployPoll !== undefined) {
+    clearDeployTimer()
+    if (state.drawer?.type === 'deploy') {
+      state.drawer.polling = false
+      state.drawer.statusTone = 'neutral'
+      state.drawer.statusText = `已停止自动轮询${state.drawer.statusText ? `（${state.drawer.statusText}）` : '，可手动刷新运行态'}`
+      render()
+    }
+    return
+  }
   if (target.dataset.pushTemplate) {
     const templateId = String(target.dataset.pushTemplate)
     const template = (state.snapshot?.buildTemplates || []).find(row => String(row.templateId) === templateId)
@@ -1260,6 +2198,9 @@ app.addEventListener('click', async event => {
     const matchedAppId = detail?.matchedAppId || template?.matchedAppId
     const item = matchedAppId ? (state.snapshot?.apps || []).find(row => row.appId === matchedAppId) : null
     if (!item) { toast('未找到绑定应用，暂不能推镜像'); return }
+    if (isPro(item)) { toast('PRO 环境禁止从 Hub 推送镜像'); return }
+    const artifactKind = detail?.artifactKind || template?.artifactKind
+    if (artifactKind !== 'image') { toast('该模板产物不是镜像，无法推送'); return }
     await openDrawer('push', appKey(item), { prefillTag: target.dataset.pushTag || '' })
     return
   }
@@ -1275,31 +2216,60 @@ app.addEventListener('click', async event => {
   if (target.dataset.logTask) { await loadTaskLog(Number(target.dataset.logTask)); return }
   if (target.dataset.cancelTask) {
     const taskId = Number(target.dataset.cancelTask)
-    askConfirm('确认取消任务', '取消可能中断正在运行的构建或镜像推送。', `任务 #${taskId}`, async () => { const result = await request('hub.cancelBuild', { taskId }); if (!result.ok) throw new Error(result.message || '取消失败'); toast(result.message); await refreshTask(taskId) })
+    askConfirm('确认取消任务', '取消可能中断正在运行的构建或镜像推送。', `任务 #${taskId}`, async () => { const result = await request('hub.cancelBuild', { taskId }); if (!result.ok) throw new Error(buildErrorText(result)); toast(result.message || '任务已取消'); await refreshTask(taskId) })
     return
   }
-  if (target.dataset.debugDisable) { await disableDebug(target.dataset.key, target.dataset.debugDisable); return }
-  if (target.dataset.dbStudio) { await openDbStudio(target.dataset.key, Number(target.dataset.dbStudio)); return }
-  if (target.dataset.dbChange) { databaseChangeModal(target.dataset.key, Number(target.dataset.dbChange)); return }
+  if (target.dataset.debugDisable !== undefined) { await disableDebug(target.dataset.key, target.dataset.debugDisable); return }
+  if (target.dataset.debugEnable !== undefined) { await enableDebug(target.dataset.key, target.dataset.debugEnable, target.dataset.debugIp || ''); return }
+  if (target.dataset.dbStudio !== undefined) { await openDbStudio(target.dataset.key, Number(target.dataset.dbStudio)); return }
+  if (target.dataset.dbChange !== undefined) { openDbChangeDrawer(target.dataset.key, Number(target.dataset.dbChange)); return }
+  if (target.dataset.dbAudit !== undefined) { await auditDatabaseSqlDrawer(); return }
+  if (target.dataset.dbStatusSearch !== undefined) { await checkDbChangeStatus(false); return }
+  if (target.dataset.dbStatus !== undefined) { await checkDbChangeStatus(true); return }
 })
 app.addEventListener('change', async event => {
-  if (event.target.id === 'project-select') { state.selected = event.target.value; await loadProject(false); return }
-  if (state.modal?.kind === 'build' && event.target.name === 'buildAppId') { state.modal.appId = event.target.value; return }
-  if (state.modal?.kind === 'build' && event.target.name === 'incremental') { state.modal.incremental = event.target.checked; return }
+  const target = event.target
+  if (target.id === 'project-select') { state.selected = target.value; await loadProject(false); return }
+  if (state.modal?.kind === 'build' && target.name === 'buildAppId') { state.modal.appId = target.value; return }
+  if (state.modal?.kind === 'build' && target.name === 'incremental') { state.modal.incremental = target.checked; return }
+  if (state.drawer?.type === 'db-change' && target.closest('[data-form="db-change"]')) {
+    const d = state.drawer
+    const { item } = databaseAt(d.key, d.dbIndex ?? 0)
+    const pro = Boolean(item && isPro(item))
+    if (target.name === 'needVerify') d.needVerify = target.checked
+    else if (target.name === 'needDbaApproval') d.needDbaApproval = pro ? true : target.checked
+    else return
+    d.auditResult = null; d.auditError = ''
+    render()
+  }
 })
 app.addEventListener('input', event => {
-  if (state.modal?.kind === 'build' && event.target.name === 'buildBranch') {
-    state.modal.branch = event.target.value
-    if (event.target.value) event.target.title = event.target.value
-    else event.target.removeAttribute('title')
-    syncBranchMenu(event.target, true)
+  const target = event.target
+  if (state.modal?.kind === 'build' && target.name === 'buildBranch') {
+    state.modal.branch = target.value
+    if (target.value) target.title = target.value
+    else target.removeAttribute('title')
+    syncBranchMenu(target, true)
     return
   }
-  if (event.target.id === 'search') {
-    const cursor = event.target.selectionStart
-    state.search = event.target.value; persistUi(); render()
+  if (target.id === 'search') {
+    const cursor = target.selectionStart
+    state.search = target.value; persistUi(); render()
     const next = document.getElementById('search')
     next?.focus(); next?.setSelectionRange(cursor, cursor)
+    return
+  }
+  if (target.id === 'template-keyword') { state.templateSearchKeyword = target.value; return }
+  if (state.drawer?.type === 'db-change' && target.closest('[data-form="db-change"]')) {
+    const d = state.drawer
+    if (target.name === 'sql') {
+      d.sql = target.value
+      d.auditResult = null
+      d.auditError = ''
+      scheduleRender()
+    } else if (target.name === 'verifyStep') {
+      d.verifyStep = target.value
+    }
   }
 })
 app.addEventListener('submit', async event => {
@@ -1342,6 +2312,30 @@ app.addEventListener('keydown', event => {
   }
 })
 document.addEventListener('keydown', event => {
+  if (event.key === 'Tab') {
+    const scope = app.querySelector('.modal') || app.querySelector('.drawer')
+    if (!scope) return
+    const items = focusableIn(scope)
+    if (!items.length) return
+    const first = items[0], last = items[items.length - 1]
+    const active = document.activeElement
+    if (!scope.contains(active)) { event.preventDefault(); first.focus(); return }
+    if (event.shiftKey && active === first) { event.preventDefault(); last.focus() }
+    else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus() }
+    return
+  }
+  if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && event.target.closest?.('[role="tab"]')) {
+    const tabs = [...app.querySelectorAll('.tabs [role="tab"]')]
+    if (tabs.length < 2) return
+    event.preventDefault()
+    const index = Math.max(0, tabs.indexOf(event.target.closest('[role="tab"]')))
+    const next = tabs[(index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length]
+    state.tab = next.dataset.tab === 'builds' ? 'builds' : 'services'
+    persistUi()
+    render()
+    document.getElementById(next.id)?.focus()
+    return
+  }
   if (event.key === 'Escape') {
     const openCombo = document.querySelector('.combo-menu:not([hidden])')
     if (openCombo) {
@@ -1349,10 +2343,9 @@ document.addEventListener('keydown', event => {
       if (input) syncBranchMenu(input, false)
       return
     }
-    if (state.modal) state.modal = null
-    else if (state.drawer) state.drawer = null
-    else state.menu = ''
-    render()
+    if (state.modal) { closeModal(); return }
+    if (state.drawer) { closeDrawer(); return }
+    if (state.menu) { state.menu = ''; render() }
   }
 })
 

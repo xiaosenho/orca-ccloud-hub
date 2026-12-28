@@ -14,8 +14,11 @@ Orca 侧边栏导航插件，让后端研发在切换或选择本地代码仓库
 - **非阻塞环境检测与快速初始化向导**：
   - 自动探测 `ccloud-cli` 是否安装及登录状态（`[AUTH_REQUIRED]`），检测失败绝不阻塞本地 GitLab 卡和已有 `.ccloud.yml` 渲染。
   - 提供一键复制的 CVTE 内部 npm/pnpm 安装命令、`ccloud-cli auth login` 命令；缺 `.ccloud.yml` 时自动检测是否缺少标准 SCP SSH remote（给出 `git remote add ccloud ...` 命令），并提供手动触发的「初始化 `.ccloud.yml`」按钮。
+- **HTML Webview 面板（方案 B）**：`src/panel.html` + `src/panel.js` + `src/panel.css` 作为侧边栏入口，字体直接继承 Orca 的 `--orca-font-sans` / `--orca-font-mono`，颜色全部来自真实 `--orca-*` 主题变量（含深浅模式与 300px 极窄栏），不写死色值；支持 `prefers-reduced-motion`、键盘焦点与对话框焦点陷阱。
+- **服务 / 构建分 Tab 与互斥抽屉**：顶部项目与仓库卡吸顶，服务默认仅展开一个，其余折叠显示健康状态与环境点；构建日志默认折叠并按需懒加载，避免首屏请求与长日志撑宽。部署、推镜像、本地调试、路由、数据库、版本、灰发、容器监控与任务日志使用互斥抽屉，写操作均二次确认；PRO 环境禁止发布/调试/推镜像，版本、灰发与数据库变更只读或强制 DBA 审批。
+- **数据库变更安全流程**：SQL 预审（`hub.auditDatabaseSql`）、`CREATE INDEX` 风险提示、PRO 强制 DBA 审批、提交后锁定防重复提交，并在结果不确定（`started_unconfirmed` / `outcome_unknown`）时仅允许只读状态查询。
 - **安全边界与最小权限**：
-  - 仅声明 `workspace:read` 与 `storage:own` 两项最小 capabilities。
+  - 声明 `workspace:read`、`storage:own` 与 `workspace:write` 三项最小 capabilities（写权限仅用于在 Orca 内聚焦/打开对应工作区）。
   - 显式 `path` 严格经 `realpath` 校验必须属于本地 `project.list` / `workspace.list`。
   - 所有外部跳转链接严格校验仅允许 `http:` / `https:` 协议，经 Orca 官方 `shell.openExternal`（用户手势触发）打开。
 
@@ -25,10 +28,7 @@ Orca 侧边栏导航插件，让后端研发在切换或选择本地代码仓库
 # 校验 manifest 与 host API
 orca plugin validate . --json
 
-# 渲染检查全部面板场景
-orca plugin check . --json
-
-# 运行单元测试与 Worker / Panel 集成测试
+# 运行单元测试、Worker 测试与 Webview 面板守卫测试
 orca plugin test .
 
 # 查看插件贡献与所需权限摘要
