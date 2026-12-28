@@ -1,0 +1,285 @@
+scripts/headless/.chrome-profile/ChromeFeatureState
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/RunningChromeVersion
+  38c81c773b054530 1
+src/panel.js
+  38c81c773b054530 15,20-21,24-28,31-35,44-48,55-69,180,183-187,260-267,269-272,274-279,282,284-292,302,304-305,312-317,320-364,366,368-370,373-375,378-379,381-383,386-387,396-397,399-404,416-440,442-445,447-450,452-470,472,474,477-484
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/pl/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Storage/ext/nmmhkkegccagdldgiimedpiccmgmieda/def/Session Storage/CURRENT"
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Network Persistent State"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_metadata/computed_hashes.json
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Session Storage/LOG"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/nl/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/ContentScript.js
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/GCM Store/Encryption/LOG.old"
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Default/Service Worker/Database/CURRENT"
+  38c81c773b054530 1
+src/worker.test.ts
+  38c81c773b054530 1888-2310
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/fr/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Sync Data/LevelDB/LOG"
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/component_crx_cache/metadata.json
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Site Characteristics Database/LOG"
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/SingletonLock
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/bg/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/ko/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/ia_extension_file_block.js
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/OptimizationGuideModelsManifest/1.20261214.2/summarizer_small_expert_model_solution_config.binarypb
+  38c81c773b054530 1-96
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/html/craw_window.html
+  38c81c773b054530 1-28
+scripts/headless/.chrome-profile/Variations
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/manifest.json
+  38c81c773b054530 1-27
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/zh_TW/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/css/craw_window.css
+  38c81c773b054530 1-115
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/_metadata/verified_contents.json
+  38c81c773b054530 1
+src/panel-webview.test.ts
+  38c81c773b054530 2-5,7,9-10,14-18,20-21,24-32,34,37,40-58,62-91,94,101-102,104-118,121,123,127-130,133,137-153,155-159,161,164,169-176,181,185-190,193-204,210-211,214-250
+scripts/headless/.chrome-profile/Default/PreferredApps
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/conf/index.json
+  38c81c773b054530 1-7
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/conf/dingtalk-doc.json
+  38c81c773b054530 1-8,10-13,15-16,19-40,42-52,55-57,59-65,67-74,76-85,87-92,95-96,100-106,108-111,114-115,117-118,120,122-125,127-132,134-146,150
+"scripts/headless/.chrome-profile/Default/Local Storage/leveldb/LOG"
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/craw_window.js
+  38c81c773b054530 1-556
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/_locales/zh_CN/messages.json
+  38c81c773b054530 1-6
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/es_419/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/da/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/id/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/ja/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/lv/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Local Storage/leveldb/CURRENT"
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Extension Rules/CURRENT"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/ia_extension_security.js
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/it/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/zh_CN/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/shared_proto_db/metadata/CURRENT
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Last Version"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/OptimizationGuideModelsManifest/1.20261214.2/manifest.json
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/optimization_guide_model_store/43/63922A0C010C80A5/782346C356E9B57E/model-info.pb
+  38c81c773b054530 1-3
+"scripts/headless/.chrome-profile/Default/Local Storage/leveldb/LOG.old"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/extensions_crx_cache/metadata.json
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/background.js
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/OptimizationGuideModelsManifest/1.20261214.2/speech_recognition_small_expert_model_solution_config.binarypb
+  38c81c773b054530 1-3
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/tr/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Extension State/CURRENT"
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Service Worker/Database/LOG.old"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/outlook_worker_bootstrap.js
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/optimization_guide_model_store/52/63922A0C010C80A5/DAF8A6DC6C3207FB/model-info.pb
+  38c81c773b054530 1-18492
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/es/messages.json
+  38c81c773b054530 1-23
+src/panel.css
+  38c81c773b054530 1-2,5-13,15-17,21-30,32,36-40,63-65,70,97-101,105-106,108-110,113,117,119,121,137,139,141,144,146-147,150,153,160,164,167,171-172,174-175,177,180,187,193-194,196-197,211,213,219-220,222-227,235,238,242,246-249,251,270,273-277,279,281-282,285-286,288-290,295,299,302,304-309,312,314-315,319,324-325,327,336,339,341,343,352,354,362
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/sk/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/pt_PT/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Extension State/LOG"
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/ru/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/BookmarkMergedSurfaceOrdering
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Default/GCM Store/Encryption/CURRENT"
+  38c81c773b054530 1
+scripts/headless/server.mjs
+  38c81c773b054530 1-276
+scripts/headless/.chrome-profile/Default/shared_proto_db/LOG
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/optimization_guide_model_store/2/63922A0C010C80A5/0B2EE27D0FD9861E/model-info.pb
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/vi/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/SingletonCookie
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Site Characteristics Database/LOG.old"
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Default/Storage/ext/nmmhkkegccagdldgiimedpiccmgmieda/def/Network Persistent State"
+  38c81c773b054530 1
+scripts/headless/audit.mjs
+  38c81c773b054530 361,384
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/sl/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/shared_proto_db/metadata/LOG
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/manifest.json
+  38c81c773b054530 1-38
+"scripts/headless/.chrome-profile/Default/Sync Data/LevelDB/LOG.old"
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Default/Extension Scripts/CURRENT"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/th/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/ca/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/fil/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Storage/ext/nmmhkkegccagdldgiimedpiccmgmieda/def/Local Storage/leveldb/CURRENT"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/_locales/en/messages.json
+  38c81c773b054530 1-6
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/nb/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/pt_BR/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Sync Data/LevelDB/CURRENT"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Cache/No_Vary_Search/journal.baj
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/hr/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/sr/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/et/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/fi/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Extension Scripts/LOG"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/en_GB/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/lt/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/shared_proto_db/CURRENT
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/el/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/hi/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/sv/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Service Worker/Database/LOG"
+  38c81c773b054530 1-5
+scripts/headless/.chrome-profile/Default/README
+  38c81c773b054530 1
+scripts/headless/snapshot-envelope.json
+  38c81c773b054530 1-13,15,17-32,34-35,38-39,41,43-60,62-252,254-346,350-434,436-467,469-494,496-504,507-536,538-556,558-566,569-587,589-597,600-602,604-1031,1034-1076,1078-1127,1129-1237,1239-1241,1243-1244
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/en/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/ro/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/uk/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Storage/ext/nmmhkkegccagdldgiimedpiccmgmieda/def/Local Storage/leveldb/LOG"
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Local State"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/shared_proto_db/LOG.old
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/OptimizationGuideModelsManifest/1.20261214.2/_metadata/verified_contents.json
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Preferences
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Site Characteristics Database/CURRENT"
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Extension Rules/LOG"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/ia_extension_aidr.js
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/afiecjcblhjecgchlpknmdigpccgnjnb/3.1.12_0/_metadata/computed_hashes.json
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/TransportSecurity
+  38c81c773b054530 1
+"scripts/headless/.chrome-profile/Default/Extension State/LOG.old"
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/hu/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_metadata/verified_contents.json
+  38c81c773b054530 1
+README.md
+  38c81c773b054530 17-18,32-36,39-43,50-51
+"scripts/headless/.chrome-profile/Default/Session Storage/CURRENT"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/craw_background.js
+  38c81c773b054530 1-1195
+"scripts/headless/.chrome-profile/Default/Secure Preferences"
+  38c81c773b054530 1
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/de/messages.json
+  38c81c773b054530 1-23
+"scripts/headless/.chrome-profile/Default/Storage/ext/nmmhkkegccagdldgiimedpiccmgmieda/def/Session Storage/LOG"
+  38c81c773b054530 1-2
+"scripts/headless/.chrome-profile/Default/GCM Store/Encryption/LOG"
+  38c81c773b054530 1-3
+scripts/headless/.chrome-profile/Default/Extensions/nmmhkkegccagdldgiimedpiccmgmieda/1.0.0.6_0/_locales/cs/messages.json
+  38c81c773b054530 1-23
+scripts/headless/.chrome-profile/Default/shared_proto_db/metadata/LOG.old
+  38c81c773b054530 1-2
+scripts/headless/.chrome-profile/OptimizationGuideModelsManifest/1.20261214.2/manifest.binarypb
+  38c81c773b054530 1-451
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "add32eefff85c346975e698315c90232fb6a5269",
+  "prompts": {
+    "38c81c773b054530": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d45a984f8ffefqjSV8juPhPnWT",
+        "model": "opencodego/deepseek-v4.1-flash"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 135907,
+      "total_deletions": 9855,
+      "accepted_lines": 135902,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/3fcb09b67249aae07d0067e9a3a4c4e38e2c7d4f7acff9f7e3e4027239b79faf",
+      "token_usage": {
+        "input_tokens": 1472930,
+        "output_tokens": 198485,
+        "cache_read_tokens": 30656256,
+        "cache_creation_tokens": 0,
+        "total_cost": null
+      }
+    }
+  }
+}
