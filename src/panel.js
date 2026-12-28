@@ -95,7 +95,8 @@ const ICONS = {
   refresh: '<path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.5-2.6L20 8M4 16l2.4 2.6A7 7 0 0 0 17.9 16"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   copy: '<rect width="12" height="12" x="9" y="9" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
-  chevron: '<path d="m6 9 6 6 6-6"/>'
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
 }
 function icon(name) { return `<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>` }
 function selectHtml(options, { id = '', name = '', className = '', required = false, ariaLabel = '', title = '', disabled = false } = {}) {
@@ -115,7 +116,7 @@ const TOOLTIP_SELECTOR = [
   '.project-select', '.strip-branch', '.strip-copy', '.service-name', '.service-title-button',
   '.env-meta span', '.env-tab', '.app-label', '.meta', '.meta.mono', '.db-copy strong', '.db-copy code',
   '.drawer-title small', '.copy-row code', '.copy-row strong', '.kv > span', '.kv b.value', '.value.mono',
-  '.build-card h3', '.build-task-text', '.copy-full', '.build-template-name', '.build-target',
+  '.build-card h3', '.build-tpl-open', '.build-task-text', '.copy-full', '.build-template-name', '.build-target',
   '.image-full', '.image-digest', '.image-ref strong', '.version-line span', '.pod-head strong',
   '.version-head strong', '.execution-head strong', '.version-meta.mono', '.state-badge', '.apollo-chip',
   '.field select', '[data-full-text]'
@@ -235,15 +236,48 @@ function scheduleTooltip(el, delay = 180) {
     showTooltipFor(el)
   }, delay)
 }
+const COMMON_TRUNK_BRANCHES = ['main', 'master', 'develop', 'dev', 'fat', 'test', 'release']
+const MAX_BUILD_BRANCHES = 500
+let buildModalSeq = 0
+function mergeBuildBranches({ defaultBranches = [], headBranches = [], latestBranches = [], extraBranches = [], limit = MAX_BUILD_BRANCHES } = {}) {
+  const normalize = list => (list || []).map(value => String(value || '').trim()).filter(Boolean)
+  const defaults = normalize(defaultBranches)
+  const heads = normalize(headBranches)
+  const latests = normalize(latestBranches)
+  const extras = normalize(extraBranches)
+  const pool = new Set([...defaults, ...heads, ...latests, ...extras])
+  const ordered = []
+  const seen = new Set()
+  const add = name => {
+    if (!name || seen.has(name) || ordered.length >= limit) return
+    seen.add(name)
+    ordered.push(name)
+  }
+  for (const name of defaults) add(name)
+  for (const name of heads) add(name)
+  for (const name of latests) add(name)
+  for (const name of COMMON_TRUNK_BRANCHES) if (pool.has(name)) add(name)
+  const rest = [...pool].filter(name => !seen.has(name)).sort((a, b) => a.localeCompare(b))
+  for (const name of rest) add(name)
+  return ordered
+}
+function branchMenuInnerHtml(branches) {
+  const list = branches || []
+  if (!list.length) return '<div class="combo-empty">暂无已知分支，可直接输入</div>'
+  return list.map(branch => `<button type="button" class="combo-option" role="option" data-branch-option="${attr(branch)}" title="${attr(branch)}">${esc(branch)}</button>`).join('')
+    + '<div class="combo-empty" hidden>无匹配分支，可直接输入</div>'
+}
 function syncBranchMenu(input, open) {
   const menu = input?.closest('.combo-wrap')?.querySelector('.combo-menu')
   if (!menu) return
   if (!open) { menu.hidden = true; input.setAttribute('aria-expanded', 'false'); return }
   const query = String(input.value || '').trim().toLowerCase()
+  const tokens = query ? query.split(/\s+/).filter(Boolean) : []
   let visible = 0
   menu.querySelectorAll('.combo-option').forEach(option => {
     const branch = option.dataset.branchOption || ''
-    const match = !query || branch.toLowerCase().includes(query)
+    const lower = branch.toLowerCase()
+    const match = !tokens.length || tokens.every(token => lower.includes(token))
     option.hidden = !match
     option.setAttribute('aria-selected', String(branch === input.value))
     if (match) visible += 1
@@ -284,12 +318,16 @@ function jsonInput(value) {
   return value
 }
 function request(name, input) { return input === undefined ? orca.plugin.request(name) : orca.plugin.request(name, jsonInput(input)) }
-function openExternal(url) {
-  if (!url) return
+function isSafeExternalUrl(url) {
+  if (!url) return false
   try {
     const parsed = new URL(url)
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('unsafe')
-  } catch { toast('已拦截不安全的外部链接'); return }
+    return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password
+  } catch { return false }
+}
+function openExternal(url) {
+  if (!url) return
+  if (!isSafeExternalUrl(url)) { toast('已拦截不安全的外部链接'); return }
   if (!orca.shell) { toast('当前宿主不支持打开外部链接'); return }
   orca.shell.openExternal(url).catch(error => toast(error?.message || '无法打开链接'))
 }
@@ -451,6 +489,7 @@ function captureRenderState() {
     modalTop: modal?.scrollTop || 0,
     activeRegion: regionOf(document.activeElement),
     focus: focusDescriptor(document.activeElement),
+    branchMenuOpen: Boolean(document.querySelector('#build-branch-list:not([hidden])')),
     drafts
   }
 }
@@ -508,7 +547,13 @@ function restoreRenderState(saved, changedRegions) {
   const drawer = app.querySelector('.drawer')
   if (drawer && changedRegions.has('drawer')) drawer.scrollTop = saved.drawerTop
   const modal = app.querySelector('.modal')
-  if (modal && changedRegions.has('modal')) modal.scrollTop = saved.modalTop
+  if (modal && changedRegions.has('modal')) {
+    modal.scrollTop = saved.modalTop
+    if (saved.branchMenuOpen) {
+      const branchInput = modal.querySelector('.combo-wrap [name="buildBranch"]')
+      if (branchInput) syncBranchMenu(branchInput, true)
+    }
+  }
   const focus = saved.focus
   if (!focus) return
   const focusRegion = focus.region || focus.preferRegion
@@ -1203,10 +1248,14 @@ function buildsHtml() {
           <button class="build-detail-link" data-task="${latest.taskId}" data-template="${template.templateId}" aria-label="打开任务 #${latest.taskId} 详情与日志">详情与日志 ›</button>
         </div>`
       : `<div class="build-taskline"><span class="build-task-empty">暂无构建记录</span></div>`
+    const safeTemplateUrl = isSafeExternalUrl(meta.templateUrl) ? meta.templateUrl : ''
+    const templateOpenBtn = safeTemplateUrl
+      ? `<button type="button" class="build-tpl-open" data-open="${attr(safeTemplateUrl)}" data-full-text="打开模板页" aria-label="打开模板页">${icon('external')}</button>`
+      : ''
     return `<article class="build-card${focused ? ' is-focused' : ''}" data-template-id="${template.templateId}">
       <div class="build-head">
         <h3 data-full-text="${attr(template.name)}">${esc(template.name)}</h3>
-        <span class="build-badge">${esc(meta.buildType)}</span>
+        <span class="build-badge">${esc(meta.buildType)}</span>${templateOpenBtn}
         <div class="build-actions">${actions}</div>
       </div>
       ${taskLine}
@@ -1612,7 +1661,6 @@ function buildModalHtml(m) {
   const candidates = m.candidates || []
   const appOptions = candidates.map(app => `<option value="${attr(app.appId)}"${m.appId === app.appId ? ' selected' : ''}>${esc(`${envLabel(app)} · ${app.appName}`)}</option>`).join('')
     + `<option value="__standalone__"${m.appId === '__standalone__' ? ' selected' : ''}>独立模板构建（不绑定应用）</option>`
-  const branchOptions = (m.branches || []).map(branch => `<button type="button" class="combo-option" role="option" data-branch-option="${attr(branch)}" title="${attr(branch)}">${esc(branch)}</button>`).join('')
   return `<div class="modal-backdrop" data-close="modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-stop>
     <h2 id="modal-title">确认开始构建</h2>
     <p>此操作会在 CCloud 创建真实构建任务。</p>
@@ -1620,7 +1668,7 @@ function buildModalHtml(m) {
     <form class="form" data-form="build">
       <label class="field">构建模板<input readonly value="${attr(m.templateName)}"></label>
       <label class="field">绑定应用${selectHtml(appOptions, { name: 'buildAppId' })}</label>
-      <label class="field">构建分支<span class="combo-wrap"><input name="buildBranch" required role="combobox" autocomplete="off" aria-expanded="false" aria-controls="build-branch-list" aria-autocomplete="list" value="${attr(m.branch ?? m.defaultBranch)}" placeholder="输入 Git 分支名…" title="${attr(m.branch ?? m.defaultBranch)}">${icon('chevron')}<div class="combo-menu" id="build-branch-list" role="listbox" hidden>${branchOptions || '<div class="combo-empty">暂无已知分支，可直接输入</div>'}<div class="combo-empty" hidden>无匹配分支，可直接输入</div></div></span></label>
+      <label class="field">构建分支<span class="combo-wrap"><input name="buildBranch" required role="combobox" autocomplete="off" aria-expanded="false" aria-controls="build-branch-list" aria-autocomplete="list" value="${attr(m.branch ?? m.defaultBranch)}" placeholder="输入 Git 分支名…" title="${attr(m.branch ?? m.defaultBranch)}">${icon('chevron')}<div class="combo-menu" id="build-branch-list" role="listbox" hidden>${branchMenuInnerHtml(m.branches)}</div></span></label>
       <div class="branch-default-row"><span>默认分支：${m.defaultBranch ? `<code>${esc(m.defaultBranch)}</code>` : '<span>模板未提供，请手动输入</span>'}</span>${m.defaultBranch ? `<button type="button" class="button build-link" data-build-default-branch="${attr(m.defaultBranch)}">用默认分支</button>` : ''}</div>
       <label class="check-row"><input type="checkbox" name="incremental"${m.incremental ? ' checked' : ''}> 增量构建（--incremental）</label>
       ${m.gitHint?.warning ? `<div class="notice"><b>⚠</b><div><span>${esc(m.gitHint.warning)}</span></div></div>` : ''}
@@ -2067,22 +2115,40 @@ async function pollDeployOnce(key) {
 function openBuildConfirm(templateId) {
   const template = state.snapshot?.buildTemplates?.find(row => row.templateId === templateId)
   if (!template || !state.snapshot?.project?.path) return
+  const projectPath = state.snapshot.project.path
   const detail = state.snapshot?.templateDetails?.[String(templateId)]
   const latest = state.tasks.get(templateId) || detail?.latestBuild || state.snapshot?.localLatestBuilds?.[String(templateId)]
   const defaultBranch = detail?.branch?.trim() || template.branch?.trim() || ''
-  const branches = [...new Set([detail?.branch, template.branch, state.snapshot?.focusedBranch, state.snapshot?.git?.branch, latest?.branch].map(value => String(value || '').trim()).filter(Boolean))]
+  const defaultBranches = [defaultBranch, detail?.branch, template.branch]
+  const headBranches = [state.snapshot?.focusedBranch, state.snapshot?.git?.branch]
+  const latestBranches = [latest?.branch]
+  const branches = mergeBuildBranches({ defaultBranches, headBranches, latestBranches })
   const candidates = buildCandidateApps(template, detail)
+  const modalId = ++buildModalSeq
   state.modal = {
-    kind: 'build', templateId, templateName: template.name, defaultBranch, branches,
+    kind: 'build', modalId, templateId, templateName: template.name, defaultBranch, branches,
     branch: defaultBranch, appId: candidates[0]?.appId || '__standalone__', candidates,
     incremental: Boolean(detail?.enableIncrementalBuild), gitHint: null, error: '', submitting: false
   }
   render()
-  request('hub.checkGitBuildHint', { projectPath: state.snapshot.project.path }).then(hint => {
-    if (!state.modal || state.modal.kind !== 'build' || state.modal.templateId !== templateId) return
+  request('hub.checkGitBuildHint', { projectPath }).then(hint => {
+    if (!state.modal || state.modal.kind !== 'build' || state.modal.modalId !== modalId) return
     if (!hint?.warning) return
     state.modal.gitHint = hint
     render()
+  }).catch(() => {})
+  request('hub.listGitBranches', { projectPath }).then(result => {
+    if (!state.modal || state.modal.kind !== 'build' || state.modal.modalId !== modalId) return
+    const extraBranches = Array.isArray(result?.branches) ? result.branches : []
+    if (!extraBranches.length) return
+    state.modal.branches = mergeBuildBranches({ defaultBranches, headBranches, latestBranches, extraBranches })
+    const menu = document.getElementById('build-branch-list')
+    const input = menu?.closest('.combo-wrap')?.querySelector('[name="buildBranch"]')
+    if (menu) {
+      const wasOpen = !menu.hidden
+      menu.innerHTML = branchMenuInnerHtml(state.modal.branches)
+      if (input) syncBranchMenu(input, wasOpen)
+    }
   }).catch(() => {})
 }
 async function submitBuild(form) {

@@ -79,6 +79,7 @@ import {
   parseGitConfigRemotes,
   parseGitHead,
   parseGitStatusPorcelain,
+  readLocalGitBranches,
   readLocalGitInfo
 } from './git.ts'
 import { buildLocalProjectCatalog, validateAllowedProjectPath } from './projects.ts'
@@ -395,6 +396,134 @@ describe('git.ts — pure fs .git/config, worktree reader & git status hint pars
     )
     assert.equal(remotes.length, 2)
     assert.equal(parseGitHead('0123456789abcdef0123456789abcdef01234567\n'), '0123456')
+  })
+
+  test('readLocalGitBranches reads loose refs, nested names, origin remotes, packed-refs, worktree commonDir, skips origin/HEAD, deduplicates and caps without spawning git', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-git-branches-'))
+    try {
+      const repoDir = path.join(tmp, 'demo-repo')
+      await mkdir(path.join(repoDir, '.git', 'refs', 'heads', 'feat', 'a'), { recursive: true })
+      await mkdir(path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'release'), {
+        recursive: true
+      })
+      await mkdir(path.join(repoDir, '.git', 'refs', 'remotes', 'upstream'), { recursive: true })
+      await writeFile(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      await writeFile(path.join(repoDir, '.git', 'refs', 'heads', 'main'), '1111111\n')
+      await writeFile(path.join(repoDir, '.git', 'refs', 'heads', 'main.lock'), '1111111\n')
+      await writeFile(path.join(repoDir, '.git', 'refs', 'heads', 'feat', 'a', 'b'), '2222222\n')
+      await writeFile(
+        path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'HEAD'),
+        'ref: refs/remotes/origin/main\n'
+      )
+      await writeFile(path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'main'), '1111111\n')
+      await writeFile(
+        path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'release', 'v1.2'),
+        '3333333\n'
+      )
+      await writeFile(
+        path.join(repoDir, '.git', 'refs', 'remotes', 'upstream', 'ignored-upstream'),
+        '4444444\n'
+      )
+      await writeFile(
+        path.join(repoDir, '.git', 'packed-refs'),
+        [
+          '# pack-refs with: peeled fully-peeled sorted',
+          '1111111111111111111111111111111111111111 refs/heads/main',
+          '5555555555555555555555555555555555555555 refs/heads/packed/local',
+          '6666666666666666666666666666666666666666 refs/remotes/origin/HEAD',
+          '7777777777777777777777777777777777777777 refs/remotes/origin/packed/remote',
+          '8888888888888888888888888888888888888888 refs/tags/v0.1.0',
+          '^9999999999999999999999999999999999999999'
+        ].join('\n') + '\n'
+      )
+
+      let spawnCount = 0
+      const noSpawnRunner = async () => {
+        spawnCount += 1
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, aborted: false }
+      }
+
+      const branches = await readLocalGitBranches(repoDir, { execFileRunner: noSpawnRunner })
+      assert.equal(spawnCount, 0)
+      assert.deepEqual(branches, [
+        'feat/a/b',
+        'main',
+        'packed/local',
+        'release/v1.2',
+        'packed/remote'
+      ])
+
+      // Linked worktree resolves branches from shared commonDir
+      const wtMetaDir = path.join(repoDir, '.git', 'worktrees', 'wt-branches')
+      const wtDir = path.join(tmp, 'demo-repo-wt')
+      await mkdir(wtMetaDir, { recursive: true })
+      await mkdir(wtDir, { recursive: true })
+      await writeFile(path.join(wtMetaDir, 'HEAD'), 'ref: refs/heads/feat/a/b\n')
+      await writeFile(path.join(wtMetaDir, 'commondir'), '../..\n')
+      await writeFile(path.join(wtDir, '.git'), `gitdir: ${wtMetaDir}\n`)
+
+      const wtBranches = await readLocalGitBranches(wtDir, { execFileRunner: noSpawnRunner })
+      assert.equal(spawnCount, 0)
+      assert.deepEqual(wtBranches, branches)
+
+      // Respects maxBranches cap
+      const capped = await readLocalGitBranches(repoDir, {
+        maxBranches: 3,
+        execFileRunner: noSpawnRunner
+      })
+      assert.equal(capped.length, 3)
+      assert.deepEqual(capped, ['feat/a/b', 'main', 'packed/local'])
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('readLocalGitBranches falls back to read-only git for-each-ref only when pure-fs yields empty and swallows errors', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'ccloud-hub-git-reftable-'))
+    try {
+      const repoDir = path.join(tmp, 'reftable-repo')
+      await mkdir(path.join(repoDir, '.git', 'reftable'), { recursive: true })
+      await writeFile(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/.invalid\n')
+
+      const calls: Array<{ file: string; args: readonly string[] }> = []
+      const fallbackBranches = await readLocalGitBranches(repoDir, {
+        execFileRunner: async (file, args) => {
+          calls.push({ file, args })
+          return {
+            stdout: [
+              'refs/heads/main',
+              'refs/heads/feat/reftable/one',
+              'refs/remotes/origin/HEAD',
+              'refs/remotes/origin/main',
+              'refs/remotes/origin/release/v2'
+            ].join('\n'),
+            stderr: '',
+            exitCode: 0,
+            timedOut: false,
+            aborted: false
+          }
+        }
+      })
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].file, 'git')
+      assert.deepEqual(calls[0].args, [
+        'for-each-ref',
+        '--format=%(refname)',
+        'refs/heads',
+        'refs/remotes/origin'
+      ])
+      assert.deepEqual(fallbackBranches, ['main', 'feat/reftable/one', 'release/v2'])
+
+      // Swallows fallback failure cleanly
+      const failed = await readLocalGitBranches(repoDir, {
+        execFileRunner: async () => {
+          throw new Error('git unavailable')
+        }
+      })
+      assert.deepEqual(failed, [])
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
   })
 })
 

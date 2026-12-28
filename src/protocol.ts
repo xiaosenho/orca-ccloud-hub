@@ -330,6 +330,14 @@ export type CheckGitBuildHintInput = {
   projectPath: string
 }
 
+export type ListGitBranchesInput = {
+  projectPath: string
+}
+
+export type ListGitBranchesResult = {
+  branches: string[]
+}
+
 export type TriggerBuildInput = {
   projectPath: string
   templateId: number
@@ -940,6 +948,7 @@ declare module 'orca' {
       output: SearchBuildTemplatesResult
     }
     'hub.checkGitBuildHint': { input: CheckGitBuildHintInput; output: GitBuildHint }
+    'hub.listGitBranches': { input: ListGitBranchesInput; output: ListGitBranchesResult }
     'hub.triggerBuild': { input: TriggerBuildInput; output: TriggerBuildResult }
     'hub.getBuildStatus': { input: GetBuildStatusInput; output: GetBuildStatusResult }
     'hub.getBuildLog': { input: GetBuildLogInput; output: GetBuildLogResult }

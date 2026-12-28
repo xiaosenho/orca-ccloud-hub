@@ -606,11 +606,27 @@ buildTemplates:
     assert.equal(searchRes.templates[0]?.templateId, 14562)
     assert.equal(await readFile(path.join(repoDir, '.ccloud.yml'), 'utf8'), initialYaml)
 
-    // 3. Git build hint warning
+    // 3. Git build hint warning + on-demand branch list RPC (with path allowlist)
     const gitHint = await worker.request('hub.checkGitBuildHint', { projectPath: repoDir })
     assert.equal(gitHint.dirtyCount, 1)
     assert.equal(gitHint.aheadCount, 1)
     assert.ok(gitHint.warning)
+
+    await mkdir(path.join(repoDir, '.git', 'refs', 'heads', 'feat'), { recursive: true })
+    await mkdir(path.join(repoDir, '.git', 'refs', 'remotes', 'origin'), { recursive: true })
+    await writeFile(path.join(repoDir, '.git', 'refs', 'heads', 'main'), '1111111\n')
+    await writeFile(path.join(repoDir, '.git', 'refs', 'heads', 'feat', 'ui'), '2222222\n')
+    await writeFile(
+      path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'HEAD'),
+      'ref: refs/remotes/origin/main\n'
+    )
+    await writeFile(path.join(repoDir, '.git', 'refs', 'remotes', 'origin', 'release'), '3333333\n')
+    const branchList = await worker.request('hub.listGitBranches', { projectPath: repoDir })
+    assert.deepEqual(branchList.branches, ['feat/ui', 'main', 'release'])
+    await assert.rejects(
+      () => worker.request('hub.listGitBranches', { projectPath: path.join(tmp, 'not-allowed') }),
+      /拒绝访问/
+    )
 
     // 4. App-bound triggerBuild with --incremental
     const appBuild = await worker.request('hub.triggerBuild', {

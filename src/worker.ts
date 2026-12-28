@@ -90,7 +90,7 @@ import {
   type CCloudYamlResource
 } from './ccloud-yml.ts'
 import { defaultClipboardWriter, type ClipboardWriter } from './clipboard.ts'
-import { checkLocalGitBuildHint, readLocalGitInfo } from './git.ts'
+import { checkLocalGitBuildHint, readLocalGitBranches, readLocalGitInfo } from './git.ts'
 import {
   fetchLocalProjectCatalog,
   validateAllowedProjectPath,
@@ -1307,6 +1307,16 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDependencies =
         execFileRunner,
         signal: ctx.signal
       })
+    }),
+
+    orca.panels.handle('hub.listGitBranches', async (input, ctx) => {
+      const { catalog } = await fetchLocalProjectCatalog(orca, realpathFn)
+      const canonical = await validateAllowedProjectPath(input.projectPath, catalog, realpathFn)
+      const branches = await readLocalGitBranches(canonical, {
+        execFileRunner,
+        signal: ctx.signal
+      })
+      return { branches }
     }),
 
     orca.panels.handle('hub.triggerBuild', async (input, ctx) => {

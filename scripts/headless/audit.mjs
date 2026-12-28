@@ -285,7 +285,63 @@ async function runTypographyChecks(tag, width, dark) {
   await click('.drawer [data-close="drawer"]'); await wait(90)
   await click('[data-tab="builds"]'); await wait(460)
   await checkMeasure(`typo1.5 builds ${tag}`)
+  const headIdle15 = await evalJs(`(() => {
+    const cards = [...document.querySelectorAll('.build-card')].filter(c => c.querySelector('[data-build]'))
+    return cards.map(c => {
+      const head = c.querySelector('.build-head')
+      const hr = head.getBoundingClientRect()
+      const h3 = head.querySelector('h3')?.getBoundingClientRect()
+      const badge = head.querySelector('.build-badge')?.getBoundingClientRect()
+      const tplBtn = head.querySelector('.build-tpl-open')?.getBoundingClientRect()
+      const actions = head.querySelector('.build-actions')?.getBoundingClientRect()
+      return {
+        id: c.dataset.templateId,
+        headOverflow: head.scrollWidth > head.clientWidth + 1,
+        cardOverflow: c.scrollWidth > c.clientWidth + 1,
+        singleLine: hr.height <= 42,
+        tplBtnSize: tplBtn ? { w: Math.round(tplBtn.width), h: Math.round(tplBtn.height), inside: tplBtn.right <= hr.right + 1 } : null,
+        actionsInside: actions ? actions.right <= hr.right + 1 : false,
+        h3Inside: h3 ? h3.width >= 12 : false,
+        badgeSingleLine: badge ? badge.height <= 34 : false
+      }
+    })
+  })()`)
+  check(headIdle15.length >= 3 && headIdle15.every(r => !r.headOverflow && !r.cardOverflow && r.singleLine && r.actionsInside && r.h3Inside && r.badgeSingleLine && (!r.tplBtnSize || (r.tplBtnSize.w === 20 && r.tplBtnSize.h === 20 && r.tplBtnSize.inside))), `typo1.5 builds idle head layout ${tag}`, headIdle15)
   await capture(`typo-scale15-builds-${tag}`)
+  // Also verify 1.5x running build card + super-long template name has zero horizontal overflow
+  const hasRunning15 = await evalJs(`Boolean(document.querySelector('.build-card .build-cancel-button'))`)
+  if (!hasRunning15) {
+    await click('.build-card [data-build]'); await wait(160)
+    await evalJs(`document.querySelector('.modal form[data-form="build"]').requestSubmit(); true`); await wait(300)
+    await click('.drawer [data-close="drawer"]'); await wait(120)
+  }
+  await evalJs(`(() => {
+    const runningCard = [...document.querySelectorAll('.build-card')].find(c => c.querySelector('.build-cancel-button'))
+    const h3 = runningCard?.querySelector('h3')
+    if (h3) h3.textContent = 'super-long-enterprise-build-template-name-for-narrow-15x-overflow-check-2026'
+    return true
+  })()`)
+  await checkMeasure(`typo1.5 builds running ${tag}`)
+  const headRun15 = await evalJs(`(() => {
+    const c = [...document.querySelectorAll('.build-card')].find(card => card.querySelector('.build-cancel-button'))
+    const head = c?.querySelector('.build-head')
+    if (!c || !head) return null
+    const hr = head.getBoundingClientRect()
+    const tplBtn = head.querySelector('.build-tpl-open')?.getBoundingClientRect()
+    const actions = head.querySelector('.build-actions')?.getBoundingClientRect()
+    const startBtn = head.querySelector('.build-start-button')?.getBoundingClientRect()
+    const cancelBtn = head.querySelector('.build-cancel-button')?.getBoundingClientRect()
+    return {
+      headOverflow: head.scrollWidth > head.clientWidth + 1,
+      cardOverflow: c.scrollWidth > c.clientWidth + 1,
+      singleLine: hr.height <= 42,
+      tplBtnOk: Boolean(tplBtn && Math.round(tplBtn.width) === 20 && Math.round(tplBtn.height) === 20 && tplBtn.right <= hr.right + 1),
+      actionsInside: Boolean(actions && actions.right <= hr.right + 1),
+      buttonsSingleLine: Boolean(startBtn && cancelBtn && startBtn.height <= 36 && cancelBtn.height <= 36)
+    }
+  })()`)
+  check(Boolean(headRun15 && !headRun15.headOverflow && !headRun15.cardOverflow && headRun15.singleLine && headRun15.tplBtnOk && headRun15.actionsInside && headRun15.buttonsSingleLine), `typo1.5 builds running long-name head layout ${tag}`, headRun15)
+  await capture(`typo-scale15-builds-running-${tag}`)
   await evalJs(`window.__setTypography({ cssFontFamily: '', fontSize: 13 }); true`); await wait(130)
   const reset = await evalJs(`(() => { const probe = document.createElement('pre'); probe.className = 'log'; document.body.appendChild(probe); const o = { scale: getComputedStyle(document.documentElement).getPropertyValue('--hub-font-scale').trim(), inlineMono: document.documentElement.style.getPropertyValue('--hub-mono'), bodySize: parseFloat(getComputedStyle(document.body).fontSize), logFont: getComputedStyle(probe).fontFamily }; probe.remove(); o.cssMono = getComputedStyle(document.documentElement).getPropertyValue('--hub-mono').trim(); return o })()`)
   check(reset.scale === '1' && reset.inlineMono === '' && Math.abs(reset.bodySize - 13) < 0.05 && !/EditorMonoTest/.test(reset.logFont) && reset.cssMono.includes('ui-monospace'), `typography resets ${tag}`, reset)
@@ -503,6 +559,139 @@ async function runLightExtras() {
   const afterClose = await evalJs(`({ show: document.getElementById('toast').classList.contains('show') })`)
   check(!afterClose.show, 'toast hidden on drawer close', afterClose)
 }
+async function runBuildModalAndTplBtnChecks(tag) {
+  await click('[data-tab="builds"]'); await wait(260)
+  // 1. Verify .build-tpl-open button rendering, URL opening & #hub-tooltip
+  const tplBtns = await evalJs(`(() => {
+    const cards = [...document.querySelectorAll('.build-card')]
+    return cards.map(c => {
+      const head = c.querySelector('.build-head')
+      const badge = head?.querySelector('.build-badge')
+      const btn = head?.querySelector('.build-tpl-open')
+      const br = btn?.getBoundingClientRect()
+      const svg = btn?.querySelector('svg.ui-icon')
+      const sr = svg?.getBoundingClientRect()
+      return {
+        id: c.dataset.templateId,
+        present: Boolean(btn),
+        rightAfterBadge: Boolean(badge && btn && badge.nextElementSibling === btn),
+        openUrl: btn?.dataset.open || '',
+        fullText: btn?.getAttribute('data-full-text') || '',
+        ariaLabel: btn?.getAttribute('aria-label') || '',
+        titleAttr: btn?.getAttribute('title'),
+        w: br ? Math.round(br.width) : 0,
+        h: br ? Math.round(br.height) : 0,
+        svgW: sr ? Math.round(sr.width) : 0,
+        svgH: sr ? Math.round(sr.height) : 0
+      }
+    })
+  })()`)
+  check(
+    tplBtns.length >= 4 &&
+      tplBtns.slice(0, 4).every(b =>
+        b.present && b.rightAfterBadge && b.openUrl.includes('/coop/build-template/detail/edit/') &&
+        b.fullText === '打开模板页' && b.ariaLabel === '打开模板页' && b.titleAttr === null &&
+        b.w === 20 && b.h === 20 && b.svgW === 12 && b.svgH === 12
+      ),
+    `build card .build-tpl-open rendered ${tag}`,
+    tplBtns
+  )
+  await evalJs(`window.__openedExternal = []; document.querySelector('.build-card .build-tpl-open').click(); true`)
+  await wait(80)
+  const opened = await evalJs(`({ opened: window.__openedExternal.slice(), expected: document.querySelector('.build-card .build-tpl-open')?.dataset.open || '' })`)
+  check(opened.opened.length === 1 && opened.opened[0] === opened.expected && opened.expected.includes('/coop/build-template/detail/edit/'), `build card .build-tpl-open opens templateUrl ${tag}`, opened)
+  await checkSelectorTooltip('.build-card .build-tpl-open', tag, 'build-tpl-open')
+
+  // 2. Verify async branch loading: non-disruptive merge while typing + priority order + fuzzy filter
+  await evalJs(`window.__gitBranchesDefer = true; window.__gitBranchesQueue = []; window.__gitBranchesFail = false; true`)
+  await click('.build-card [data-build]'); await wait(120)
+  const beforeMerge = await evalJs(`(() => {
+    const input = document.querySelector('.modal [name="buildBranch"]')
+    input.focus()
+    input.click()
+    input.value = 'search-target'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    return {
+      value: input.value,
+      focused: document.activeElement === input,
+      menuOpen: !document.getElementById('build-branch-list')?.hidden,
+      visibleBefore: [...document.querySelectorAll('.modal .combo-option')].filter(o => !o.hidden).length,
+      queueLen: window.__gitBranchesQueue.length
+    }
+  })()`)
+  check(beforeMerge.value === 'search-target' && beforeMerge.focused && beforeMerge.menuOpen && beforeMerge.visibleBefore === 0 && beforeMerge.queueLen === 1, `build modal async branches pending preserves typing ${tag}`, beforeMerge)
+  await evalJs(`(() => {
+    const req = window.__gitBranchesQueue.shift()
+    req?.resolve({ branches: ['zeta/last', 'release', 'hotfix/999', 'feat/branch-search-target', 'feat/a/b', 'fat', 'dev', 'develop', 'master', 'main'] })
+    return true
+  })()`)
+  await wait(100)
+  const afterMerge = await evalJs(`(() => {
+    const input = document.querySelector('.modal [name="buildBranch"]')
+    const allOpts = [...document.querySelectorAll('.modal .combo-option')].map(o => o.dataset.branchOption)
+    const visibleOpts = [...document.querySelectorAll('.modal .combo-option')].filter(o => !o.hidden).map(o => o.dataset.branchOption)
+    return {
+      value: input.value,
+      focused: document.activeElement === input,
+      menuOpen: !document.getElementById('build-branch-list')?.hidden,
+      allOpts,
+      visibleOpts
+    }
+  })()`)
+  check(
+    afterMerge.value === 'search-target' &&
+      afterMerge.focused &&
+      afterMerge.menuOpen &&
+      afterMerge.visibleOpts.length === 1 &&
+      afterMerge.visibleOpts[0] === 'feat/branch-search-target' &&
+      afterMerge.allOpts.indexOf('main') < afterMerge.allOpts.indexOf('master') &&
+      afterMerge.allOpts.indexOf('master') < afterMerge.allOpts.indexOf('develop') &&
+      afterMerge.allOpts.indexOf('develop') < afterMerge.allOpts.indexOf('dev') &&
+      afterMerge.allOpts.indexOf('dev') < afterMerge.allOpts.indexOf('fat') &&
+      afterMerge.allOpts.indexOf('fat') < afterMerge.allOpts.indexOf('release') &&
+      afterMerge.allOpts.indexOf('release') < afterMerge.allOpts.indexOf('feat/a/b') &&
+      afterMerge.allOpts.indexOf('feat/a/b') < afterMerge.allOpts.indexOf('zeta/last'),
+    `build modal async branches merge, sort, fuzzy filter without overwriting input ${tag}`,
+    afterMerge
+  )
+  await click('.modal [data-close="modal"]'); await wait(80)
+
+  // 3. Verify focus is not stolen when another control is focused, AND stale response is discarded across modal switch
+  await evalJs(`window.__gitBranchesDefer = true; window.__gitBranchesQueue = []; true`)
+  await click('.build-card:nth-of-type(1) [data-build]'); await wait(100)
+  await click('.modal [data-close="modal"]'); await wait(80)
+  await click('.build-card:nth-of-type(2) [data-build]'); await wait(100)
+  const staleCheck = await evalJs(`(() => {
+    const cb = document.querySelector('.modal [name="incremental"]')
+    cb?.focus()
+    const staleReq = window.__gitBranchesQueue.shift()
+    const freshReq = window.__gitBranchesQueue.shift()
+    staleReq?.resolve({ branches: ['stale/must-be-ignored'] })
+    freshReq?.resolve({ branches: ['fresh/valid-branch', 'main'] })
+    return true
+  })()`)
+  await wait(100)
+  const raceResult = await evalJs(`(() => {
+    const opts = [...document.querySelectorAll('.modal .combo-option')].map(o => o.dataset.branchOption)
+    return {
+      hasStale: opts.includes('stale/must-be-ignored'),
+      hasFresh: opts.includes('fresh/valid-branch'),
+      focusStillIncremental: document.activeElement?.name === 'incremental',
+      opts
+    }
+  })()`)
+  check(staleCheck && !raceResult.hasStale && raceResult.hasFresh && raceResult.focusStillIncremental, `build modal ignores stale branch response and does not steal focus ${tag}`, raceResult)
+  await click('.modal [data-close="modal"]'); await wait(80)
+
+  // 4. Verify failure fallback retains seed candidates silently without error banner
+  await evalJs(`window.__gitBranchesDefer = false; window.__gitBranchesFail = true; true`)
+  await click('.build-card [data-build]'); await wait(140)
+  const failFallback = await evalJs(`({ open: Boolean(document.querySelector('.modal')), errorBanner: Boolean(document.querySelector('.modal .notice.error')), opts: document.querySelectorAll('.modal .combo-option').length })`)
+  check(failFallback.open && !failFallback.errorBanner && failFallback.opts >= 1, `build modal silent fallback on branch list error ${tag}`, failFallback)
+  await click('.modal [data-close="modal"]'); await wait(80)
+  await evalJs(`window.__gitBranchesFail = false; window.__gitBranchesDefer = false; true`)
+}
+
 async function runQuick() {
   consoleErrors = []
   await load(360, 820, false)
@@ -540,6 +729,17 @@ async function runQuick() {
   await runPushSuccessFlow()
   await runRuntimeRetryFlow()
   await runLightExtras()
+  await load(300, 820, false)
+  await runBuildModalAndTplBtnChecks('quick-300')
+  await load(300, 820, true)
+  await runTypographyChecks('quick-dark-300', 300, true)
+  // Unsafe or missing templateUrl must NOT render .build-tpl-open
+  await evalJs(`window.__extraBuildTemplates = [{ templateId: 99901, name: 'unsafe-url-tpl', templateUrl: 'javascript:alert(1)', buildName: 'NodeBuild', artifactKind: 'image' }, { templateId: 99902, name: 'no-url-tpl', templateUrl: null, buildName: 'NodeBuild', artifactKind: 'image' }]; true`)
+  await click('[data-action="refresh"]'); await wait(260)
+  await click('[data-tab="builds"]'); await wait(200)
+  const unsafeTplCheck = await evalJs(`({ unsafeBtn: Boolean(document.querySelector('[data-template-id="99901"] .build-tpl-open')), missingBtn: Boolean(document.querySelector('[data-template-id="99902"] .build-tpl-open')), safeBtn: Boolean(document.querySelector('[data-template-id="9004"] .build-tpl-open')) })`)
+  check(!unsafeTplCheck.unsafeBtn && !unsafeTplCheck.missingBtn && unsafeTplCheck.safeBtn, 'build card skips .build-tpl-open for unsafe or missing templateUrl', unsafeTplCheck)
+  await evalJs(`window.__extraBuildTemplates = []; true`)
 }
 
 if (quick) {
@@ -844,6 +1044,7 @@ for (const dark of [false, true]) {
     const search = await evalJs(`({ cards: document.querySelectorAll('.build-card').length, extra: Boolean(document.querySelector('[data-template-id="9999"]')), lastSearch: window.__lastTemplateSearch, loadReq: window.__requests.filter(r => r.name === 'hub.loadBuildTemplates').slice(-1)[0]?.input, toast: document.getElementById('toast')?.textContent, err: document.querySelector('.remote-error')?.textContent })`)
     check(search.cards === 5 && search.extra && search.lastSearch?.keyword === 'core' && (search.loadReq?.extraTemplateIds || []).includes(9999) && !search.err, `template search merge ${tag}`, search)
     if (tag === 'light-360') await capture(`builds-search-${tag}`)
+    await runBuildModalAndTplBtnChecks(tag)
     await click('.build-card [data-build]'); await wait(160)
     const modal = await evalJs(`({ open: Boolean(document.querySelector('.modal')), branch: document.querySelector('.modal [name="buildBranch"]')?.value, defaultText: document.querySelector('.modal .branch-default-row')?.textContent?.trim(), defaultBtn: document.querySelector('.modal [data-build-default-branch]')?.dataset.buildDefaultBranch, title: document.querySelector('.modal h2')?.textContent, options: document.querySelector('.modal [name="buildAppId"]')?.options?.length, listOptions: document.querySelectorAll('.modal .combo-option').length, incremental: document.querySelector('.modal [name="incremental"]')?.checked, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
     check(modal.open && modal.branch === 'test' && modal.defaultBtn === 'test' && modal.defaultText?.includes('test') && modal.options >= 1 && modal.listOptions >= 1 && modal.focused, `build modal default branch ${tag}`, modal)
@@ -979,6 +1180,13 @@ for (const dark of [false, true]) {
 
 // Additional light-360 flows
 await runLightExtras()
+await load(360, 820, false)
+await evalJs(`window.__extraBuildTemplates = [{ templateId: 99901, name: 'unsafe-url-tpl', templateUrl: 'javascript:alert(1)', buildName: 'NodeBuild', artifactKind: 'image' }, { templateId: 99902, name: 'no-url-tpl', templateUrl: null, buildName: 'NodeBuild', artifactKind: 'image' }]; true`)
+await click('[data-action="refresh"]'); await wait(260)
+await click('[data-tab="builds"]'); await wait(200)
+const unsafeTplFull = await evalJs(`({ unsafeBtn: Boolean(document.querySelector('[data-template-id="99901"] .build-tpl-open')), missingBtn: Boolean(document.querySelector('[data-template-id="99902"] .build-tpl-open')), safeBtn: Boolean(document.querySelector('[data-template-id="9004"] .build-tpl-open')) })`)
+check(!unsafeTplFull.unsafeBtn && !unsafeTplFull.missingBtn && unsafeTplFull.safeBtn, 'build card skips .build-tpl-open for unsafe or missing templateUrl', unsafeTplFull)
+await evalJs(`window.__extraBuildTemplates = []; true`)
 await runRuntimeRetryFlow()
 await runUnsupportedDebugFlow()
 await runMultiProFlow()

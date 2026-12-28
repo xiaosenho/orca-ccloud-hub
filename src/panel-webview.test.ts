@@ -365,6 +365,42 @@ describe('HTML Webview shell (static gates)', () => {
     assert.match(css, /\.tab \{[^}]*white-space:\s*nowrap;/s)
     assert.match(css, /\.tab \{[^}]*padding:\s*4px 8px;/s)
   })
+
+  test('loads full git branches on demand in build modal and renders build-card template link button', () => {
+    // On-demand git branches merge, priority sorting, race protection, non-disruptive menu refresh
+    assert.match(js, /const COMMON_TRUNK_BRANCHES = \['main', 'master', 'develop', 'dev', 'fat', 'test', 'release'\]/)
+    assert.match(js, /function mergeBuildBranches\(/)
+    assert.match(js, /function branchMenuInnerHtml\(/)
+    assert.match(js, /request\('hub\.listGitBranches', \{ projectPath \}\)/)
+    assert.match(js, /state\.modal\.modalId !== modalId/)
+    assert.match(js, /const wasOpen = !menu\.hidden/)
+    assert.match(js, /menu\.innerHTML = branchMenuInnerHtml\(state\.modal\.branches\)/)
+    assert.match(js, /if \(input\) syncBranchMenu\(input, wasOpen\)/)
+    assert.match(js, /branchMenuOpen:\s*Boolean\(document\.querySelector\('#build-branch-list:not\(\[hidden\]\)'\)\)/)
+
+    // External icon & build card .build-tpl-open button with URL safety check and #hub-tooltip (no native title)
+    assert.match(js, /external:\s*'<path /)
+    assert.match(js, /function isSafeExternalUrl\(url\)/)
+    assert.match(
+      js,
+      /<button type="button" class="build-tpl-open" data-open="\$\{attr\(safeTemplateUrl\)\}" data-full-text="打开模板页" aria-label="打开模板页">\$\{icon\('external'\)\}<\/button>/
+    )
+    assert.doesNotMatch(js, /class="build-tpl-open"[^>]*\btitle=/)
+    assert.match(js, /'\.build-card h3', '\.build-tpl-open'/)
+
+    // CSS ghost icon button using only --orca-* tokens
+    const tplBtnCss = css.match(/\.build-tpl-open\s*\{([\s\S]*?)\n\}/)?.[1] ?? ''
+    assert.match(tplBtnCss, /width:\s*20px;/)
+    assert.match(tplBtnCss, /height:\s*20px;/)
+    assert.match(tplBtnCss, /flex:\s*0 0 20px;/)
+    assert.match(tplBtnCss, /border:\s*0;/)
+    assert.match(tplBtnCss, /background:\s*transparent;/)
+    assert.match(tplBtnCss, /color:\s*var\(--orca-muted-foreground\);/)
+    assert.doesNotMatch(tplBtnCss, /#[0-9a-f]{3,6}/i)
+    assert.match(css, /\.build-tpl-open \.ui-icon\s*\{\s*width:\s*12px;\s*height:\s*12px;\s*\}/)
+    assert.match(css, /\.build-tpl-open:hover:not\(:disabled\)\s*\{[^}]*var\(--orca-accent\)[^}]*var\(--orca-foreground\)/)
+    assert.match(css, /\.build-tpl-open:focus-visible\s*\{[^}]*var\(--orca-ring,\s*var\(--orca-primary\)\)/)
+  })
 })
 
 describe('HTML Webview behavior (headless Chrome)', () => {

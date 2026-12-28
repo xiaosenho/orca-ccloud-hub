@@ -306,6 +306,15 @@ a { color: var(--orca-primary); }
   border-radius: 999px; background: color-mix(in srgb, var(--orca-primary) 12%, transparent); color: var(--orca-primary);
   font-size: calc(10px * var(--hub-font-scale)); font-weight: 650; line-height: 1.6; white-space: nowrap;
 }
+.build-tpl-open {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; flex: 0 0 20px; padding: 0; border: 0;
+  border-radius: calc(var(--orca-radius) - 2px); background: transparent;
+  color: var(--orca-muted-foreground);
+}
+.build-tpl-open .ui-icon { width: 12px; height: 12px; }
+.build-tpl-open:hover:not(:disabled) { background: var(--orca-accent); color: var(--orca-foreground); }
+.build-tpl-open:focus-visible { outline: 2px solid var(--orca-ring, var(--orca-primary)); outline-offset: 1px; background: var(--orca-accent); color: var(--orca-foreground); }
 .build-actions { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .build-start-button { min-height: 22px; padding: 2px 7px; font-size: calc(11px * var(--hub-font-scale)); font-weight: 650; }
 .build-start-button.is-running { opacity: .82; }
@@ -418,6 +427,11 @@ a { color: var(--orca-primary); }
   .button { padding-inline: 7px; }
   .hero-button { padding-inline: 5px; font-size: calc(11px * var(--hub-font-scale)); }
   .tab { gap: 4px; padding-inline: 4px; }
+  .build-card { padding: 6px 7px; }
+  .build-head { gap: 4px; }
+  .build-actions { gap: 3px; }
+  .build-start-button { padding: 2px 6px; }
+  .build-cancel-button { padding: 2px 5px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }

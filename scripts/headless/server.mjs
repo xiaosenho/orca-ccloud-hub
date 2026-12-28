@@ -142,7 +142,11 @@ window.orca = {
         const project = input?.mode === 'manual' && input.path
           ? { ...snapshot.project, path: input.path, name: String(input.path).split('/').filter(Boolean).pop() || 'manual-project' }
           : snapshot.project;
-        return Promise.resolve({ ...snapshot, project, apps: [...snapshot.apps, ...(window.__extraApps || [])], details: { ...snapshot.details, ...(window.__extraDetails || {}) } });
+        const baseTemplates = (snapshot.buildTemplates || []).map(row => {
+          const patch = window.__templateOverrides?.[String(row.templateId)];
+          return patch ? { ...row, ...patch } : row;
+        });
+        return Promise.resolve({ ...snapshot, project, apps: [...snapshot.apps, ...(window.__extraApps || [])], buildTemplates: [...baseTemplates, ...(window.__extraBuildTemplates || [])], details: { ...snapshot.details, ...(window.__extraDetails || {}) } });
       }
       if (name === 'hub.checkEnvironment') return Promise.resolve({ state: 'ready', version: '1.2.3', message: '' });
       if (name === 'hub.initCcloudConfig') return Promise.resolve({ ok:true, message:'已初始化 .ccloud.yml' });
@@ -217,6 +221,15 @@ window.orca = {
         return Promise.resolve({ ok:true, task:{ taskId: input.taskId ?? 3036924, templateId: input.templateId ?? null, kind:'build', stateDesc:'构建中', phase:'running', terminal:false, image:{ imageName:'registry.example/demo-service', imageTag:'20261228.1', fullImageRef:'registry.example/demo-service:20261228.1' }, error:'' } });
       }
       if (name === 'hub.checkGitBuildHint') return Promise.resolve({ branch:'feat/demo-feature', dirtyCount:0, aheadCount:0, warning:null });
+      if (name === 'hub.listGitBranches') {
+        if (window.__gitBranchesFail) return Promise.reject(new Error('mock git branches failure'));
+        if (window.__gitBranchesDefer) {
+          return new Promise((resolve, reject) => {
+            window.__gitBranchesQueue.push({ resolve, reject, input });
+          });
+        }
+        return Promise.resolve({ branches: [...window.__gitBranches] });
+      }
       if (name === 'hub.triggerBuild') {
         window.__lastTrigger = input;
         const task = { taskId:3036925, kind:'build', templateId:input.templateId, appId:input.appId, branch:input.branch, stateDesc:'排队中', phase:'pending', terminal:false, error:'' };
@@ -239,7 +252,7 @@ window.orca = {
       return Promise.resolve({ ok:true });
     }
   },
-  shell: { openExternal: () => Promise.resolve() },
+  shell: { openExternal: (url) => { window.__openedExternal.push(url); return Promise.resolve() } },
   storage: {
     get(key) { const map = window.__storageRead(); return Promise.resolve(Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null) },
     set(key, value) { const map = window.__storageRead(); map[key] = value; localStorage.setItem('__orca_storage_mock__', JSON.stringify(map)); return Promise.resolve() },
@@ -272,6 +285,13 @@ window.__hangCalls = 0;
 window.__triggerBuildImage = false;
 window.__extraApps = [];
 window.__extraDetails = {};
+window.__extraBuildTemplates = [];
+window.__templateOverrides = {};
+window.__openedExternal = [];
+window.__gitBranches = ['zeta/last', 'release', 'hotfix/999', 'feat/branch-search-target', 'feat/a/b', 'fat', 'dev', 'develop', 'master', 'main'];
+window.__gitBranchesFail = false;
+window.__gitBranchesDefer = false;
+window.__gitBranchesQueue = [];
 window.__setTemplateImage = (templateId, image) => {
   const id = String(templateId);
   const td = snapshot.templateDetails?.[id];
