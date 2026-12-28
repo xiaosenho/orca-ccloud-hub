@@ -5,7 +5,7 @@ const app = document.getElementById('app')
 const state = {
   loading: true, refreshing: false, projects: [], selected: AUTO, snapshot: null, cli: null,
   tab: 'services', env: 'all', search: '', expanded: '', activeEnv: {}, menu: '', drawer: null, modal: null,
-  runtime: new Map(), routes: new Map(), debug: new Map(), tasks: new Map(), buildLogs: new Map(), buildLogPending: new Set(), requestToken: '',
+  runtime: new Map(), routes: new Map(), debug: new Map(), tasks: new Map(), buildLogs: new Map(), buildLogPending: new Set(), buildLogOpen: new Set(), requestToken: '',
   workspace: { workspaceId: null, branch: null, displayName: null }, error: '', settings: readStore()
 }
 
@@ -292,6 +292,7 @@ function queueBuildLogPreviews() {
   if (state.tab !== 'builds' || state.loading || !state.snapshot) return
   if (!state.buildLogs) state.buildLogs = new Map()
   if (!state.buildLogPending) state.buildLogPending = new Set()
+  if (!state.buildLogOpen) state.buildLogOpen = new Set()
   const templates = state.snapshot.buildTemplates || []
   for (const template of templates) {
     const detail = state.snapshot.templateDetails?.[String(template.templateId)]
@@ -299,6 +300,7 @@ function queueBuildLogPreviews() {
     const taskId = latest?.taskId
     if (!taskId) continue
     const key = String(taskId)
+    if (!state.buildLogOpen.has(key)) continue
     if (state.buildLogs.has(key) || state.buildLogPending.has(key)) continue
     state.buildLogPending.add(key)
     request('hub.getBuildLog', { taskId, position: 0 }).then(result => {
@@ -309,6 +311,13 @@ function queueBuildLogPreviews() {
       state.buildLogs.set(key, { error: error?.message || String(error) })
     }).finally(() => { if (state.tab === 'builds') render() })
   }
+}
+function toggleBuildLog(taskId) {
+  const key = String(taskId)
+  if (!state.buildLogOpen) state.buildLogOpen = new Set()
+  if (state.buildLogOpen.has(key)) state.buildLogOpen.delete(key)
+  else state.buildLogOpen.add(key)
+  render()
 }
 function buildsHtml() {
   const q = state.search.trim().toLowerCase()
@@ -336,6 +345,7 @@ function buildsHtml() {
     const logText = previewLogText(latest, template.templateId)
     const logState = latest ? state.buildLogs?.get(String(latest.taskId)) : null
     const logPending = latest ? state.buildLogPending?.has(String(latest.taskId)) : false
+    const logOpen = latest?.taskId ? state.buildLogOpen?.has(String(latest.taskId)) : false
     const logTone = latest?.phase === 'failed' || logState?.error ? ' is-error' : latest && !latest.terminal ? ' is-running' : ''
     return `<article class="build-card" data-template-id="${template.templateId}">
       <div class="build-head">
@@ -351,13 +361,21 @@ function buildsHtml() {
         ${fullRef ? `<code class="image-full" title="${attr(fullRef)}">${esc(fullRef)}</code>` : ''}
         ${digest ? `<code class="image-digest" title="${attr(image.imageDigest)}">${esc(digest)}</code>` : ''}
       </div>
-      <div class="build-log-box${logTone}">
+      ${latest?.taskId ? (logOpen ? `<div class="build-log-box${logTone}">
         <div class="build-log-meta">
-          <span>${latest?.taskId ? `任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}` : '最近构建'}</span>
-          ${latest?.taskId ? `<button class="log-open" data-task="${latest.taskId}" data-template="${template.templateId}">${logPending ? '加载中…' : '状态与日志 ›'}</button>` : ''}
+          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}</span>
+          <div class="build-log-actions">
+            <button class="log-open" data-build-log="${latest.taskId}">收起</button>
+            <button class="log-open" data-task="${latest.taskId}" data-template="${template.templateId}">${logPending ? '加载中…' : '状态与日志 ›'}</button>
+          </div>
         </div>
         <pre class="build-log" aria-label="最近构建日志预览">${esc(logText)}</pre>
-      </div>
+      </div>` : `<div class="build-log-box is-collapsed">
+        <button class="build-log-toggle" data-build-log="${latest.taskId}" aria-expanded="false">
+          <span>任务 #${latest.taskId} · ${esc(latest.stateDesc || '')}</span>
+          <strong>查看日志 ›</strong>
+        </button>
+      </div>`) : ''}
       <div class="build-footer">
         <div class="build-links">
           ${artifactUrl ? `<button class="button build-link" data-open="${attr(artifactUrl)}" title="打开 ${attr(artifactText)}">${esc(artifactText)} ↗</button>` : ''}
@@ -503,7 +521,7 @@ async function loadProject(force) {
     state.snapshot = snapshot
     state.cli = state.cli || null
     if (previous !== scopeKey()) {
-      state.buildLogs = new Map(); state.buildLogPending = new Set()
+      state.buildLogs = new Map(); state.buildLogPending = new Set(); state.buildLogOpen = new Set()
       restoreUi()
     }
     state.requestToken = `web-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -683,7 +701,10 @@ async function submitDatabaseChange(form) {
 }
 
 app.addEventListener('click', async event => {
-  const target = event.target.closest('button, [data-close]')
+  const clicked = event.target.closest('button, [data-close]')
+  const stopper = event.target.closest('[data-stop]')
+  if (stopper && (!clicked || !stopper.contains(clicked))) return
+  const target = clicked
   if (!target) { if (state.menu) { state.menu = ''; render() } return }
   if (target.dataset.stop !== undefined) return
   if (target.dataset.close === 'drawer') { state.drawer = null; state.menu = ''; render(); return }
@@ -711,6 +732,7 @@ app.addEventListener('click', async event => {
     return
   }
   if (target.dataset.build) { await triggerBuild(Number(target.dataset.build)); return }
+  if (target.dataset.buildLog) { toggleBuildLog(Number(target.dataset.buildLog)); return }
   if (target.dataset.task) { await openDrawer('task', '', { taskId: Number(target.dataset.task), templateId: Number(target.dataset.template), subtitle: `任务 #${target.dataset.task}` }); return }
   if (target.dataset.refreshTask) { await refreshTask(Number(target.dataset.refreshTask)); return }
   if (target.dataset.logTask) { await loadTaskLog(Number(target.dataset.logTask)); return }
