@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "description": "Quickly jump to CCloud consoles (dev/fat/pro), Apollo configs, GitLab repos, logs and APM from your Orca workspaces.",
   "engines": {
-    "orca": ">=1.4.259"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -16,8 +16,9 @@
         "id": "ccloud-hub",
         "title": "CCloud Hub",
         "icon": "cloud",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "events": [
