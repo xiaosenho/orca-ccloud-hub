@@ -112,6 +112,7 @@ describe('HTML Webview shell (static gates)', () => {
     assert.match(js, /class="check-row"/)
     assert.match(html, /<main id="app"(?![^>]*aria-live)/)
     assert.match(html, /<div id="toast"[^>]*role="status"[^>]*aria-live="polite"/)
+    assert.match(html, /<div id="hub-tooltip" class="hub-tooltip" role="tooltip" aria-hidden="true">/)
     assert.doesNotMatch(js, /aria-live/)
     assert.match(css, /@media \(max-width: 320px\)/)
     assert.match(css, /overflow-x: hidden/)
@@ -243,6 +244,120 @@ describe('HTML Webview shell (static gates)', () => {
     assert.match(js, /timers\.build\.clear\(\)/)
     assert.match(js, /function captureRenderState/)
     assert.match(js, /function restoreRenderState/)
+  })
+
+  test('adds a global ellipsis tooltip, compact KV layout, ANSI cleanup and finishing UX fixes', () => {
+    // global tooltip root + CSS constraints
+    assert.match(html, /id="hub-tooltip"[^>]*role="tooltip"/)
+    const tipCss = css.match(/\.hub-tooltip\s*\{([\s\S]*?)\n\}/)?.[1] ?? ''
+    assert.match(tipCss, /position:\s*fixed/)
+    assert.match(tipCss, /z-index:\s*200/)
+    assert.match(tipCss, /pointer-events:\s*none/)
+    assert.match(tipCss, /max-width:\s*min\(300px,\s*calc\(100vw - 20px\)\)/)
+    assert.match(tipCss, /background:\s*var\(--orca-popover\)/)
+    assert.match(tipCss, /color:\s*var\(--orca-popover-foreground\)/)
+    assert.match(tipCss, /border:\s*1px solid var\(--orca-border\)/)
+    assert.match(tipCss, /font-family:\s*var\(--hub-font\)/)
+    assert.match(tipCss, /font-size:\s*calc\(11px \* var\(--hub-font-scale\)\)/)
+    assert.doesNotMatch(css, /localStorage/)
+    assert.match(css, /\.hub-tooltip\.is-mono\s*\{[^}]*font-family:\s*var\(--hub-mono\);/s)
+    assert.match(css, /\.hub-tooltip\.is-break-all\s*\{[^}]*word-break:\s*break-all;/s)
+
+    // tooltip behavior: delegated hover delay, focusin, hide on out/scroll/Escape, truncation only
+    assert.match(js, /function applyTooltips\(\)/)
+    assert.match(js, /el\.removeAttribute\('title'\)/)
+    assert.match(js, /el\.setAttribute\('data-full-text', selected\)/)
+    assert.match(js, /const full = explicit !== null \? normalizeTooltipText\(explicit\) : text/)
+    assert.match(js, /return el\.scrollWidth > el\.clientWidth \+ 1 \? full : ''/)
+    assert.match(js, /function scheduleTooltip\(el, delay = 180\)/)
+    assert.match(js, /scheduleTooltip\(target, 180\)/)
+    assert.match(js, /scheduleTooltip\(target, 0\)/)
+    assert.match(js, /app\.addEventListener\('mouseover'/)
+    assert.match(js, /app\.addEventListener\('mouseout'/)
+    assert.match(js, /app\.addEventListener\('focusin'/)
+    assert.match(js, /app\.addEventListener\('focusout'/)
+    assert.match(js, /document\.addEventListener\('scroll', \(\) => \{ if \(tooltipTarget\) hideTooltip\(\) \}, true\)/)
+    assert.match(js, /event\.key === 'Escape'\) hideTooltip\(\)/)
+    assert.match(js, /const margin = 10/)
+    assert.match(js, /window\.innerWidth - margin - tipRect\.width/)
+    assert.match(js, /window\.innerHeight - margin - tipRect\.height/)
+
+    // coverage nodes carry data-full-text without native titles
+    for (const fragment of [
+      'class="strip-branch" data-full-text=',
+      'class="icon-button strip-copy" data-copy=',
+      'class="service-name" data-full-text=',
+      'class="service-title-button" data-service=',
+      'class="env-tab env-',
+      'class="strip-link apollo-chip"',
+      'class="meta mono" data-full-text=',
+      'class="build-template-name" data-full-text=',
+      'class="build-target" data-full-text=',
+      'class="build-task-text" data-full-text=',
+      'class="copy-full" data-copy=',
+      'class="image-full" data-full-text=',
+      'class="image-digest" data-full-text=',
+      'class="pod-head"><strong data-full-text=',
+      'class="copy-row value"><code data-full-text=',
+      'data-full-text="${attr(rule.localIp)}"',
+      'data-full-text="${attr(rule.matchExpression)}"',
+      'data-full-text="${attr(version.appVersionId)}"',
+      'data-full-text="${attr(url)}"',
+      'data-full-text="${attr(row.endpoint)}"'
+    ]) {
+      assert.ok(js.includes(fragment), `missing tooltip coverage: ${fragment}`)
+    }
+    assert.match(js, /const TOOLTIP_SELECTOR = \[/)
+    assert.match(js, /'\.build-template-name', '\.build-target'/)
+    assert.match(js, /'\.kv > span', '\.kv b\.value'/)
+    assert.match(js, /\.field select', '\[data-full-text\]'/)
+    assert.doesNotMatch(js, /class="strip-branch" title=/)
+    assert.doesNotMatch(js, /class="service-name" title=/)
+
+    // collapsed service single-span ellipsis (no double ellipsis lead/tail)
+    assert.doesNotMatch(js, /name-lead/)
+    assert.doesNotMatch(js, /name-tail/)
+    assert.match(css, /\.service-name \{[^}]*display:\s*block;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s)
+
+    // compact KV left column + copy alignment + deduped copy-row block
+    assert.match(css, /\.kv \{[^}]*grid-template-columns:\s*max-content minmax\(0, 1fr\);/s)
+    assert.match(css, /\.kv > \.value, \.kv > b\.value, \.kv > code\.value \{[^}]*justify-self:\s*stretch;[^}]*text-align:\s*left;/s)
+    assert.match(css, /\.copy-row code \{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*text-align:\s*left;/s)
+    assert.match(css, /\.copy-row \.button, \.copy-row > button \{[^}]*flex:\s*0 0 auto;/s)
+    assert.equal((css.match(/^\.copy-row\s*\{[^}]*\}/gm) || []).length, 1, 'duplicate .copy-row block should be deduped')
+
+    // empty config notice hides init button and uses distinct copy
+    assert.match(js, /const empty = snap\.ccloudStatus === 'empty'/)
+    assert.match(js, /\.ccloud\.yml 已存在，但文件中暂无关联应用与构建模板。请核对文件内容后点击“重新读取”，或通过 ccloud-cli 补充配置。/)
+    assert.match(js, /!empty \? `<button class="button primary" data-action="init-config"/)
+
+    // toast above drawer or modal unified
+    assert.doesNotMatch(js, /hostToastAboveDrawer/)
+    assert.match(js, /host\.classList\.toggle\('above-drawer', Boolean\(state\.drawer \|\| state\.modal\)\)/)
+    assert.match(js, /toastEl\.classList\.toggle\('above-drawer', Boolean\(state\.drawer \|\| state\.modal\)\)/)
+
+    // push success merged into single status notice
+    assert.match(js, /const pushDoneText = pushSucceeded/)
+    assert.match(js, /<strong>\$\{esc\(statusTitle\)\}\$\{!task\.terminal \? ' · 自动轮询中' : ''\}<\/strong><span>任务 #\$\{task\.taskId\}.*\$\{pushDoneText\}<\/span>/s)
+
+    // ANSI stripping across preview/build/canary logs
+    assert.match(js, /function stripAnsi\(value\)/)
+    assert.match(js, /stripAnsi\(cached\.content \|\| ''\)/)
+    assert.match(js, /esc\(stripAnsi\(status\.log\)\.slice\(-4000\)\)/)
+    assert.match(js, /esc\(stripAnsi\(execution\.log\)\.slice\(-2000\)\)/)
+    assert.match(js, /esc\(stripAnsi\(d\.data\?\.log \|\| /)
+    assert.ok((js.match(/stripAnsi\(/g) || []).length >= 5)
+
+    // task drawer template/binding metadata
+    assert.match(js, /<div class="task-meta">/)
+    assert.match(js, /模板 \$\{esc\(templateName\)\}/)
+    assert.match(js, /绑定 \$\{esc\(bindingTarget\)\}/)
+    assert.match(css, /\.task-meta \{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/s)
+
+    // running build tab stays single line
+    assert.match(css, /\.tabs \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) minmax\(0, 1fr\);/s)
+    assert.match(css, /\.tab \{[^}]*white-space:\s*nowrap;/s)
+    assert.match(css, /\.tab \{[^}]*padding:\s*4px 8px;/s)
   })
 })
 

@@ -112,14 +112,18 @@ const measure = `(() => {
   const content = document.querySelector('.content')
   const drawer = document.querySelector('.drawer')
   const pop = document.querySelector('.popover')
-  const ellipsisSel = '.project-select, .strip-branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-task-text, .image-full, .image-digest, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge, .apollo-chip'
-  const missingTitles = [...document.querySelectorAll(ellipsisSel)].filter(el => {
+  const tooltipSel = '.project-select, .strip-branch, .strip-copy, .service-name, .service-title-button, .env-meta span, .env-tab, .app-label, .meta, .meta.mono, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .copy-row strong, .kv > span, .kv b.value, .value.mono, .build-card h3, .build-task-text, .copy-full, .build-template-name, .build-target, .image-full, .image-digest, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .version-meta.mono, .state-badge, .apollo-chip, .field select, [data-full-text]'
+  const tooltipNodes = [...document.querySelectorAll(tooltipSel)].filter(el => {
     const cs = getComputedStyle(el)
-    if (cs.display === 'none' || cs.visibility === 'hidden' || !el.textContent.trim()) return false
-    return !el.getAttribute('title')
-  }).map(el => ({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0, 40) : '', text: el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 50) })).slice(0, 8)
+    if (cs.display === 'none' || cs.visibility === 'hidden' || el.getClientRects().length === 0 || el.closest('.toast')) return false
+    const explicit = (el.getAttribute('data-full-text') || '').trim()
+    const text = (el.tagName === 'SELECT' ? (el.selectedOptions?.[0]?.textContent || '') : el.textContent || '').replace(/\\s+/g, ' ').trim()
+    return Boolean(explicit || text)
+  })
+  const missingFullText = tooltipNodes.filter(el => !(el.getAttribute('data-full-text') || '').trim()).map(el => ({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0, 50) : '', text: el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 50) })).slice(0, 8)
+  const nativeTitles = tooltipNodes.filter(el => el.hasAttribute('title')).map(el => ({ tag: el.tagName, cls: typeof el.className === 'string' ? el.className.slice(0, 50) : '', title: el.getAttribute('title').slice(0, 60) })).slice(0, 8)
   return {
-    missingTitles, vw,
+    missingFullText, nativeTitles, vw,
     docSW: document.documentElement.scrollWidth, docCW: document.documentElement.clientWidth,
     bodySW: document.body.scrollWidth, bodyCW: document.body.clientWidth,
     contentSW: content?.scrollWidth, contentCW: content?.clientWidth,
@@ -134,11 +138,115 @@ const overflowOf = m => m.docSW > m.docCW || m.bodySW > m.bodyCW || (m.contentSW
 async function checkMeasure(label, allowTitles = false) {
   const m = await evalJs(measure)
   check(!overflowOf(m), `overflow: ${label}`, m)
-  if (!allowTitles) check((m.missingTitles?.length || 0) === 0, `titles: ${label}`, m.missingTitles)
+  if (!allowTitles) check((m.missingFullText?.length || 0) === 0 && (m.nativeTitles?.length || 0) === 0, `tooltips data-full-text + no native titles: ${label}`, { missingFullText: m.missingFullText, nativeTitles: m.nativeTitles })
   return m
 }
 const click = sel => evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.click(); return true })()`)
 const wait = ms => sleep(ms)
+
+async function runTooltipChecks(tag, shotName) {
+  const found = await evalJs(`(() => {
+    const tip = document.getElementById('hub-tooltip')
+    if (!tip) return { missing: true }
+    const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && !el.closest('.toast') }
+    const norm = s => String(s || '').replace(/\\s+/g, ' ').trim()
+    const sel = '.collapsed-service .service-name, .service-title-button, .strip-branch, .env-meta span, .env-tab, .meta.mono, .db-copy code, .build-card h3, .build-task-text'
+    const candidates = [...document.querySelectorAll(sel)].filter(visible)
+    const truncated = candidates.find(el => el.scrollWidth > el.clientWidth + 1 && norm(el.getAttribute('data-full-text')))
+    const nontruncated = candidates.find(el => el.scrollWidth <= el.clientWidth + 1 && norm(el.getAttribute('data-full-text')) === norm(el.textContent) && norm(el.textContent))
+    window.__tt = { truncated, nontruncated }
+    return {
+      truncated: truncated ? { text: norm(truncated.textContent), full: norm(truncated.getAttribute('data-full-text')), cls: typeof truncated.className === 'string' ? truncated.className : '', sw: truncated.scrollWidth, cw: truncated.clientWidth } : null,
+      nontruncated: nontruncated ? { text: norm(nontruncated.textContent), cls: typeof nontruncated.className === 'string' ? nontruncated.className : '', sw: nontruncated.scrollWidth, cw: nontruncated.clientWidth } : null
+    }
+  })()`)
+  check(!found.missing && Boolean(found.truncated), `tooltip truncated target ${tag}`, found)
+  check(Boolean(found.nontruncated), `tooltip non-truncated target ${tag}`, found)
+  if (!found.truncated || !found.nontruncated) return
+  check(Boolean(found.truncated.full) && found.truncated.sw > found.truncated.cw + 1, `tooltip full text for truncated target ${tag}`, found)
+  await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); if (tip) { tip.classList.remove('is-visible'); tip.setAttribute('aria-hidden', 'true') } window.__tt.nontruncated.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); return true })()`)
+  await wait(240)
+  const nonPop = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); return { visible: tip.classList.contains('is-visible'), ariaHidden: tip.getAttribute('aria-hidden'), text: tip.textContent, expected: window.__tt.nontruncated.getAttribute('data-full-text') } })()`)
+  check(!nonPop.visible && nonPop.ariaHidden === 'true' && nonPop.text !== nonPop.expected, `tooltip suppressed for non-truncated ${tag}`, nonPop)
+  await evalJs(`window.__tt.nontruncated.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); true`)
+  await wait(30)
+  await evalJs(`window.__tt.truncated.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); true`)
+  await wait(250)
+  const hover = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); const r = tip.getBoundingClientRect(); const cs = getComputedStyle(tip); const cls = tip.className; const fontFamily = cs.fontFamily; tip.classList.remove('is-mono'); const baseFont = getComputedStyle(tip).fontFamily; tip.className = cls; const monoCls = tip.classList.contains('is-mono'); return { visible: tip.classList.contains('is-visible'), ariaHidden: tip.getAttribute('aria-hidden'), text: tip.textContent.replace(/\\s+/g, ' ').trim(), expected: (window.__tt.truncated.getAttribute('data-full-text') || '').replace(/\\s+/g, ' ').trim(), left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height), vw: innerWidth, vh: innerHeight, position: cs.position, zIndex: cs.zIndex, pointerEvents: cs.pointerEvents, fontFamily, baseFont, monoCls, fontSize: cs.fontSize, overflowWrap: cs.overflowWrap, scrollWidth: tip.scrollWidth, clientWidth: tip.clientWidth, classes: tip.className } })()`)
+  if (shotName) { await wait(40); await capture(shotName) }
+  check(hover.visible && hover.ariaHidden === 'false' && hover.text === hover.expected, `tooltip shows full text on hover ${tag}`, hover)
+  check(hover.position === 'fixed' && hover.zIndex === '200' && hover.pointerEvents === 'none', `tooltip fixed layer + pointer-events ${tag}`, hover)
+  check(hover.left >= 0 && hover.right <= hover.vw && hover.top >= 0 && hover.bottom <= hover.vh && hover.width <= 300 && hover.scrollWidth <= hover.clientWidth + 1, `tooltip in bounds unclipped ${tag}`, hover)
+  check(/sans|system-ui|Segoe|Helvetica|Arial|-apple-system/i.test(hover.baseFont) && (!hover.monoCls || hover.fontFamily !== hover.baseFont), `tooltip uses sans token + mono variant ${tag}`, hover)
+  await evalJs(`window.__tt.truncated.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); true`)
+  await wait(40)
+  const hideOut = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); return { visible: tip.classList.contains('is-visible'), ariaHidden: tip.getAttribute('aria-hidden') } })()`)
+  check(!hideOut.visible && hideOut.ariaHidden === 'true', `tooltip hides on mouseout ${tag}`, hideOut)
+  const focus = await evalJs(`(() => { const btn = document.querySelector('.strip-copy'); if (!btn) return { missing: true }; window.__focusinSeen = 0; btn.addEventListener('focusin', () => { window.__focusinSeen++ }, { once: true }); btn.focus(); if (!window.__focusinSeen) btn.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); return { missing: false, focused: document.activeElement === btn, nativeFocusEvent: window.__focusinSeen > 0 } })()`)
+  await wait(70)
+  const focusShown = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); const r = tip.getBoundingClientRect(); const btn = document.querySelector('.strip-copy'); return { visible: tip.classList.contains('is-visible'), text: tip.textContent.replace(/\\s+/g, ' ').trim(), expected: (btn?.getAttribute('data-full-text') || '').replace(/\\s+/g, ' ').trim(), left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), vw: innerWidth, vh: innerHeight } })()`)
+  check(!focus.missing && focus.focused && focusShown.visible && Boolean(focusShown.expected) && focusShown.text === focusShown.expected && focusShown.left >= 0 && focusShown.right <= focusShown.vw && focusShown.top >= 0 && focusShown.bottom <= focusShown.vh, `tooltip shows on keyboard focus ${tag}`, { focus, focusShown })
+  await evalJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.querySelector('.strip-copy')?.blur(); true`)
+  await wait(40)
+  const hideEsc = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); return { visible: tip.classList.contains('is-visible'), ariaHidden: tip.getAttribute('aria-hidden') } })()`)
+  check(!hideEsc.visible && hideEsc.ariaHidden === 'true', `tooltip hides on Escape ${tag}`, hideEsc)
+  await evalJs(`(() => { const c = document.getElementById('panel-content'); window.__ttScrollTop = c ? c.scrollTop : 0; window.__tt.truncated.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); return true })()`)
+  await wait(240)
+  await evalJs(`(() => { const c = document.getElementById('panel-content'); window.__ttScrollBefore = document.getElementById('hub-tooltip').classList.contains('is-visible'); if (c) { c.scrollTop = (c.scrollTop || 0) + 4; c.dispatchEvent(new Event('scroll')); } return true })()`)
+  await wait(60)
+  const hideScroll = await evalJs(`(() => { const tip = document.getElementById('hub-tooltip'); const c = document.getElementById('panel-content'); const hidden = !tip.classList.contains('is-visible'); const ariaHidden = tip.getAttribute('aria-hidden'); if (c) c.scrollTop = window.__ttScrollTop || 0; window.__tt.truncated.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); return { wasVisible: Boolean(window.__ttScrollBefore), hidden, ariaHidden } })()`)
+  check(hideScroll.wasVisible && hideScroll.hidden && hideScroll.ariaHidden === 'true', `tooltip hides on scroll ${tag}`, hideScroll)
+  await wait(40)
+}
+
+async function checkSelectorTooltip(selector, tag, label) {
+  const has = await evalJs(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); return true })()`)
+  await wait(250)
+  const tt = await evalJs(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const tip = document.getElementById('hub-tooltip'); const r = tip.getBoundingClientRect(); const cs = getComputedStyle(tip); return { visible: tip.classList.contains('is-visible'), text: tip.textContent.replace(/\\s+/g, ' ').trim(), expected: (el?.getAttribute('data-full-text') || '').replace(/\\s+/g, ' ').trim(), breakAll: tip.classList.contains('is-break-all'), overflowWrap: cs.overflowWrap, width: Math.round(r.width), left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), vw: innerWidth, vh: innerHeight, sw: tip.scrollWidth, cw: tip.clientWidth } })()`)
+  check(has && tt.visible && Boolean(tt.expected) && tt.text === tt.expected && tt.left >= 0 && tt.right <= tt.vw && tt.top >= 0 && tt.bottom <= tt.vh && tt.width <= 300 && tt.sw <= tt.cw + 1, `tooltip ${label} ${tag}`, tt)
+  await evalJs(`document.querySelector(${JSON.stringify(selector)})?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); true`)
+  await wait(30)
+}
+
+async function checkKvCompact(label) {
+  const rows = await evalJs(`(() => {
+    const drawer = document.querySelector('.drawer')
+    if (!drawer) return null
+    return [...drawer.querySelectorAll('.kv')].filter(kv => kv.getBoundingClientRect().width > 0).map(kv => {
+      const labelEl = kv.querySelector(':scope > span')
+      const value = kv.querySelector(':scope > .value, :scope > .copy-row.value, :scope > b.value, :scope > code.value')
+      const code = value?.querySelector('code') || (value?.matches('code') ? value : null)
+      const copy = value?.querySelector('button[data-copy]') || value?.querySelector('button')
+      const kr = kv.getBoundingClientRect(), lr = labelEl?.getBoundingClientRect(), vr = value?.getBoundingClientRect()
+      const cols = getComputedStyle(kv).gridTemplateColumns.split(' ').map(Number)
+      const vs = value ? getComputedStyle(value) : null
+      return {
+        labelText: labelEl?.textContent.trim(), labelW: Math.round(lr?.width || 0), kvW: Math.round(kr.width),
+        firstTrack: +cols[0]?.toFixed(1), secondTrack: cols[1] ? +cols[1].toFixed(1) : 0,
+        valueW: Math.round(vr?.width || 0), valueAlign: vs?.textAlign || '', valueJustify: vs?.justifySelf || '',
+        hasCode: Boolean(code), codeW: code ? Math.round(code.getBoundingClientRect().width) : 0, codeOverflow: code ? getComputedStyle(code).textOverflow : '',
+        hasCopy: Boolean(copy), copyRightGap: copy ? Math.round(kr.right - copy.getBoundingClientRect().right) : null, copyFlex: copy ? getComputedStyle(copy).flex : ''
+      }
+    })
+  })()`)
+  check(Array.isArray(rows) && rows.length >= 1 && rows.every(row => row.labelW <= 72 && row.firstTrack <= 80 && row.secondTrack >= row.firstTrack * 2 && row.valueW > row.kvW * 0.55 && row.valueAlign === 'left' && row.valueJustify === 'stretch' && (!row.hasCode || (row.codeW >= 120 && row.codeOverflow === 'ellipsis')) && (!row.hasCopy || (Math.abs(row.copyRightGap) <= 1 && row.copyFlex === '0 0 auto'))), `kv compact left column ${label}`, rows)
+  return rows
+}
+
+async function checkEmptyConfigFlow() {
+  await load(360, 820, false, 'empty')
+  const empty = await evalJs(`(() => { const n = document.querySelector('.notice'); const text = n?.textContent?.replace(/\\s+/g, ' ').trim() || ''; return { text: text.slice(0, 300), initBtn: Boolean(document.querySelector('[data-action="init-config"]')), refreshBtn: Boolean(document.querySelector('.notice [data-action="refresh"]')), emptyContent: document.querySelector('.empty')?.textContent, tellsClickInit: text.includes('点击下方按钮初始化') } })()`)
+  check(empty.text?.includes('.ccloud.yml 已存在，但文件中暂无关联应用与构建模板') && empty.text?.includes('重新读取') && empty.text?.includes('ccloud-cli') && !empty.initBtn && empty.refreshBtn && !empty.tellsClickInit, 'empty config distinct explanation without init button', empty)
+  await click('[data-tab="builds"]'); await wait(340)
+  await checkMeasure('builds empty default')
+  const emptyBuilds = await evalJs(`({ remoteCard: Boolean(document.querySelector('.remote-search-card')), keyword: Boolean(document.querySelector('#template-keyword')), searchBtn: Boolean(document.querySelector('[data-action="search-templates"]')), toggle: Boolean(document.querySelector('[data-action="toggle-remote-search"]')), cards: document.querySelectorAll('.build-card').length, empty: document.querySelector('.empty')?.textContent })`)
+  check(emptyBuilds.remoteCard && emptyBuilds.keyword && emptyBuilds.searchBtn && !emptyBuilds.toggle && emptyBuilds.cards === 0 && emptyBuilds.empty?.includes('没有匹配的构建模板'), 'empty builds remote search expanded by default', emptyBuilds)
+  await capture('builds-empty')
+  await click('[data-action="search-templates"]'); await wait(360)
+  const emptyFound = await evalJs(`({ cards: document.querySelectorAll('.build-card').length, extra: Boolean(document.querySelector('[data-template-id="9999"]')), remoteCard: Boolean(document.querySelector('.remote-search-card')), toggle: Boolean(document.querySelector('[data-action="toggle-remote-search"]')), toast: document.getElementById('toast')?.textContent })`)
+  check(emptyFound.cards === 1 && emptyFound.extra && !emptyFound.remoteCard && emptyFound.toggle, 'empty builds remote search resolves templates', emptyFound)
+  await checkMeasure('builds empty result')
+}
 
 
 async function tokensSnapshot() {
@@ -230,11 +338,11 @@ async function runPushSuccessFlow() {
   const confirm = await evalJs(`({ open: Boolean(document.querySelector('.modal')), label: document.querySelector('.modal [data-confirm]')?.textContent, detail: document.querySelector('.modal .danger-copy')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
   check(confirm.open && confirm.label === '确认推送' && confirm.detail?.includes('[正式]') && confirm.focused, 'push confirm label + modal focus', confirm)
   await click('.modal [data-confirm]'); await wait(270)
-  const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; return { toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null, title: document.querySelector('.drawer-title strong')?.textContent, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), text: d?.textContent?.replace(/\s+/g, ' ').slice(0, 160) } })()`)
-  check(pushTask.title === '任务状态与日志' && pushTask.hasRefresh && pushTask.toastShow && pushTask.toastAbove && pushTask.toastBottom <= pushTask.drawerTop + 1 && pushTask.toastTop >= 0, 'push task toast above drawer', pushTask)
+  const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; const logText = d?.querySelector('.log')?.textContent || ''; return { toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null, title: document.querySelector('.drawer-title strong')?.textContent, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m') && !logText.includes('[0m'), logSample: logText.slice(0, 60), text: d?.textContent?.replace(/\s+/g, ' ').slice(0, 160) } })()`)
+  check(pushTask.title === '任务状态与日志' && pushTask.hasRefresh && pushTask.logClean && pushTask.toastShow && pushTask.toastAbove && pushTask.toastBottom <= pushTask.drawerTop + 1 && pushTask.toastTop >= 0, 'push task toast above drawer + ANSI stripped log', pushTask)
   await click('.drawer [data-refresh-task]'); await wait(270)
-  const done = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); return { snippet: text?.slice(-260), success: Boolean(text && text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)')), callout: [...(d?.querySelectorAll('.notice.success') || [])].some(n => n.textContent.includes('已推送')), noNoImage: !text?.includes('无镜像构建已完成') } })()`)
-  check(done.success && done.callout && done.noNoImage, 'push success callout without noImage hint', done)
+  const done = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); const logText = d?.querySelector('.log')?.textContent || ''; const successes = [...(d?.querySelectorAll('.notice.success') || [])].map(n => n.textContent.replace(/\\s+/g, ' ').trim()); return { snippet: text?.slice(-260), success: Boolean(text && text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)')), noticeCount: successes.length, successes, logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m'), noNoImage: !text?.includes('无镜像构建已完成') } })()`)
+  check(done.success && done.noticeCount === 1 && done.successes[0]?.includes('推送成功') && done.successes[0]?.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)') && done.logClean && done.noNoImage, 'push success merged single callout without noImage hint + ANSI stripped log', done)
   await click('.drawer [data-close="drawer"]'); await wait(80)
 }
 async function runRuntimeRetryFlow() {
@@ -351,13 +459,19 @@ async function runLightExtras() {
   check(buildFix && buildFix.status?.includes('20261229.1') && !buildFix.status?.includes(':20261229.1'), 'build card tag colon cleanup', buildFix)
   check(buildFix?.copies.some(c => c.text === '复制 Tag' && c.value === '20261229.1'), 'build card copy tag uses normalized value', buildFix)
   await click('.build-card[data-template-id="9003"] .build-detail-link'); await wait(360)
-  const buildDrawer = await evalJs(`(() => { const d = document.querySelector('.drawer'); return { title: d?.querySelector('.drawer-title strong')?.textContent, full: d?.querySelector('.image-full')?.textContent, copies: [...(d?.querySelectorAll('[data-copy]') || [])].map(e => ({ text: e.textContent.trim(), value: e.dataset.copy })) } })()`)
-  check(buildDrawer.title === '任务状态与日志' && buildDrawer.full === 'registry.example/demo-service:20261229.1', 'task drawer full ref colon cleanup', buildDrawer)
+  const buildDrawer = await evalJs(`(() => { const d = document.querySelector('.drawer'); const logText = d?.querySelector('.log')?.textContent || ''; return { title: d?.querySelector('.drawer-title strong')?.textContent, full: d?.querySelector('.image-full')?.textContent, fullData: d?.querySelector('.image-full')?.getAttribute('data-full-text'), copies: [...(d?.querySelectorAll('[data-copy]') || [])].map(e => ({ text: e.textContent.trim(), value: e.dataset.copy })), templateMeta: d?.querySelector('.task-meta .build-template-name')?.getAttribute('data-full-text'), targetMeta: d?.querySelector('.task-meta .build-target')?.getAttribute('data-full-text'), logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m') && !logText.includes('[0m') } })()`)
+  check(buildDrawer.title === '任务状态与日志' && buildDrawer.full === 'registry.example/demo-service:20261229.1' && buildDrawer.fullData === 'registry.example/demo-service:20261229.1', 'task drawer full ref colon cleanup', buildDrawer)
   check(buildDrawer.copies.some(c => c.text === '复制完整镜像' && c.value === 'registry.example/demo-service:20261229.1'), 'task drawer copy full ref uses normalized value', buildDrawer)
+  check(buildDrawer.templateMeta === 'demo-cloud-schedule-server' && buildDrawer.targetMeta === 'fat · demo-cloud-schedule-server-test' && buildDrawer.logClean, 'task drawer template/binding meta + ANSI stripped log', buildDrawer)
+  await checkMeasure('drawer-task quick')
+  await checkSelectorTooltip('.drawer .image-full', 'quick', 'full image ref')
   await click('.drawer [data-close="drawer"]'); await wait(100)
   await click('.build-card[data-template-id="9003"] [data-build]'); await wait(170)
   const buildModal = await evalJs(`({ branch: document.querySelector('.modal [name="buildBranch"]')?.value, defaultText: document.querySelector('.modal .branch-default-row')?.textContent?.trim(), defaultBtn: document.querySelector('.modal [data-build-default-branch]')?.dataset.buildDefaultBranch, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
   check(buildModal.branch === 'test' && buildModal.defaultBtn === 'test' && buildModal.defaultText?.includes('test') && buildModal.focused, 'build modal defaults to template branch', buildModal)
+  await evalJs(`document.querySelector('.build-card[data-template-id="9003"] .copy-full')?.click(); true`); await wait(120)
+  const modalToast = await evalJs(`(() => { const t = document.getElementById('toast'); const tr = t.getBoundingClientRect(); return { open: Boolean(document.querySelector('.modal')), drawer: Boolean(document.querySelector('.drawer')), show: t.classList.contains('show'), above: t.classList.contains('above-drawer'), text: t.textContent, top: Math.round(tr.top), bottom: Math.round(tr.bottom), vh: innerHeight } })()`)
+  check(modalToast.open && !modalToast.drawer && modalToast.show && modalToast.above && modalToast.text === '已复制到剪贴板' && modalToast.top >= 0 && modalToast.bottom <= modalToast.vh + 1, 'toast above modal without drawer', modalToast)
   await click('.modal [data-close="modal"]'); await wait(100)
   // toast hides on tab switch
   await click('.build-card[data-template-id="9003"] .copy-full'); await wait(130)
@@ -401,6 +515,8 @@ async function runQuick() {
     const card = probe('--orca-card'), bg = probe('--orca-background')
     return {
       expanded: document.querySelectorAll('.service.expanded').length, collapsed: document.querySelectorAll('.service.collapsed').length,
+      collapsedNames: [...document.querySelectorAll('.service.collapsed .collapsed-service .service-name')].map(el => { const cs = getComputedStyle(el); return { text: el.textContent.trim(), full: el.getAttribute('data-full-text'), children: el.children.length, display: cs.display, whiteSpace: cs.whiteSpace, overflowX: cs.overflowX, textOverflow: cs.textOverflow, title: el.getAttribute('title') } }),
+      hasLeadTail: Boolean(document.querySelector('.service .name-lead, .service .name-tail')),
       contrast: { success: ratio(probe('--hub-success'), card), warn: ratio(probe('--hub-warn'), card), dev: ratio(probe('--hub-dev'), card), fat: ratio(probe('--hub-fat'), card), danger: ratio(probe('--orca-destructive'), card), log: ratio(probe('--hub-log-fg'), probe('--hub-log-bg')), fgBg: ratio(probe('--orca-foreground'), bg) },
       ariaLives: [...document.querySelectorAll('[aria-live]')].map(el => el.id || el.tagName),
       tabControls: [...document.querySelectorAll('.tabs [role="tab"]')].map(t => t.getAttribute('aria-controls')),
@@ -408,9 +524,16 @@ async function runQuick() {
     }
   })()`)
   check(info.expanded === 1 && info.collapsed === 4, 'quick services expanded', info)
+  check(info.collapsedNames.length >= 3 && info.collapsedNames.every(n => Boolean(n.full) && n.text === n.full && n.children === 0 && n.display === 'block' && n.whiteSpace === 'nowrap' && n.overflowX === 'hidden' && n.textOverflow === 'ellipsis' && n.title === null) && !info.hasLeadTail, 'quick collapsed service single-span ellipsis', info.collapsedNames)
   for (const [k, v] of Object.entries(info.contrast)) check(v >= 4.5, `quick contrast ${k}`, { ratio: v, all: info.contrast })
   check(info.ariaLives.length === 1 && info.ariaLives[0] === 'toast' && info.tabControls.every(c => c === 'panel-content'), 'quick aria wiring', info)
   check(String(info.db || '').includes(':3472/demo_app_db'), 'quick db target', info)
+  await runTooltipChecks('quick')
+  await click('.selected-env-body [data-menu]'); await wait(100)
+  await click('.popover [data-drawer="databases"]'); await wait(220)
+  await checkMeasure('databases quick')
+  await checkKvCompact('databases quick')
+  await click('.drawer [data-close="drawer"]'); await wait(80)
   await runTypographyChecks('quick', 360, false)
   await runThemeCheck('quick', false)
   await runStorageChecks('quick', 360, false)
@@ -455,6 +578,8 @@ for (const dark of [false, true]) {
         bodyFont: bodyStyle.fontFamily.slice(0, 40), sans: sans.slice(0, 40),
         expandedCount: document.querySelectorAll('.service.expanded').length,
         collapsedCount: document.querySelectorAll('.service.collapsed').length,
+        collapsedNames: [...document.querySelectorAll('.service.collapsed .collapsed-service .service-name')].map(el => { const cs = getComputedStyle(el); return { text: el.textContent.trim(), full: el.getAttribute('data-full-text'), dataText: el.textContent.trim() === (el.getAttribute('data-full-text') || '').trim(), children: el.children.length, display: cs.display, whiteSpace: cs.whiteSpace, overflowX: cs.overflowX, textOverflow: cs.textOverflow, title: el.getAttribute('title') } }),
+        hasLeadTail: Boolean(document.querySelector('.service .name-lead, .service .name-tail')),
         envTabs: document.querySelectorAll('.env-tab').length,
         healthText: health?.textContent?.trim(), healthClass: health?.className,
         dbText: document.querySelector('.db-summary')?.textContent?.replace(/\\s+/g, ' ').trim(),
@@ -483,6 +608,7 @@ for (const dark of [false, true]) {
     check(serviceInfo.headerCopyCount === 1 && serviceInfo.repoPathCopies === 1, `single repo path copy entry ${tag}`, serviceInfo)
     check(serviceInfo.apolloButtons === 1 && serviceInfo.headerApolloMentions === 1 && !serviceInfo.sharedApolloWording && serviceInfo.headerText?.includes('Apollo · demo-service-server'), `single Apollo chip without duplicate wording ${tag}`, serviceInfo)
     check(serviceInfo.expandedCount === 1 && serviceInfo.collapsedCount >= 3, `one expanded service ${tag}`, serviceInfo)
+    check(serviceInfo.collapsedNames.length >= 3 && serviceInfo.collapsedNames.every(n => Boolean(n.full) && n.dataText && n.children === 0 && n.display === 'block' && n.whiteSpace === 'nowrap' && n.overflowX === 'hidden' && n.textOverflow === 'ellipsis' && n.title === null) && !serviceInfo.hasLeadTail, `collapsed service single-span clean ellipsis ${tag}`, serviceInfo.collapsedNames)
     check(serviceInfo.tabControls.length === 2 && serviceInfo.tabControls.every(t => t.endsWith(':panel-content')), `tabs aria-controls ${tag}`, serviceInfo.tabControls)
     check(serviceInfo.panelRole === 'tabpanel' && serviceInfo.panelLabelledby === 'tab-services', `panel tabpanel semantics ${tag}`, { role: serviceInfo.panelRole, labelledby: serviceInfo.panelLabelledby })
     check(serviceInfo.ariaLives.length === 1 && serviceInfo.ariaLives[0] === 'toast', `aria-live only toast ${tag}`, serviceInfo.ariaLives)
@@ -490,6 +616,7 @@ for (const dark of [false, true]) {
     check(serviceInfo.healthText?.includes('/2'), `health counts ${tag}`, serviceInfo)
     check(String(serviceInfo.dbText || '').includes('demo-test-mysql-master-3472.db.example.invalid:3472/demo_app_db'), `db target ${tag}`, serviceInfo)
     for (const [k, v] of Object.entries(serviceInfo.contrast)) check(v >= 4.5, `contrast ${k} ${tag}`, { ratio: v, all: serviceInfo.contrast })
+    await runTooltipChecks(tag, tag === 'light-360' ? 'tooltip-ellipsis-light-360' : tag === 'dark-300' ? 'tooltip-ellipsis-dark-300' : undefined)
     if (tag === 'light-360' || tag === 'dark-300') await capture(`services-${tag}`)
     await click('.service.expanded .service-title-button'); await wait(140)
     const collapsedState = await evalJs(`({ expanded: document.querySelectorAll('.service.expanded').length, collapsed: document.querySelectorAll('.service.collapsed').length })`)
@@ -550,13 +677,13 @@ for (const dark of [false, true]) {
         const confirm = await evalJs(`({ open: Boolean(document.querySelector('.modal')), detail: document.querySelector('.modal .danger-copy')?.textContent, label: document.querySelector('.modal [data-confirm]')?.textContent, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
         check(confirm.open && confirm.detail.includes('[正式]') && confirm.label === '确认推送' && confirm.focused, `push confirm ${tag}`, confirm)
         await click('.modal [data-confirm]'); await wait(250)
-        const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; return { title: document.querySelector('.drawer-title strong')?.textContent, sub: document.querySelector('.drawer-title small')?.textContent, text: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 160), log: d?.querySelector('.log')?.textContent?.slice(0, 30), mutations: window.__mutations.filter(m => m.name === 'hub.pushAppImage').length, invalid: window.__invalidParams, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null } })()`)
-        check(pushTask.title === '任务状态与日志' && pushTask.text.includes('推送来源') && pushTask.log.includes('line1') && pushTask.hasRefresh, `push task drawer ${tag}`, pushTask)
+        const pushTask = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; const logText = d?.querySelector('.log')?.textContent || ''; return { title: document.querySelector('.drawer-title strong')?.textContent, sub: document.querySelector('.drawer-title small')?.textContent, text: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 160), log: logText.slice(0, 30), logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m') && !logText.includes('[0m'), mutations: window.__mutations.filter(m => m.name === 'hub.pushAppImage').length, invalid: window.__invalidParams, hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')), toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null } })()`)
+        check(pushTask.title === '任务状态与日志' && pushTask.text.includes('推送来源') && pushTask.log.includes('line1') && pushTask.logClean && pushTask.hasRefresh, `push task drawer + ANSI stripped log ${tag}`, pushTask)
         check(pushTask.toastShow && pushTask.toastAbove && pushTask.toastBottom <= pushTask.drawerTop + 1 && pushTask.toastTop >= 0, `push toast above drawer ${tag}`, pushTask)
         if (tag === 'light-360') await capture(`push-task-${tag}`)
         await click('.drawer [data-refresh-task]'); await wait(260)
-        const pushDone = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); return { text, success: text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)'), callout: [...(d?.querySelectorAll('.notice.success') || [])].some(n => n.textContent.includes('已推送')), noNoImage: !text.includes('无镜像构建已完成'), hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')) } })()`)
-        check(pushDone.success && pushDone.callout && pushDone.noNoImage && pushDone.hasRefresh, `push success callout ${tag}`, pushDone)
+        const pushDone = await evalJs(`(() => { const d = document.querySelector('.drawer'); const text = d?.textContent?.replace(/\\s+/g, ' '); const logText = d?.querySelector('.log')?.textContent || ''; const successes = [...(d?.querySelectorAll('.notice.success') || [])].map(n => n.textContent.replace(/\\s+/g, ' ').trim()); return { text, success: text.includes('推送成功') && text.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)'), noticeCount: successes.length, successes, logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m') && !logText.includes('[0m'), noNoImage: !text.includes('无镜像构建已完成'), hasRefresh: Boolean(d?.querySelector('[data-refresh-task]')) } })()`)
+        check(pushDone.success && pushDone.noticeCount === 1 && pushDone.successes[0]?.includes('推送成功') && pushDone.successes[0]?.includes('已推送 registry.example.invalid/demo-org/demo-service:20261228.1 → ccloud-pro (#101)') && pushDone.logClean && pushDone.noNoImage && pushDone.hasRefresh, `push success merged callout + ANSI stripped log ${tag}`, pushDone)
         if (tag === 'light-360') await capture(`push-done-${tag}`)
         await click('.drawer [data-close="drawer"]'); await wait(80)
         // gate
@@ -574,6 +701,7 @@ for (const dark of [false, true]) {
       if (type === 'databases') {
         const dbs = await evalJs(`({ sections: document.querySelectorAll('.drawer .section').length, target: document.querySelector('.drawer .copy-row code')?.textContent, changeBtn: Boolean(document.querySelector('.drawer [data-db-change]')) })`)
         check(dbs.sections >= 1 && dbs.target?.includes(':3472/demo_app_db') && dbs.changeBtn, `databases drawer ${tag}`, dbs)
+        await checkKvCompact(`databases ${tag}`)
         if (tag === 'light-360' || tag === 'dark-300') await capture(`databases-${tag}`)
       }
       if (type === 'versions') {
@@ -645,6 +773,7 @@ for (const dark of [false, true]) {
         imageBoxes: document.querySelectorAll('.build-card .image-box, .build-card .image-full, .build-card .image-digest, .build-card .image-tag, .build-card pre, .build-card .build-log-box').length,
         logCalls: window.__logCalls,
         pushBtns: document.querySelectorAll('.build-card [data-push-template]').length,
+        taskMeta: Boolean(document.querySelector('.build-card .task-meta')),
         remoteKeyword: Boolean(document.querySelector('#template-keyword')),
         remoteCard: Boolean(document.querySelector('.remote-search-card')),
         toggle: toggle ? { text: toggle.textContent.trim(), expanded: toggle.getAttribute('aria-expanded') } : null,
@@ -662,7 +791,7 @@ for (const dark of [false, true]) {
         contentRect: { top: Math.round(cr.top), bottom: Math.round(cr.bottom) }
       }
     })()`)
-    check(builds.cards === 4 && builds.rows.every(r => r.children === 2 && r.head && r.taskline) && builds.imageBoxes === 0 && builds.pushBtns === 0 && builds.logCalls === 0, `builds compact 2-line lazy ${tag}`, builds)
+    check(builds.cards === 4 && builds.rows.every(r => r.children === 2 && r.head && r.taskline) && builds.imageBoxes === 0 && builds.pushBtns === 0 && builds.logCalls === 0 && !builds.taskMeta, `builds compact 2-line lazy ${tag}`, builds)
     check(builds.dots === 0, `build tab dot only for running ${tag}`, builds)
     check(builds.searchPresent && !builds.remoteKeyword && !builds.remoteCard && builds.toggle?.text === '+ 搜远端' && builds.toggle?.expanded === 'false', `builds remote search collapsed by default ${tag}`, builds)
     check(builds.copyTagLabels.length === 4 && builds.copyTagLabels.every(c => c.text === '复制 Tag' && c.value && !c.value.startsWith(':')) && builds.detailLinks.length === 4 && builds.detailLinks.every(t => t === '详情与日志 ›'), `builds task row quick actions ${tag}`, builds)
@@ -670,29 +799,40 @@ for (const dark of [false, true]) {
     check(builds.allVisible, `builds 4 cards visible on one screen ${tag}`, { rects: builds.rects, contentRect: builds.contentRect })
     if (tag === 'light-360' || tag === 'dark-300') await capture(`builds-${tag}`)
     // task drawer detail
-    const expectedTask = await evalJs(`(() => { const id = document.querySelector('.build-card')?.dataset.templateId; const t = window.__envelope.result.result.templateDetails[id]?.latestBuild; const body = String(t?.image?.imageDigest || '').replace(/^sha256:/, ''); return { id, taskId: t?.taskId, full: t?.image?.fullImageRef, digest: t?.image?.imageDigest, shortDigest: body.length <= 10 ? String(t?.image?.imageDigest || '') : 'sha256:' + body.slice(0, 4) + '…' + body.slice(-4), tag: t?.image?.imageTag } })()`)
+    const expectedTask = await evalJs(`(() => { const id = document.querySelector('.build-card')?.dataset.templateId; const res = window.__envelope.result.result; const td = res.templateDetails[id]; const t = td?.latestBuild; const body = String(t?.image?.imageDigest || '').replace(/^sha256:/, ''); const template = (res.buildTemplates || []).find(row => String(row.templateId) === String(id)); return { id, taskId: t?.taskId, full: t?.image?.fullImageRef, digest: t?.image?.imageDigest, shortDigest: body.length <= 10 ? String(t?.image?.imageDigest || '') : 'sha256:' + body.slice(0, 4) + '…' + body.slice(-4), tag: t?.image?.imageTag, templateName: template?.name || '', targetEnv: td?.matchedAppEnvName || '', targetName: td?.matchedAppName || '' } })()`)
     await click('.build-card .build-task-button'); await wait(340)
     const detail = await evalJs(`(() => {
-      const d = document.querySelector('.drawer'); const log = d?.querySelector('.log')
+      const d = document.querySelector('.drawer'); const log = d?.querySelector('.log'); const logText = log?.textContent || ''
       return {
         open: Boolean(d),
         title: d?.querySelector('.drawer-title strong')?.textContent,
         full: d?.querySelector('.image-full')?.textContent,
+        fullData: d?.querySelector('.image-full')?.getAttribute('data-full-text'),
         fullTitle: d?.querySelector('.image-full')?.getAttribute('title'),
         digest: d?.querySelector('.image-digest')?.textContent,
+        digestData: d?.querySelector('.image-digest')?.getAttribute('data-full-text'),
         digestTitle: d?.querySelector('.image-digest')?.getAttribute('title'),
+        templateMeta: d?.querySelector('.task-meta .build-template-name')?.getAttribute('data-full-text'),
+        templateMetaText: d?.querySelector('.task-meta .build-template-name')?.textContent?.trim(),
+        targetMeta: d?.querySelector('.task-meta .build-target')?.getAttribute('data-full-text'),
+        targetMetaText: d?.querySelector('.task-meta .build-target')?.textContent?.trim(),
         copies: [...(d?.querySelectorAll('[data-copy]') || [])].map(e => ({ text: e.textContent.trim(), value: e.dataset.copy })),
         push: Boolean(d?.querySelector('.push-template-button')),
         artifactLinks: [...(d?.querySelectorAll('.artifact-links .build-link') || [])].map(e => e.textContent.trim()),
-        logHasLine1: log?.textContent?.includes('line1'),
+        logHasLine1: logText.includes('line1'),
+        logClean: logText.includes('line1 ok') && !logText.includes(String.fromCharCode(27)) && !logText.includes('[32m') && !logText.includes('[0m'),
         logMax: log ? getComputedStyle(log).maxHeight : '',
         text: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 260)
       }
     })()`)
-    check(detail.open && detail.title === '任务状态与日志' && detail.logHasLine1 && detail.logMax === '220px', `task drawer logs limited ${tag}`, detail)
-    check(detail.full === expectedTask.full && detail.fullTitle === expectedTask.full && detail.digest === expectedTask.shortDigest && detail.digestTitle === expectedTask.digest, `task drawer full ref + short digest ${tag}`, { detail, expectedTask })
+    check(detail.open && detail.title === '任务状态与日志' && detail.logHasLine1 && detail.logClean && detail.logMax === '220px', `task drawer logs limited + ANSI stripped ${tag}`, detail)
+    check(detail.full === expectedTask.full && detail.fullData === expectedTask.full && detail.fullTitle === null && detail.digest === expectedTask.shortDigest && detail.digestData === expectedTask.digest && detail.digestTitle === null, `task drawer full ref + short digest ${tag}`, { detail, expectedTask })
     check(detail.copies.some(c => c.text === '复制完整镜像' && c.value === expectedTask.full) && detail.push && ['Harbor ↗', '构建记录', '模板页 ↗'].every(t => detail.artifactLinks.includes(t)), `task drawer artifact actions ${tag}`, detail)
+    const expectedBinding = [expectedTask.targetEnv, expectedTask.targetName].filter(Boolean).join(' · ')
+    check(Boolean(expectedTask.templateName) && detail.templateMeta === expectedTask.templateName && detail.templateMetaText?.includes(expectedTask.templateName) && detail.targetMeta === expectedBinding && detail.targetMetaText?.includes(expectedBinding), `task drawer template + binding target ${tag}`, { detail, expectedTask, expectedBinding })
     await checkMeasure(`drawer-task ${tag}`)
+    await checkSelectorTooltip('.drawer .image-full', tag, 'full image ref')
+    await checkSelectorTooltip('.drawer .image-digest', tag, 'digest')
     if (tag === 'light-360' || tag === 'dark-300') await capture(`task-drawer-${tag}`)
     await click('.drawer [data-close="drawer"]'); await wait(100)
     // remote search on demand
@@ -708,11 +848,18 @@ for (const dark of [false, true]) {
     const modal = await evalJs(`({ open: Boolean(document.querySelector('.modal')), branch: document.querySelector('.modal [name="buildBranch"]')?.value, defaultText: document.querySelector('.modal .branch-default-row')?.textContent?.trim(), defaultBtn: document.querySelector('.modal [data-build-default-branch]')?.dataset.buildDefaultBranch, title: document.querySelector('.modal h2')?.textContent, options: document.querySelector('.modal [name="buildAppId"]')?.options?.length, listOptions: document.querySelectorAll('.modal .combo-option').length, incremental: document.querySelector('.modal [name="incremental"]')?.checked, focused: document.querySelector('.modal')?.contains(document.activeElement) })`)
     check(modal.open && modal.branch === 'test' && modal.defaultBtn === 'test' && modal.defaultText?.includes('test') && modal.options >= 1 && modal.listOptions >= 1 && modal.focused, `build modal default branch ${tag}`, modal)
     if (tag === 'light-360' || tag === 'dark-300') await capture(`build-modal-${tag}`)
+    await evalJs(`document.querySelector('.build-card .copy-full').click(); true`); await wait(120)
+    const modalToast = await evalJs(`(() => { const t = document.getElementById('toast'); const tr = t.getBoundingClientRect(); return { open: Boolean(document.querySelector('.modal')), drawer: Boolean(document.querySelector('.drawer')), show: t.classList.contains('show'), above: t.classList.contains('above-drawer'), text: t.textContent, top: Math.round(tr.top), bottom: Math.round(tr.bottom), vh: innerHeight } })()`)
+    check(modalToast.open && !modalToast.drawer && modalToast.show && modalToast.above && modalToast.text === '已复制到剪贴板' && modalToast.top >= 0 && modalToast.bottom <= modalToast.vh + 1, `toast above modal without drawer ${tag}`, modalToast)
+    await click('.modal [data-close="modal"]'); await wait(100)
+    await click('.build-card [data-build]'); await wait(160)
     await evalJs(`document.querySelector('.modal form[data-form="build"]').requestSubmit(); true`); await wait(340)
-    const buildSubmit = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; const focused = [...document.querySelectorAll('.build-card.is-focused')].map(c => c.dataset.templateId); const running = [...document.querySelectorAll('.build-card')].filter(c => c.querySelector('.build-cancel-button')).map(c => ({ id: c.dataset.templateId, text: c.textContent.replace(/\\s+/g, ' ').trim() })); return { closed: !document.querySelector('.modal'), lastTrigger: window.__lastTrigger, toast: t.textContent, invalid: window.__invalidParams, dot: document.querySelectorAll('.tabs .tab-dot').length, drawerTitle: d?.querySelector('.drawer-title strong')?.textContent, drawerText: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 220), drawerLog: Boolean(d?.querySelector('.log')), focused, running, toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null } })()`)
+    const buildSubmit = await evalJs(`(() => { const t = document.getElementById('toast'), d = document.querySelector('.drawer'); const tr = t.getBoundingClientRect(), dr = d ? d.getBoundingClientRect() : null; const focused = [...document.querySelectorAll('.build-card.is-focused')].map(c => c.dataset.templateId); const running = [...document.querySelectorAll('.build-card')].filter(c => c.querySelector('.build-cancel-button')).map(c => ({ id: c.dataset.templateId, text: c.textContent.replace(/\\s+/g, ' ').trim() })); const tab = document.getElementById('tab-builds'); const tcs = tab ? getComputedStyle(tab) : null; return { closed: !document.querySelector('.modal'), lastTrigger: window.__lastTrigger, toast: t.textContent, invalid: window.__invalidParams, dot: document.querySelectorAll('.tabs .tab-dot').length, drawerTitle: d?.querySelector('.drawer-title strong')?.textContent, drawerText: d?.textContent?.replace(/\\s+/g, ' ').slice(0, 220), drawerLog: Boolean(d?.querySelector('.log')), focused, running, tabText: tab?.textContent?.replace(/\\s+/g, ' ').trim(), tabNowrap: tcs?.whiteSpace, tabHeight: tab ? Math.round(tab.getBoundingClientRect().height) : 0, tabOverflow: tab ? tab.scrollWidth > tab.clientWidth + 1 : true, tabLines: tab ? Math.round(tab.getBoundingClientRect().height / parseFloat(tcs.lineHeight || '16')) : 0, toastShow: t.classList.contains('show'), toastAbove: t.classList.contains('above-drawer'), toastBottom: Math.round(tr.bottom), toastTop: Math.round(tr.top), drawerTop: dr ? Math.round(dr.top) : null } })()`)
     check(buildSubmit.closed && buildSubmit.lastTrigger?.branch === modal.branch && buildSubmit.invalid === 0 && buildSubmit.dot === 1, `build submit ${tag}`, { buildSubmit, expectedBranch: modal.branch })
     check(buildSubmit.drawerTitle === '任务状态与日志' && buildSubmit.drawerText?.includes('3036925') && buildSubmit.drawerLog && buildSubmit.focused.length === 1 && buildSubmit.focused[0] === String(buildSubmit.lastTrigger?.templateId) && buildSubmit.running.length === 1 && buildSubmit.running[0].id === String(buildSubmit.lastTrigger?.templateId) && buildSubmit.running[0].text.includes('构建中') && buildSubmit.running[0].text.includes('取消'), `build submit auto-opens task + focuses running card ${tag}`, buildSubmit)
     check(buildSubmit.toastShow && buildSubmit.toastAbove && buildSubmit.toastBottom <= buildSubmit.drawerTop + 1 && buildSubmit.toastTop >= 0 && buildSubmit.toast.includes('3036925'), `build submit toast above drawer ${tag}`, buildSubmit)
+    check(buildSubmit.tabText?.includes('进行中') && buildSubmit.tabNowrap === 'nowrap' && buildSubmit.tabHeight <= 40 && !buildSubmit.tabOverflow && buildSubmit.tabLines <= 2, `running build tab stays single line ${tag}`, buildSubmit)
+    await checkMeasure(`build-running ${tag}`)
     if (tag === 'light-360' || tag === 'dark-300') await capture(`build-running-${tag}`)
     await click('.drawer [data-close="drawer"]'); await wait(100)
     await click('[data-tab="services"]'); await wait(200)
@@ -776,6 +923,10 @@ for (const dark of [false, true]) {
     check(proDbList.more === 1 && proDbList.moreOpen === false && proDbList.moreSummary === '其余数据库/缓存（1）', `pro databases rest collapsed ${tag}`, proDbList)
     check(String(proDbList.firstTitle || '').includes('PolarDB') && String(proDbList.firstTarget || '').includes(':3306/demo_app_db'), `pro databases sql first ${tag}`, proDbList)
     check(String(proDbList.restTitle || '').includes('Redis') && proDbList.restTarget === 'demo-redis-cluster-1.cache.example.invalid' && !String(proDbList.restTarget).includes('/'), `redis target host without slash ${tag}`, proDbList)
+    await evalJs(`document.querySelector('.drawer details.db-more > summary')?.click(); true`); await wait(120)
+    await checkMeasure(`pro databases expanded ${tag}`)
+    await checkKvCompact(`pro databases cache ${tag}`)
+    if (tag === 'light-360' || tag === 'dark-300') await capture(`databases-pro-expanded-${tag}`)
     await click('.drawer [data-db-change]'); await wait(120)
     const proDbc = await evalJs(`({ proNotice: document.querySelector('.drawer')?.textContent?.includes('PRO 环境数据库变更（高危）'), dbaChecked: document.querySelector('.drawer [name="needDbaApproval"]')?.checked, dbaDisabled: document.querySelector('.drawer [name="needDbaApproval"]')?.disabled, target: document.querySelector('.drawer .kv')?.textContent?.replace(/\\s+/g,' ').slice(0,120) })`)
     check(proDbc.proNotice && proDbc.dbaChecked && proDbc.dbaDisabled, `pro db-change forced DBA ${tag}`, proDbc)
@@ -791,8 +942,8 @@ for (const dark of [false, true]) {
     await click('.selected-env-body [data-menu]'); await wait(80)
     await evalJs(`window.__canaryMode = 'active'; true`)
     await click('.popover [data-drawer="canary"]'); await wait(260)
-    const proCanary = await evalJs(`({ notice: document.querySelector('.drawer .notice strong')?.textContent, controls: document.querySelectorAll('.drawer [data-canary-control]').length, allDisabled: [...document.querySelectorAll('.drawer [data-canary-control]')].every(b => b.disabled), hasCreate: Boolean(document.querySelector('.drawer form[data-form="start-canary"]')), executions: document.querySelectorAll('.drawer .execution-card').length })`)
-    check(proCanary.notice?.includes('PRO 环境只读') && proCanary.controls === 4 && proCanary.allDisabled && !proCanary.hasCreate && proCanary.executions === 2, `pro canary readonly ${tag}`, proCanary)
+    const proCanary = await evalJs(`(() => { const cat = document.querySelector('.drawer'); const logs = [...(cat?.querySelectorAll('.log') || [])].map(el => el.textContent || ''); const joined = logs.join('\\n'); return { notice: cat?.querySelector('.notice strong')?.textContent, controls: cat?.querySelectorAll('[data-canary-control]').length, allDisabled: [...(cat?.querySelectorAll('[data-canary-control]') || [])].every(b => b.disabled), hasCreate: Boolean(cat?.querySelector('form[data-form="start-canary"]')), executions: cat?.querySelectorAll('.execution-card').length, logClean: logs.length >= 3 && joined.includes('canary job running') && joined.includes('step 1 complete') && joined.includes('waiting interval') && !joined.includes(String.fromCharCode(27)) && !joined.includes('[32m') && !joined.includes('[0m') } })()`)
+    check(proCanary.notice?.includes('PRO 环境只读') && proCanary.controls === 4 && proCanary.allDisabled && !proCanary.hasCreate && proCanary.executions === 2 && proCanary.logClean, `pro canary readonly + ANSI stripped logs ${tag}`, proCanary)
     await checkMeasure(`pro-canary ${tag}`)
     await click('.drawer [data-close="drawer"]'); await wait(70)
     await runAdditional(tag, width, dark)
@@ -828,18 +979,7 @@ check(await evalJs(`window.__requests.some(r => r.name === 'hub.checkEnvironment
 await load(360, 820, false, 'auth')
 const auth = await evalJs(`({ text: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 240), login: document.body.textContent.includes('ccloud-cli auth login'), initDisabled: document.querySelector('[data-action="init-config"]')?.disabled })`)
 check(auth.text?.includes('ccloud-cli 未登录') && auth.login, 'cli auth notice', auth)
-await load(360, 820, false, 'empty')
-const empty = await evalJs(`({ text: document.querySelector('.notice')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 200), initBtn: Boolean(document.querySelector('[data-action="init-config"]')), emptyContent: document.querySelector('.empty')?.textContent })`)
-check(empty.text?.includes('.ccloud.yml 中暂无关联应用与构建模板') && !empty.initBtn, 'empty config notice', empty)
-await click('[data-tab="builds"]'); await wait(340)
-await checkMeasure('builds empty default')
-const emptyBuilds = await evalJs(`({ remoteCard: Boolean(document.querySelector('.remote-search-card')), keyword: Boolean(document.querySelector('#template-keyword')), searchBtn: Boolean(document.querySelector('[data-action="search-templates"]')), toggle: Boolean(document.querySelector('[data-action="toggle-remote-search"]')), cards: document.querySelectorAll('.build-card').length, empty: document.querySelector('.empty')?.textContent })`)
-check(emptyBuilds.remoteCard && emptyBuilds.keyword && emptyBuilds.searchBtn && !emptyBuilds.toggle && emptyBuilds.cards === 0 && emptyBuilds.empty?.includes('没有匹配的构建模板'), 'empty builds remote search expanded by default', emptyBuilds)
-await capture('builds-empty')
-await click('[data-action="search-templates"]'); await wait(360)
-const emptyFound = await evalJs(`({ cards: document.querySelectorAll('.build-card').length, extra: Boolean(document.querySelector('[data-template-id="9999"]')), remoteCard: Boolean(document.querySelector('.remote-search-card')), toggle: Boolean(document.querySelector('[data-action="toggle-remote-search"]')), toast: document.getElementById('toast')?.textContent })`)
-check(emptyFound.cards === 1 && emptyFound.extra && !emptyFound.remoteCard && emptyFound.toggle, 'empty builds remote search resolves templates', emptyFound)
-await checkMeasure('builds empty result')
+await checkEmptyConfigFlow()
 
 // started_unconfirmed flow + no retry
 await load(360, 820, false)

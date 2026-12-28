@@ -84,6 +84,12 @@ function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 }
 function attr(value) { return esc(value) }
+function stripAnsi(value) {
+  return String(value ?? '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+}
 const ICONS = {
   gitlab: '<path d="m22 13.3-3.3-10a.45.45 0 0 0-.9 0L15.6 10H8.4L6.2 3.3a.45.45 0 0 0-.9 0L2 13.3a.9.9 0 0 0 .3 1L12 21.7l9.7-7.4a.9.9 0 0 0 .3-1Z"/><path d="m8.4 10 3.6 11.7L15.6 10Z"/>',
   refresh: '<path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.5-2.6L20 8M4 16l2.4 2.6A7 7 0 0 0 17.9 16"/>',
@@ -105,18 +111,129 @@ function selectHtml(options, { id = '', name = '', className = '', required = fa
   const wrapClass = className === 'project-select' ? 'select-wrap project-select-wrap' : 'select-wrap'
   return `<span class="${wrapClass}"><select${attrs ? ` ${attrs}` : ''}>${options}</select>${icon('chevron')}</span>`
 }
-const ELLIPSIS_SELECTOR = '.project-select, .strip-branch, .service-name, .service-title-button, .env-meta span, .app-label, .meta, .db-copy strong, .db-copy code, .drawer-title small, .copy-row code, .build-card h3, .build-task-text, .image-full, .image-digest, .image-ref strong, .version-line span, .pod-head strong, .version-head strong, .execution-head strong, .state-badge, .apollo-chip'
+const TOOLTIP_SELECTOR = [
+  '.project-select', '.strip-branch', '.strip-copy', '.service-name', '.service-title-button',
+  '.env-meta span', '.env-tab', '.app-label', '.meta', '.meta.mono', '.db-copy strong', '.db-copy code',
+  '.drawer-title small', '.copy-row code', '.copy-row strong', '.kv > span', '.kv b.value', '.value.mono',
+  '.build-card h3', '.build-task-text', '.copy-full', '.build-template-name', '.build-target',
+  '.image-full', '.image-digest', '.image-ref strong', '.version-line span', '.pod-head strong',
+  '.version-head strong', '.execution-head strong', '.version-meta.mono', '.state-badge', '.apollo-chip',
+  '.field select', '[data-full-text]'
+].join(', ')
+const MONO_TOOLTIP_SELECTOR = '.strip-branch, .db-copy code, .copy-row code, .copy-row strong, .kv b.value.mono, .value.mono, .image-full, .image-digest, .image-ref strong, .meta.mono, .version-meta.mono, .build-task-text, .build-template-name, .build-target, .pod-head strong, .version-line span'
+const BREAK_ALL_TOOLTIP_SELECTOR = '.image-full, .image-digest, .copy-row code, .copy-row strong, .db-copy code, .kv b.value, .value.mono, .image-ref strong, .build-target'
+let tooltipEl = null
+let tooltipTarget = null
+let tooltipTimer = 0
+function normalizeTooltipText(value) { return String(value ?? '').replace(/\s+/g, ' ').trim() }
+function ensureTooltipEl() {
+  if (tooltipEl?.isConnected) return tooltipEl
+  tooltipEl = document.getElementById('hub-tooltip')
+  if (!tooltipEl) {
+    tooltipEl = document.createElement('div')
+    tooltipEl.id = 'hub-tooltip'
+    tooltipEl.className = 'hub-tooltip'
+    tooltipEl.setAttribute('role', 'tooltip')
+    tooltipEl.setAttribute('aria-hidden', 'true')
+    document.body.appendChild(tooltipEl)
+  }
+  return tooltipEl
+}
 function applyTooltips() {
-  app.querySelectorAll(ELLIPSIS_SELECTOR).forEach(el => {
-    if (el.getAttribute('title')) return
-    const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
-    if (text) el.setAttribute('title', text)
+  app.querySelectorAll(TOOLTIP_SELECTOR).forEach(el => {
+    const title = el.getAttribute('title')
+    if (title !== null) {
+      if (!el.hasAttribute('data-full-text')) el.setAttribute('data-full-text', title)
+      el.removeAttribute('title')
+    }
+    if (el.tagName === 'SELECT') {
+      const selected = normalizeTooltipText(el.selectedOptions?.[0]?.textContent || '')
+      if (selected) el.setAttribute('data-full-text', selected)
+      return
+    }
+    if (!el.hasAttribute('data-full-text')) {
+      const text = normalizeTooltipText(el.textContent || '')
+      if (text) el.setAttribute('data-full-text', text)
+    }
   })
-  app.querySelectorAll('select').forEach(select => {
-    const text = (select.selectedOptions?.[0]?.textContent || '').trim()
-    if (text) select.setAttribute('title', text)
-  })
-  app.querySelectorAll('.combo-wrap input').forEach(input => { if (input.value) input.setAttribute('title', input.value) })
+}
+function tooltipDisplayedText(el) {
+  if (el.tagName === 'SELECT') return normalizeTooltipText(el.selectedOptions?.[0]?.textContent || '')
+  return normalizeTooltipText(el.textContent || '')
+}
+function tooltipTargetFrom(node) {
+  if (!(node instanceof Element) || !app.contains(node)) return null
+  const direct = node.closest(TOOLTIP_SELECTOR)
+  if (direct) return direct
+  const wrapper = node.closest('.collapsed-service, .build-task-button')
+  if (wrapper) return wrapper.querySelector('.service-name, .build-task-text')
+  return null
+}
+function tooltipContentFor(el) {
+  if (!el || !el.isConnected) return ''
+  const explicit = el.getAttribute('data-full-text')
+  const text = tooltipDisplayedText(el)
+  const full = explicit !== null ? normalizeTooltipText(explicit) : text
+  if (!full) return ''
+  if (explicit !== null && full !== text) return full
+  return el.scrollWidth > el.clientWidth + 1 ? full : ''
+}
+function positionTooltip(el) {
+  const tip = ensureTooltipEl()
+  const margin = 10
+  const gap = 6
+  const rect = el.getBoundingClientRect()
+  const tipRect = tip.getBoundingClientRect()
+  let left = rect.left + (rect.width - tipRect.width) / 2
+  if (left + tipRect.width > window.innerWidth - margin) left = window.innerWidth - margin - tipRect.width
+  if (left < margin) left = margin
+  let top = rect.bottom + gap
+  if (top + tipRect.height > window.innerHeight - margin) {
+    const above = rect.top - gap - tipRect.height
+    top = above >= margin ? above : Math.max(margin, Math.min(top, window.innerHeight - margin - tipRect.height))
+  }
+  if (top < margin) top = margin
+  tip.style.left = `${Math.round(left)}px`
+  tip.style.top = `${Math.round(top)}px`
+}
+function hideTooltip() {
+  clearTimeout(tooltipTimer)
+  tooltipTimer = 0
+  tooltipTarget = null
+  if (tooltipEl) {
+    tooltipEl.classList.remove('is-visible')
+    tooltipEl.setAttribute('aria-hidden', 'true')
+  }
+}
+function showTooltipFor(el) {
+  const full = tooltipContentFor(el)
+  if (!full) { hideTooltip(); return }
+  const tip = ensureTooltipEl()
+  tooltipTarget = el
+  const mono = el.matches(MONO_TOOLTIP_SELECTOR) || (!/\s/.test(full) && full.length > 24)
+  const breakAll = el.matches(BREAK_ALL_TOOLTIP_SELECTOR) || (!/\s/.test(full) && full.length > 24)
+  tip.textContent = full
+  tip.classList.toggle('is-mono', Boolean(mono))
+  tip.classList.toggle('is-break-all', Boolean(breakAll))
+  tip.classList.remove('is-visible')
+  tip.setAttribute('aria-hidden', 'true')
+  positionTooltip(el)
+  tip.classList.add('is-visible')
+  tip.setAttribute('aria-hidden', 'false')
+}
+function scheduleTooltip(el, delay = 180) {
+  clearTimeout(tooltipTimer)
+  tooltipTimer = 0
+  if (!el || !el.isConnected) { hideTooltip(); return }
+  if (!tooltipContentFor(el)) {
+    if (tooltipTarget === el) hideTooltip()
+    return
+  }
+  if (tooltipTarget === el && tooltipEl?.classList.contains('is-visible')) return
+  tooltipTimer = window.setTimeout(() => {
+    tooltipTimer = 0
+    showTooltipFor(el)
+  }, delay)
 }
 function syncBranchMenu(input, open) {
   const menu = input?.closest('.combo-wrap')?.querySelector('.combo-menu')
@@ -426,19 +543,19 @@ function headerHtml() {
   const sharedApollo = apolloLinks(snapshot?.apps || [])
   return `<div class="project-row">
       <label class="sr-only" for="project-select">项目</label>
-      ${selectHtml(projectOptions, { id: 'project-select', className: 'project-select', ariaLabel: '选择项目', title: activeProjectLabel })}
+      ${selectHtml(projectOptions, { id: 'project-select', className: 'project-select', ariaLabel: '选择项目', title: activeProjectLabel.replace(/"/g, '&quot;') })}
       <button class="icon-button" data-open="${attr(gitUrl)}" aria-label="打开 Git 仓库" title="Git 仓库"${gitUrl ? '' : ' disabled'}>${icon('gitlab')}</button>
       <button class="icon-button ${state.refreshing ? 'is-spinning' : ''}" data-action="refresh" aria-label="刷新当前项目" title="刷新" data-focus-key="refresh">${icon('refresh')}</button>
     </div>
     ${snapshot?.project ? `<div class="repo-strip">
-      <span class="strip-branch" title="${attr(branch || '未识别当前分支')}">${branch ? `⎇ ${esc(branch)}` : '未识别当前分支'}</span>
-      ${repoPath || gitUrl ? `<button class="icon-button strip-copy" data-copy="${attr(repoPath || gitUrl)}" aria-label="复制仓库路径" title="复制仓库路径 ${attr(repoPath || gitUrl)}">${icon('copy')}</button>` : ''}
+      <span class="strip-branch" data-full-text="${attr(branch || '未识别当前分支')}">${branch ? `⎇ ${esc(branch)}` : '未识别当前分支'}</span>
+      ${repoPath || gitUrl ? `<button class="icon-button strip-copy" data-copy="${attr(repoPath || gitUrl)}" data-full-text="复制仓库路径 ${attr(repoPath || gitUrl)}" aria-label="复制仓库路径">${icon('copy')}</button>` : ''}
       <span class="strip-links">
         <button class="strip-link" data-open="${attr(gitUrl)}" title="打开 GitLab 仓库主页"${gitUrl ? '' : ' disabled'}>主页</button>
         <button class="strip-link" data-open="${attr(snapshot.git?.mergeRequestsUrl || '')}" title="Merge Requests"${snapshot.git?.mergeRequestsUrl ? '' : ' disabled'}>MR</button>
         <button class="strip-link" data-open="${attr(snapshot.git?.pipelinesUrl || '')}" title="Pipelines"${snapshot.git?.pipelinesUrl ? '' : ' disabled'}>CI</button>
       </span>
-      ${sharedApollo.map(row => `<button class="strip-link apollo-chip" data-open="${attr(row.url)}" title="Apollo · ${attr(row.label)}">Apollo · ${esc(row.label)}</button>`).join('')}
+      ${sharedApollo.map(row => `<button class="strip-link apollo-chip" data-open="${attr(row.url)}" data-full-text="Apollo · ${attr(row.label)}">Apollo · ${esc(row.label)}</button>`).join('')}
     </div>` : ''}
     <nav class="tabs" role="tablist" aria-label="CCloud Hub 功能">
       <button class="tab" role="tab" id="tab-services" aria-controls="panel-content" aria-selected="${state.tab === 'services'}" tabindex="${state.tab === 'services' ? '0' : '-1'}" data-tab="services">服务 · ${serviceCount}</button>
@@ -446,6 +563,7 @@ function headerHtml() {
     </nav>`
 }
 function render() {
+  hideTooltip()
   if (toastViewKey && toastViewKey !== currentViewKey()) hideToast()
   ensureExpanded()
   ensureShell()
@@ -500,11 +618,6 @@ function render() {
   positionPopover()
   if (state.tab === 'builds') { queueBuildLogPreviews(); ensureBuildPolling() }
   if (state.drawer?.type === 'task' && state.drawer.data?.task && !state.drawer.data.task.terminal) scheduleTaskPoll(state.drawer.data.task.taskId)
-  hostToastAboveDrawer()
-}
-function hostToastAboveDrawer() {
-  const host = document.getElementById('toast')
-  if (host) host.classList.toggle('above-drawer', Boolean(state.drawer && !state.modal))
 }
 function noticesHtml() {
   const rows = []
@@ -526,8 +639,13 @@ function noticesHtml() {
     const empty = snap.ccloudStatus === 'empty'
     const cliReady = !cli || cli.state === 'ready' || !CLI_STATES.includes(cli.state)
     const git = snap.git
+    const configNoticeText = missing
+      ? '切工作区不会自动写入 .ccloud.yml。你可以核对 SSH remote 后手动点击下方按钮初始化。'
+      : empty
+        ? '.ccloud.yml 已存在，但文件中暂无关联应用与构建模板。请核对文件内容后点击“重新读取”，或通过 ccloud-cli 补充配置。'
+        : ''
     rows.push(`<div class="notice"><b>⚠</b><div><strong>${missing ? '当前项目缺少 .ccloud.yml' : empty ? '.ccloud.yml 中暂无关联应用与构建模板' : '.ccloud.yml 读取异常'}</strong>
-      <span>${snap.ccloudStatus === 'error' ? esc(snap.ccloudError || '请检查 .ccloud.yml 文件格式') : '切工作区不会自动写入 .ccloud.yml。你可以核对 SSH remote 后手动点击下方按钮初始化。'}</span>
+      <span>${snap.ccloudStatus === 'error' ? esc(snap.ccloudError || '请检查 .ccloud.yml 文件格式') : configNoticeText}</span>
       ${git && !git.hasStandardScpSshRemote ? `<span>ccloud-cli config init 需要标准 SCP 风格 SSH remote（git@gitlab.gz.cvte.cn:&lt;path&gt;.git），当前仓库尚未配置。</span>${git.suggestedSshRemoteCommand ? `<code>${esc(git.suggestedSshRemoteCommand)}</code>` : `<span>请在仓库内配置标准 SSH remote 后再执行初始化。</span>`}` : ''}
       <div class="notice-actions">
         ${git && !git.hasStandardScpSshRemote && git.suggestedSshRemoteCommand ? `<button class="button" data-copy="${attr(git.suggestedSshRemoteCommand)}">复制添加 remote 命令</button>` : ''}
@@ -551,22 +669,12 @@ function contentHtml() {
     </div>
   </div>`
   if (!groups.length) return notices + toolbar + `<div class="empty">没有匹配的服务或环境。</div>`
-  const names = groups.map(([name]) => name)
-  let prefix = ''
-  if (names.length > 1) {
-    let i = 0
-    while (i < names[0].length && names.every(name => name[i] === names[0][i])) i += 1
-    prefix = names[0].slice(0, i)
-    if (prefix.length < 3) prefix = ''
-  }
   const cards = groups.map(([name, items]) => {
     const open = name === state.expanded
     if (open) return `<article class="service expanded"><div class="service-body">${serviceDetailHtml(name, items)}</div></article>`
-    const lead = prefix ? name.slice(0, prefix.length) : ''
-    const tail = prefix ? name.slice(prefix.length) || name : name
     const health = groupHealth(items)
     const tones = [...new Set(items.map(envTone))]
-    return `<article class="service collapsed"><button class="collapsed-service" data-service="${attr(name)}" aria-expanded="false"><i class="${health.dot}"></i><span class="service-name" title="${attr(name)}">${lead ? `<span class="name-lead">${esc(lead)}</span>` : ''}<span class="name-tail">${esc(tail)}</span></span><span class="collapsed-right">${health.abnormal ? `<span class="collapsed-abnormal">⚠ ${health.abnormal} 异常</span>` : ''}<span class="env-dots" aria-label="环境">${tones.map(tone => `<i class="env-dot env-${tone}" title="${tone === 'dev' ? 'DEV' : tone === 'fat' ? 'FAT' : 'PRO'}"></i>`).join('')}</span><span class="count">${items.length} 环境 ›</span></span></button></article>`
+    return `<article class="service collapsed"><button class="collapsed-service" data-service="${attr(name)}" aria-expanded="false"><i class="${health.dot}"></i><span class="service-name" data-full-text="${attr(name)}">${esc(name)}</span><span class="collapsed-right">${health.abnormal ? `<span class="collapsed-abnormal">⚠ ${health.abnormal} 异常</span>` : ''}<span class="env-dots" aria-label="环境">${tones.map(tone => `<i class="env-dot env-${tone}" title="${tone === 'dev' ? 'DEV' : tone === 'fat' ? 'FAT' : 'PRO'}"></i>`).join('')}</span><span class="count">${items.length} 环境 ›</span></span></button></article>`
   }).join('')
   return notices + toolbar + cards
 }
@@ -666,21 +774,22 @@ function serviceDetailHtml(service, items) {
   const labels = envTabLabels(items)
   const pro = isPro(item)
   const consoleClass = pro ? 'hero-button primary' : 'hero-button secondary'
+  const envMetaText = [item.clusterName || `集群 ${item.clusterId}`, item.teamName, item.envName].filter(Boolean).join(' · ')
   return `<section class="env-card selected-${tone}" data-app-key="${attr(key)}">
-    <div class="service-title-row"><button class="service-title-button" data-service="${attr(service)}" aria-expanded="true" title="折叠 ${attr(service)}">${esc(service)}</button><button class="health-pill ${healthClass}" data-drawer="runtime" data-key="${attr(key)}" data-focus-key="health-${attr(key)}" title="查看容器状态监控"><i></i>${esc(healthText)}</button></div>
+    <div class="service-title-row"><button class="service-title-button" data-service="${attr(service)}" aria-expanded="true" aria-label="折叠 ${attr(service)}" data-full-text="${attr(service)}">${esc(service)}</button><button class="health-pill ${healthClass}" data-drawer="runtime" data-key="${attr(key)}" data-focus-key="health-${attr(key)}" title="查看容器状态监控"><i></i>${esc(healthText)}</button></div>
     <div class="env-tabs" role="group" aria-label="切换 ${attr(service)} 环境">${sortedEnvironments(items).map(envItem => {
       const envKey = appKey(envItem), envToneValue = envTone(envItem), active = envKey === key
-      return `<button class="env-tab env-${envToneValue}" data-active-env="${attr(envKey)}" data-service-name="${attr(service)}" aria-pressed="${active}" title="${attr(labels.get(envKey))}">${esc(labels.get(envKey))}</button>`
+      return `<button class="env-tab env-${envToneValue}" data-active-env="${attr(envKey)}" data-service-name="${attr(service)}" aria-pressed="${active}" data-full-text="${attr(labels.get(envKey))}">${esc(labels.get(envKey))}</button>`
     }).join('')}</div>
     <div class="selected-env-body">
-      <div class="env-meta"><span title="${attr([item.clusterName, item.teamName, item.envName].filter(Boolean).join(' · '))}">${esc([item.clusterName || `集群 ${item.clusterId}`, item.teamName, item.envName].filter(Boolean).join(' · '))}</span><code>${esc(shortHash)}</code></div>
+      <div class="env-meta"><span data-full-text="${attr(envMetaText)}">${esc(envMetaText)}</span><code>${esc(shortHash)}</code></div>
       ${primary ? imageMetaHtml(primary) : runtime?.error ? `<div class="meta">运行态加载失败：${esc(runtime.error)}</div>` : ''}
       <div class="primary-actions">
         <button class="${consoleClass}" data-open="${attr(item.appUrl || '')}"${item.appUrl ? '' : ' disabled'}>控制台</button>
         <button class="hero-button deploy-button" data-drawer="deploy" data-key="${attr(key)}"${pro ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>${pro ? 'PRO 禁止发布' : '部署'}</button>
         <span class="more-wrap"><button class="menu-button icon-more" data-menu="${attr(key)}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${openMenu}" data-focus-key="menu-${attr(key)}">${icon('more')}</button>${openMenu ? moreMenuHtml(item, detail) : ''}</span>
       </div>
-      ${db ? `<div class="db-summary"><div class="db-copy"><span><b class="db-kind">${esc(db.engine === 'Redis' ? 'CACHE' : 'SQL')}</b><strong title="${attr(db.identity)}">${esc(db.identity)}</strong></span><code title="${attr(target)}">${esc(target || '未提供地址')}</code></div>${target ? `<button class="copy-icon" data-copy="${attr(target)}" aria-label="复制完整数据库地址" title="复制 ${attr(target)}">${icon('copy')}</button>` : ''}<span class="actions" style="margin-top:0">${db.resourceId && db.engine !== 'Redis' ? `<button class="db-button" data-db-studio="${databases.indexOf(db)}" data-key="${attr(key)}">DB</button>` : ''}${databases.length > 1 ? `<button class="db-button" data-drawer="databases" data-key="${attr(key)}" title="查看全部 ${databases.length} 个数据库/缓存">全部 ${databases.length}</button>` : ''}</span></div>` : ''}
+      ${db ? `<div class="db-summary"><div class="db-copy"><span><b class="db-kind">${esc(db.engine === 'Redis' ? 'CACHE' : 'SQL')}</b><strong data-full-text="${attr(db.identity)}">${esc(db.identity)}</strong></span><code data-full-text="${attr(target)}">${esc(target || '未提供地址')}</code></div>${target ? `<button class="copy-icon" data-copy="${attr(target)}" aria-label="复制完整数据库地址">${icon('copy')}</button>` : ''}<span class="actions" style="margin-top:0">${db.resourceId && db.engine !== 'Redis' ? `<button class="db-button" data-db-studio="${databases.indexOf(db)}" data-key="${attr(key)}">DB</button>` : ''}${databases.length > 1 ? `<button class="db-button" data-drawer="databases" data-key="${attr(key)}" title="查看全部 ${databases.length} 个数据库/缓存">全部 ${databases.length}</button>` : ''}</span></div>` : ''}
     </div>
   </section>`
 }
@@ -699,7 +808,7 @@ function fullImageRefOf(image, fallbackName = '') {
 function imageMetaHtml(version) {
   const full = fullImageRefOf(version)
   if (!full) return ''
-  return `<div class="meta mono" title="${attr(full)}">镜像 ${esc(normalizeImageTag(version.imageTag) || full)}</div>`
+  return `<div class="meta mono" data-full-text="${attr(full)}">镜像 ${esc(normalizeImageTag(version.imageTag) || full)}</div>`
 }
 function shortVersionId(id) {
   const value = String(id || '')
@@ -904,7 +1013,7 @@ function previewLogText(task, templateId) {
   const cached = state.buildLogs.get(key)
   if (!cached) return state.buildLogPending.has(key) ? '正在加载最近构建日志…' : `任务 #${task.taskId} · ${task.stateDesc || '状态未知'}`
   if (cached.error) return `任务 #${task.taskId} · ${cached.error}`
-  const lines = String(cached.content || '').split(/\r?\n/).map(line => line
+  const lines = stripAnsi(cached.content || '').split(/\r?\n/).map(line => line
     .replace(/^\[(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\]\s*/, '[$4] ')
   ).filter(line => line.trim())
   return lines.slice(-5).join('\n') || `任务 #${task.taskId} · 日志为空`
@@ -1089,14 +1198,14 @@ function buildsHtml() {
       : `<button class="button primary build-start-button" data-build="${template.templateId}">一键构建</button>`
     const taskLine = latest
       ? `<div class="build-taskline">
-          <button class="build-task-button tone-${status.tone}" data-task="${latest.taskId}" data-template="${template.templateId}" data-focus-key="task-${template.templateId}" aria-label="查看任务 #${latest.taskId} 详情与日志" title="${attr(statusTitle)}"><span class="build-task-glyph" aria-hidden="true">${status.glyph}</span><span class="build-task-text" title="${attr(statusTitle)}">#${latest.taskId} ${esc(status.state)}${status.tag ? ` · ${esc(status.shortTag || status.tag)}` : ''}</span></button>
-          ${tag ? `<button class="copy-full" data-copy="${attr(tag)}" aria-label="复制镜像 Tag" title="复制 Tag ${attr(tag)}">复制 Tag</button>` : ''}
+          <button class="build-task-button tone-${status.tone}" data-task="${latest.taskId}" data-template="${template.templateId}" data-focus-key="task-${template.templateId}" aria-label="查看任务 #${latest.taskId} 详情与日志"><span class="build-task-glyph" aria-hidden="true">${status.glyph}</span><span class="build-task-text" data-full-text="${attr(statusTitle)}">#${latest.taskId} ${esc(status.state)}${status.tag ? ` · ${esc(status.shortTag || status.tag)}` : ''}</span></button>
+          ${tag ? `<button class="copy-full" data-copy="${attr(tag)}" aria-label="复制镜像 Tag" data-full-text="复制 Tag ${attr(tag)}">复制 Tag</button>` : ''}
           <button class="build-detail-link" data-task="${latest.taskId}" data-template="${template.templateId}" aria-label="打开任务 #${latest.taskId} 详情与日志">详情与日志 ›</button>
         </div>`
       : `<div class="build-taskline"><span class="build-task-empty">暂无构建记录</span></div>`
     return `<article class="build-card${focused ? ' is-focused' : ''}" data-template-id="${template.templateId}">
       <div class="build-head">
-        <h3 title="${attr(template.name)}">${esc(template.name)}</h3>
+        <h3 data-full-text="${attr(template.name)}">${esc(template.name)}</h3>
         <span class="build-badge">${esc(meta.buildType)}</span>
         <div class="build-actions">${actions}</div>
       </div>
@@ -1111,7 +1220,7 @@ function drawerHtml() {
   const item = d.key ? itemByKey(d.key) : null
   const subtitle = item ? `${envLabel(item)} · ${item.appName}` : (d.subtitle || '')
   return `<div class="drawer-backdrop" data-close="drawer"><aside class="drawer" role="dialog" aria-modal="true" aria-label="${attr(d.title)}" data-stop>
-    <header class="drawer-head"><div class="drawer-title"><strong>${esc(d.title)}</strong><small title="${attr(subtitle)}">${esc(subtitle)}</small></div><button class="icon-button" data-close="drawer" aria-label="关闭">×</button></header>
+    <header class="drawer-head"><div class="drawer-title"><strong>${esc(d.title)}</strong><small data-full-text="${attr(subtitle)}">${esc(subtitle)}</small></div><button class="icon-button" data-close="drawer" aria-label="关闭">×</button></header>
     ${d.loading ? `<div class="skeleton"><i></i><i></i></div>` : d.error ? `<div class="notice error"><b>⛔</b><div><strong>操作失败</strong><span>${esc(d.error)}</span></div>${['runtime', 'versions', 'canary', 'routes', 'debug', 'push', 'deploy'].includes(d.type) ? `<div class="notice-actions"><button class="button" data-reload-drawer="${attr(d.type)}" data-key="${attr(d.key || '')}">重试</button><button class="button" data-close="drawer">关闭</button></div>` : ''}</div>` : drawerBodyHtml(d, item)}
   </aside></div>`
 }
@@ -1151,17 +1260,17 @@ function runtimeDrawerHtml(d, item) {
       <div class="meta">未就绪 Pod ${runtime.unreadyPods ?? 0} · 总重启 ${runtime.totalRestarts ?? 0}</div>
     </div>
     <div class="section"><div class="section-title">当前版本</div>
-      ${primary ? `<div class="kv"><span>版本</span><b class="value">${esc(versionLabel(primary))}</b><span>镜像</span><b class="value mono" title="${attr(image)}">${esc(primary.imageTag || image || '—')}</b><span>副本</span><b>${primary.readyReplicaNum}/${primary.replicaNum}</b><span>流量</span><b>${esc(primary.trafficState || '—')} ${primary.trafficWeight !== null && primary.trafficWeight !== undefined ? `${primary.trafficWeight}%` : ''}</b></div>` : '<div class="empty">暂无主版本</div>'}
-      ${image ? `<div class="image-ref"><span class="section-title">镜像标签优先</span><div class="copy-row"><strong title="${attr(image)}">${esc(normalizeImageTag(primary.imageTag) || image)}</strong><button class="button" data-copy="${attr(image)}">复制镜像</button></div></div>` : ''}
+      ${primary ? `<div class="kv"><span>版本</span><b class="value">${esc(versionLabel(primary))}</b><span>镜像</span><b class="value mono" data-full-text="${attr(image)}">${esc(primary.imageTag || image || '—')}</b><span>副本</span><b>${primary.readyReplicaNum}/${primary.replicaNum}</b><span>流量</span><b>${esc(primary.trafficState || '—')} ${primary.trafficWeight !== null && primary.trafficWeight !== undefined ? `${primary.trafficWeight}%` : ''}</b></div>` : '<div class="empty">暂无主版本</div>'}
+      ${image ? `<div class="image-ref"><span class="section-title">镜像标签优先</span><div class="copy-row"><strong data-full-text="${attr(image)}">${esc(normalizeImageTag(primary.imageTag) || image)}</strong><button class="button" data-copy="${attr(image)}">复制镜像</button></div></div>` : ''}
     </div>
-    ${versions.length > 1 ? `<div class="section"><div class="section-title">全部版本（${versions.length}）</div>${versions.map(version => `<div class="version-line"><span title="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))} · ${esc(version.scenario || '—')}</span><b>${version.readyReplicaNum}/${version.replicaNum} · 流量 ${version.trafficWeight ?? 0}%</b></div>`).join('')}</div>` : ''}
+    ${versions.length > 1 ? `<div class="section"><div class="section-title">全部版本（${versions.length}）</div>${versions.map(version => `<div class="version-line"><span data-full-text="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))} · ${esc(version.scenario || '—')}</span><b>${version.readyReplicaNum}/${version.replicaNum} · 流量 ${version.trafficWeight ?? 0}%</b></div>`).join('')}</div>` : ''}
     <div class="section"><div class="section-title">Pod（${pods.length}）</div>
       ${pods.map(pod => {
         const version = pod.appVersionId ? versionMap.get(pod.appVersionId) : null
         const versionText = version ? versionLabel(version) : pod.appVersionId ? shortVersionId(pod.appVersionId) : '—'
         const startText = formatTimestamp(pod.startTime)
         return `<div class="pod-card">
-          <div class="pod-head"><strong title="${attr(pod.podName)}">${esc(pod.podName)}</strong><span class="state-badge ${pod.ready ? 'is-ok' : 'is-bad'}">${pod.ready ? '就绪' : '未就绪'}</span></div>
+          <div class="pod-head"><strong data-full-text="${attr(pod.podName)}">${esc(pod.podName)}</strong><span class="state-badge ${pod.ready ? 'is-ok' : 'is-bad'}">${pod.ready ? '就绪' : '未就绪'}</span></div>
           <div class="pod-meta"><span>版本 ${esc(versionText)}</span><span>${esc(pod.phase)}</span><span>重启 ${pod.restartCount}</span></div>
           <div class="pod-meta"><span>IP ${esc(pod.podIP || '—')}</span>${startText ? `<span>启动 ${esc(startText)}</span>` : ''}</div>
         </div>`
@@ -1174,9 +1283,9 @@ function routesDrawerHtml(d) {
   if (!routes) return `<div class="empty">暂无路由。</div>`
   return `<div class="section"><div class="section-title">HTTP / HTTPS</div>${routes.l5.map(row => {
     const url = row.url || `${row.hostName}${row.requestPath}`
-    return `<div class="kv"><span>${row.ssl ? 'HTTPS' : 'HTTP'}</span><div class="value"><div class="copy-row"><code title="${attr(url)}">${esc(url)}</code><button class="button" data-copy="${attr(url)}">复制</button>${row.url ? `<button class="button" data-open="${attr(row.url)}">打开</button>` : ''}</div></div></div>`
+    return `<div class="kv"><span>${row.ssl ? 'HTTPS' : 'HTTP'}</span><div class="value"><div class="copy-row"><code data-full-text="${attr(url)}">${esc(url)}</code><button class="button" data-copy="${attr(url)}">复制</button>${row.url ? `<button class="button" data-open="${attr(row.url)}">打开</button>` : ''}</div></div></div>`
   }).join('') || '<div class="empty">无 L5 路由</div>'}</div>
-  <div class="section"><div class="section-title">TCP / UDP</div>${routes.l4.map(row => `<div class="kv"><span>${esc(row.protocol)}</span><div class="copy-row value"><code title="${attr(row.endpoint)}">${esc(row.endpoint)}</code><button class="button" data-copy="${attr(row.endpoint)}">复制</button></div></div>`).join('') || '<div class="empty">无 L4 路由</div>'}</div>`
+  <div class="section"><div class="section-title">TCP / UDP</div>${routes.l4.map(row => `<div class="kv"><span>${esc(row.protocol)}</span><div class="copy-row value"><code data-full-text="${attr(row.endpoint)}">${esc(row.endpoint)}</code><button class="button" data-copy="${attr(row.endpoint)}">复制</button></div></div>`).join('') || '<div class="empty">无 L4 路由</div>'}</div>`
 }
 function isValidLocalAddr(value) {
   const match = /^([a-zA-Z0-9.-]+):(\d{1,5})$/.exec(String(value || '').trim())
@@ -1192,7 +1301,7 @@ function debugDrawerHtml(d, item) {
   const suggested = String(data.suggestedLocalIp || '')
   const localValue = suggested && !isValidLocalAddr(suggested) ? `${suggested}:8080` : suggested
   return `<div class="notice"><b>⚠</b><div><strong>仅支持内网 CCloud 非 PRO 环境</strong><span>规则通过现有 Worker RPC 写入，停用前请确认影响范围。</span></div></div>
-    <div class="section"><div class="section-title">现有规则</div>${(data.rules || []).map(rule => `<div class="kv"><span title="${attr(rule.matchExpression)}">${esc(rule.matchExpression)}</span><div class="value"><div class="copy-row"><code title="${attr(rule.localIp)}">${esc(rule.localIp)}</code><span class="state-badge ${rule.enabled ? 'is-ok' : ''}">${rule.enabled ? '启用' : '停用'}</span>${rule.enabled ? `<button class="button danger" data-debug-disable="${attr(rule.matchExpression)}" data-key="${attr(appKey(item))}">停用</button>` : `<button class="button" data-debug-enable="${attr(rule.matchExpression)}" data-debug-ip="${attr(rule.localIp)}" data-key="${attr(appKey(item))}">启用</button>`}</div></div></div>`).join('') || '<div class="empty">暂无规则</div>'}</div>
+    <div class="section"><div class="section-title">现有规则</div>${(data.rules || []).map(rule => `<div class="kv"><span data-full-text="${attr(rule.matchExpression)}">${esc(rule.matchExpression)}</span><div class="value"><div class="copy-row"><code data-full-text="${attr(rule.localIp)}">${esc(rule.localIp)}</code><span class="state-badge ${rule.enabled ? 'is-ok' : ''}">${rule.enabled ? '启用' : '停用'}</span>${rule.enabled ? `<button class="button danger" data-debug-disable="${attr(rule.matchExpression)}" data-key="${attr(appKey(item))}">停用</button>` : `<button class="button" data-debug-enable="${attr(rule.matchExpression)}" data-debug-ip="${attr(rule.localIp)}" data-key="${attr(appKey(item))}">启用</button>`}</div></div></div>`).join('') || '<div class="empty">暂无规则</div>'}</div>
     <form class="form" data-form="debug" data-key="${attr(appKey(item))}">
       <label class="field">匹配表达式<input name="matchExpression" required placeholder="例如 x-debug-user=zhangsan"></label>
       <label class="field">本地地址<input name="localAddr" required value="${attr(localValue)}" placeholder="例如 127.0.0.1:8080"><span class="helper-text">必须包含端口（1-65535），例如 127.0.0.1:8080。</span></label>
@@ -1249,7 +1358,7 @@ function databasesDrawerHtml(d, item) {
     const target = databaseTarget(db)
     const eligible = isDbChangeEligible(db)
     return `<div class="section" data-db-index="${index}"><div class="section-title">${esc(db.engine)} · ${esc(db.name)}</div>
-      <div class="kv"><span>连接目标</span><div class="copy-row value"><code title="${attr(target)}">${esc(target || '未提供')}</code>${target ? `<button class="button" data-copy="${attr(target)}">复制</button>` : ''}</div><span>标识</span><div class="copy-row value"><code title="${attr(db.identity)}">${esc(db.identity)}</code><button class="button" data-copy="${attr(db.identity)}">复制</button></div><span>来源</span><b class="value">${esc(db.source || 'config')}</b></div>
+      <div class="kv"><span>连接目标</span><div class="copy-row value"><code data-full-text="${attr(target)}">${esc(target || '未提供')}</code>${target ? `<button class="button" data-copy="${attr(target)}">复制</button>` : ''}</div><span>标识</span><div class="copy-row value"><code data-full-text="${attr(db.identity)}">${esc(db.identity)}</code><button class="button" data-copy="${attr(db.identity)}">复制</button></div><span>来源</span><b class="value">${esc(db.source || 'config')}</b></div>
       <div class="actions">${db.resourceId && db.engine !== 'Redis' ? `<button class="button" data-db-studio="${index}" data-key="${attr(appKey(item))}">在 DB Studio 打开</button>` : ''}${eligible ? `<button class="button danger" data-db-change="${index}" data-key="${attr(appKey(item))}">数据库变更…</button>` : ''}</div>
     </div>`
   }
@@ -1309,9 +1418,9 @@ function versionsDrawerHtml(d, item) {
     ${canaryActive ? `<div class="notice"><b>⚠</b><div><strong>灰发进行中</strong><span>灰度任务进行中时不能直接调整流量权重，请先到「灰发」抽屉完成或取消当前任务。</span></div></div>` : ''}
     <div class="section"><div class="section-title">版本列表（${versions.length}）</div>
       ${versions.map(version => `<div class="version-card">
-        <div class="version-head"><strong title="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))}</strong><span class="state-badge">${esc(version.scenario || 'VERSION')}</span></div>
+        <div class="version-head"><strong data-full-text="${attr(versionOptionLabel(version))}">${esc(versionLabel(version))}</strong><span class="state-badge">${esc(version.scenario || 'VERSION')}</span></div>
         <div class="version-meta">镜像 ${esc(version.imageTag || '—')} · 副本 ${version.readyReplicaNum}/${version.replicaNum} · 流量 ${version.trafficWeight ?? 0}%</div>
-        <div class="version-meta mono" title="${attr(version.appVersionId)}">ID ${esc(shortVersionId(version.appVersionId))}</div>
+        <div class="version-meta mono" data-full-text="${attr(version.appVersionId)}">ID ${esc(shortVersionId(version.appVersionId))}</div>
         <div class="actions">
           <button class="button" data-version-deploy="${attr(version.appVersionId)}" data-key="${attr(appKey(item))}"${proBlocked ? ' disabled title="PRO 环境禁止从 Hub 发布"' : ''}>发布此版本…</button>
           <button class="button danger" data-version-delete="${attr(version.appVersionId)}" data-key="${attr(appKey(item))}"${proBlocked ? ' disabled title="PRO 环境禁止从 Hub 删除版本"' : ''}>删除…</button>
@@ -1335,7 +1444,7 @@ function versionsDrawerHtml(d, item) {
 function canaryVersionDetailHtml(label, version) {
   if (!version) return `<div class="kv"><span>${esc(label)}</span><b>—</b></div>`
   const id = version.appVersionId || ''
-  return `<div class="kv"><span>${esc(label)}</span><b class="value">${esc(versionLabel(version))}</b><span>镜像</span><b class="value mono">${esc(version.imageTag || '—')}</b><span>流量/副本</span><b>${version.trafficWeight !== null && version.trafficWeight !== undefined ? `流量 ${version.trafficWeight}%` : '流量 —'} · ${version.readyReplicaNum ?? '—'}/${version.replicaNum ?? '—'}</b>${id ? `<span>版本 ID</span><code class="value mono" title="${attr(id)}">${esc(shortVersionId(id))}</code>` : ''}</div>`
+  return `<div class="kv"><span>${esc(label)}</span><b class="value">${esc(versionLabel(version))}</b><span>镜像</span><b class="value mono">${esc(version.imageTag || '—')}</b><span>流量/副本</span><b>${version.trafficWeight !== null && version.trafficWeight !== undefined ? `流量 ${version.trafficWeight}%` : '流量 —'} · ${version.readyReplicaNum ?? '—'}/${version.replicaNum ?? '—'}</b>${id ? `<span>版本 ID</span><code class="value mono" data-full-text="${attr(id)}">${esc(shortVersionId(id))}</code>` : ''}</div>`
 }
 function canaryDrawerHtml(d, item) {
   const canary = d.data?.canary || {}
@@ -1355,12 +1464,12 @@ function canaryDrawerHtml(d, item) {
       <div class="kv"><span>任务状态</span><b class="value"><span class="state-badge ${active ? 'is-active' : 'is-done'}">${esc(canaryStatusLabel(status.status))}</span> ${status.status && canaryStatusLabel(status.status) !== status.status ? `<span class="meta">${esc(status.status)}</span>` : ''}</b><span>Job ID</span><b class="value mono">${status.jobId ?? d.jobId ?? '—'}</b></div>
       ${canaryVersionDetailHtml('旧版本', status.retainAppVersion)}
       ${canaryVersionDetailHtml('灰发版本', status.canaryAppVersion)}
-      ${status.log ? `<div class="section-title">任务日志</div><pre class="log compact">${esc(String(status.log).slice(-4000))}</pre>` : ''}
+      ${status.log ? `<div class="section-title">任务日志</div><pre class="log compact">${esc(stripAnsi(status.log).slice(-4000))}</pre>` : ''}
       <div class="section-title">执行阶梯（${status.executions?.length || 0}）</div>
       ${(status.executions || []).map(execution => `<div class="execution-card">
         <div class="execution-head"><strong>阶梯 ${execution.step ?? '—'}${execution.trafficWeight !== null && execution.trafficWeight !== undefined ? ` · 流量 ${execution.trafficWeight}%` : ''}</strong><span class="state-badge">${esc(execution.status ? canaryStatusLabel(execution.status) : '—')}</span></div>
         <div class="version-meta">${[execution.startTime ? `开始 ${formatTimestamp(execution.startTime)}` : '', execution.endTime ? `结束 ${formatTimestamp(execution.endTime)}` : '', execution.estimatedRemainSeconds !== null && execution.estimatedRemainSeconds !== undefined ? `预计剩余 ${execution.estimatedRemainSeconds}s` : ''].filter(Boolean).join(' · ') || '—'}</div>
-        ${execution.log ? `<pre class="log compact">${esc(String(execution.log).slice(-2000))}</pre>` : ''}
+        ${execution.log ? `<pre class="log compact">${esc(stripAnsi(execution.log).slice(-2000))}</pre>` : ''}
       </div>`).join('') || '<div class="meta">暂无执行阶梯明细。</div>'}
       <div class="actions">
         <button class="button" data-canary-control="pause" data-key="${attr(appKey(item))}"${active && !proBlocked ? '' : ' disabled'}>暂停…</button>
@@ -1403,6 +1512,11 @@ function taskDrawerHtml(d) {
   const pushSucceeded = Boolean(push && task.phase === 'succeeded')
   const noImage = task.kind !== 'push-image' && !push && !full && task.terminal && task.phase === 'succeeded'
   const isPushTask = task.kind === 'push-image'
+  const templateName = template?.name || ''
+  const bindingTarget = meta ? [meta.targetEnv, meta.targetName].filter(Boolean).join(' · ') : ''
+  const statusTitle = pushSucceeded && !String(task.stateDesc || '').includes('推送成功')
+    ? `推送成功${task.stateDesc ? ` · ${task.stateDesc}` : ''}`
+    : task.stateDesc
   const logArtifacts = logArtifactsHtml(task)
   const artifactLinks = []
   if (meta?.artifactUrl) artifactLinks.push(`<button class="button build-link" data-open="${attr(meta.artifactUrl)}" title="打开 ${attr(meta.artifactText)}">${esc(meta.artifactText)} ↗</button>`)
@@ -1413,20 +1527,22 @@ function taskDrawerHtml(d) {
     : ''
   const artifactBody = !isPushTask ? `<div class="section artifact-section"><div class="section-title">完整产物</div>
     <div class="image-ref">
-      ${full ? `<span class="section-title">完整镜像 Ref</span><div class="copy-row"><code class="image-full" title="${attr(full)}">${esc(full)}</code><button class="button" data-copy="${attr(full)}">复制完整镜像</button></div>` : ''}
-      ${digest ? `<div class="artifact-digest"><span class="section-title">Digest</span><code class="image-digest" title="${attr(digestRaw)}">${esc(digest)}</code></div>` : ''}
+      ${full ? `<span class="section-title">完整镜像 Ref</span><div class="copy-row"><code class="image-full" data-full-text="${attr(full)}">${esc(full)}</code><button class="button" data-copy="${attr(full)}">复制完整镜像</button></div>` : ''}
+      ${digest ? `<div class="artifact-digest"><span class="section-title">Digest</span><code class="image-digest" data-full-text="${attr(digestRaw)}">${esc(digest)}</code></div>` : ''}
       ${pushAction}
       ${logArtifacts}
       ${artifactLinks.length ? `<div class="build-links artifact-links">${artifactLinks.join('')}</div>` : ''}
       ${!full && !digest && !pushAction && !logArtifacts && !artifactLinks.length ? '<div class="meta">该任务暂无可展示产物。</div>' : ''}
     </div>
   </div>` : ''
-  return `<div class="notice ${task.phase === 'failed' ? 'error' : task.phase === 'succeeded' ? 'success' : ''}"><b>${task.phase === 'failed' ? '⛔' : task.terminal ? '✓' : '◌'}</b><div><strong>${esc(task.stateDesc)}${!task.terminal ? ' · 自动轮询中' : ''}</strong><span>任务 #${task.taskId}${task.kind === 'push-image' ? ' · 镜像推送' : ''}${task.error ? ` · ${esc(task.error)}` : ''}${!task.terminal ? '（每 3 秒刷新状态与日志）' : ''}</span></div></div>
-    ${pushSucceeded ? `<div class="notice success"><b>✓</b><div><strong>推送成功</strong><span>已推送 ${esc(pushImageText)} → ${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})</span></div></div>` : ''}
+  const pushDoneText = pushSucceeded ? ` · 已推送 ${esc(pushImageText)} → ${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})` : ''
+  const taskMeta = templateName || bindingTarget ? `<div class="task-meta">${templateName ? `<span class="build-template-name" data-full-text="${attr(templateName)}">模板 ${esc(templateName)}</span>` : ''}${bindingTarget ? `<span class="build-target" data-full-text="${attr(bindingTarget)}">绑定 ${esc(bindingTarget)}</span>` : ''}</div>` : ''
+  return `<div class="notice ${task.phase === 'failed' ? 'error' : task.phase === 'succeeded' ? 'success' : ''}"><b>${task.phase === 'failed' ? '⛔' : task.terminal ? '✓' : '◌'}</b><div><strong>${esc(statusTitle)}${!task.terminal ? ' · 自动轮询中' : ''}</strong><span>任务 #${task.taskId}${task.kind === 'push-image' ? ' · 镜像推送' : ''}${task.error ? ` · ${esc(task.error)}` : ''}${!task.terminal ? '（每 3 秒刷新状态与日志）' : ''}${pushDoneText}</span></div></div>
+    ${taskMeta}
     ${push ? `<div class="kv"><span>推送来源</span><b class="value">${esc(push.sourceAppName || push.sourceAppId || '—')}</b><span>目标集群</span><b class="value">${esc(push.dstClusterName || '')} (#${push.dstClusterId ?? '—'})</b><span>镜像</span><b class="value mono">${esc(pushImageText)}</b></div>` : ''}
     ${noImage && !task.logArtifacts?.noImageNotice ? `<div class="notice"><b>ℹ</b><div><span>${esc('无镜像构建已完成，产物由构建脚本发布，可查看构建日志')}</span></div></div>` : ''}
     ${artifactBody}
-    <div class="section"><div class="section-title">${task.terminal ? '历史日志' : '实时日志'}（限高，可滚动）</div><pre class="log">${esc(d.data?.log || '点击“刷新日志”加载。')}</pre></div>
+    <div class="section"><div class="section-title">${task.terminal ? '历史日志' : '实时日志'}（限高，可滚动）</div><pre class="log">${esc(stripAnsi(d.data?.log || '点击“刷新日志”加载。'))}</pre></div>
     <div class="form-actions">${!task.terminal ? `<button class="button danger" data-cancel-task="${task.taskId}">取消任务…</button>` : ''}<button class="button" data-refresh-task="${task.taskId}">刷新状态</button><button class="button" data-log-task="${task.taskId}">刷新日志</button>${task.taskUrl ? `<button class="button link" data-open="${attr(task.taskUrl)}">CCloud 任务</button>` : ''}</div>`
 }
 function dbChangeDrawerHtml(d, item) {
@@ -1440,8 +1556,8 @@ function dbChangeDrawerHtml(d, item) {
   const auditHtml = d.auditError ? `<div class="notice error"><b>⛔</b><div><strong>SQL 预审失败</strong><span>${esc(d.auditError)}</span></div></div>` : audit ? `<div class="notice ${audit.passed === true ? 'success' : 'error'}"><b>${audit.passed === true ? '✓' : '⛔'}</b><div><strong>${audit.passed === true ? 'SQL 预审通过' : 'SQL 预审未通过'}${d.auditing ? '（更新中…）' : ''}</strong><span>${esc(audit.summary || '')}</span>${(audit.warnings || []).map(w => `<div class="meta">⚠ ${esc(w)}</div>`).join('')}${(audit.details || []).map(w => `<div class="meta">${esc(w)}</div>`).join('')}</div></div>` : ''
   const submitHtml = submit ? `<div class="notice ${submit.outcome === 'started_confirmed' ? 'success' : submit.outcome === 'failed' ? 'error' : ''}"><b>${submit.outcome === 'started_confirmed' ? '✓' : submit.outcome === 'failed' ? '⛔' : '⚠'}</b><div><strong>${submit.outcome === 'started_confirmed' ? '数据库变更流水线已创建' : submit.outcome === 'failed' ? '数据库变更创建失败' : submit.outcome === 'started_unconfirmed' ? '提交结果未确认（started_unconfirmed）' : '提交结果未知（outcome_unknown）'}</strong><span>${esc(submit.message || '')}${submit.warning ? ` · ${esc(submit.warning)}` : ''}</span>${submit.pipelineId ? `<div class="meta">流水线 #${submit.pipelineId}${submit.currentSeq !== null && submit.currentSeq !== undefined ? ` · 第 ${submit.currentSeq} 次` : ''}${submit.pipelineState ? ` · ${esc(submit.pipelineState)}` : ''}</div>` : ''}${['started_unconfirmed', 'outcome_unknown'].includes(submit.outcome) ? '<div class="meta">结果不确定，已禁止重复提交；请用只读状态检查核对后再处理。</div>' : ''}<div class="notice-actions">${submit.pipelineUrl ? `<button class="button" data-open="${attr(submit.pipelineUrl)}">打开流水线 ↗</button>` : ''}</div></div></div>` : ''
   const statusItems = d.statusResults || []
-  const statusHtml = d.statusError ? `<div class="notice error"><b>⛔</b><div><strong>只读状态查询失败</strong><span>${esc(d.statusError)}</span></div></div>` : statusItems.length ? `<div class="section"><div class="section-title">数据库变更流水线（只读）</div>${statusItems.map(row => `<div class="version-card"><div class="version-head"><strong title="${attr(row.name)}">${esc(row.name)}</strong><span class="state-badge">${esc(row.state || '—')}</span></div><div class="version-meta"><span>#${row.pipelineId}${row.psdcloudId && row.psdcloudId !== row.pipelineId ? ` · psdcloud ${row.psdcloudId}` : ''}</span>${row.currentNode ? `<span>节点：${esc(row.currentNode.title || '—')}${row.currentNode.state ? `（${esc(row.currentNode.state)}）` : ''}</span>` : ''}${row.updateTime ? `<span>更新 ${esc(row.updateTime)}</span>` : ''}</div>${row.pipelineUrl ? `<div class="actions"><button class="button" data-open="${attr(row.pipelineUrl)}">打开流水线 ↗</button></div>` : ''}</div>`).join('')}</div>` : ''
-  return `<div class="kv"><span>目标数据库</span><b class="value">${esc(db.engine)} · ${esc(db.identity)}</b><span>连接目标</span><b class="value mono">${esc(databaseTarget(db))}</b><span>资源</span><b class="value">${esc(item ? `${envLabel(item)} · ${item.appName} · 集群 ${item.clusterId}` : '—')}</b></div>
+  const statusHtml = d.statusError ? `<div class="notice error"><b>⛔</b><div><strong>只读状态查询失败</strong><span>${esc(d.statusError)}</span></div></div>` : statusItems.length ? `<div class="section"><div class="section-title">数据库变更流水线（只读）</div>${statusItems.map(row => `<div class="version-card"><div class="version-head"><strong data-full-text="${attr(row.name)}">${esc(row.name)}</strong><span class="state-badge">${esc(row.state || '—')}</span></div><div class="version-meta"><span>#${row.pipelineId}${row.psdcloudId && row.psdcloudId !== row.pipelineId ? ` · psdcloud ${row.psdcloudId}` : ''}</span>${row.currentNode ? `<span>节点：${esc(row.currentNode.title || '—')}${row.currentNode.state ? `（${esc(row.currentNode.state)}）` : ''}</span>` : ''}${row.updateTime ? `<span>更新 ${esc(row.updateTime)}</span>` : ''}</div>${row.pipelineUrl ? `<div class="actions"><button class="button" data-open="${attr(row.pipelineUrl)}">打开流水线 ↗</button></div>` : ''}</div>`).join('')}</div>` : ''
+  return `<div class="kv"><span>目标数据库</span><b class="value">${esc(db.engine)} · ${esc(db.identity)}</b><span>连接目标</span><b class="value mono" data-full-text="${attr(databaseTarget(db))}">${esc(databaseTarget(db))}</b><span>资源</span><b class="value">${esc(item ? `${envLabel(item)} · ${item.appName} · 集群 ${item.clusterId}` : '—')}</b></div>
     ${pro ? `<div class="notice error"><b>⛔</b><div><strong>PRO 环境数据库变更（高危）</strong><span>PRO 环境变更必须勾选 DBA 审批并由审批流程放行；提交前请仔细核对 SQL 与影响范围。</span></div></div>` : `<div class="notice"><b>⚠</b><div><strong>数据库变更会创建真实流水线</strong><span>请先完成 SQL 预审，通过后仍需二次确认才会提交。</span></div></div>`}
     ${submitHtml}
     ${d.finalized ? `<div class="notice"><b>🔒</b><div><strong>已提交，禁止重复提交</strong><span>${['started_unconfirmed', 'outcome_unknown'].includes(submit?.outcome) ? '上次发起状态不确定，请使用下方“只读查询流水线状态”核对，确认安全后再由人工处理。' : '本次变更流水线已创建，如需继续操作请前往 CCloud 流水线。'}</span><div class="notice-actions"><button class="button" data-db-status="1"${d.statusChecking ? ' disabled' : ''}>${d.statusChecking ? '查询中…' : '只读查询流水线状态'}</button><button class="button" data-db-status-search="1"${d.statusChecking ? ' disabled' : ''}>查询历史变更流水线</button></div></div></div>` : ''}
@@ -2545,7 +2661,37 @@ app.addEventListener('keydown', event => {
     }
   }
 })
+app.addEventListener('mouseover', event => {
+  const target = tooltipTargetFrom(event.target)
+  if (!target) return
+  if (!tooltipContentFor(target)) {
+    if (tooltipTarget === target) hideTooltip()
+    return
+  }
+  if (tooltipTarget === target) return
+  scheduleTooltip(target, 180)
+})
+app.addEventListener('mouseout', event => {
+  const target = tooltipTargetFrom(event.target)
+  if (!target) return
+  if (event.relatedTarget && target.contains(event.relatedTarget)) return
+  hideTooltip()
+})
+app.addEventListener('focusin', event => {
+  const target = tooltipTargetFrom(event.target)
+  if (!target) return
+  scheduleTooltip(target, 0)
+})
+app.addEventListener('focusout', event => {
+  const target = tooltipTargetFrom(event.target)
+  if (!target) return
+  if (event.relatedTarget && target.contains(event.relatedTarget)) return
+  hideTooltip()
+})
+document.addEventListener('scroll', () => { if (tooltipTarget) hideTooltip() }, true)
+window.addEventListener('resize', hideTooltip)
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') hideTooltip()
   if (event.key === 'Tab') {
     const scope = app.querySelector('.modal') || app.querySelector('.drawer')
     if (!scope) return

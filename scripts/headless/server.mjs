@@ -41,7 +41,7 @@ const harnessHtml = `<!doctype html>
 </style>
 <link rel="stylesheet" href="/src/panel.css">
 </head><body>
-<main id="app"></main><div id="toast" class="toast" role="status" aria-live="polite"></div>
+<main id="app"></main><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="hub-tooltip" class="hub-tooltip" role="tooltip" aria-hidden="true"></div>
 <script type="module">
 window.__envelope = await fetch('/snapshot.json').then(r => r.json());
 const mode = new URLSearchParams(location.search).get('mode') || 'ok';
@@ -92,10 +92,10 @@ const canaryActive = {
     retainAppVersion:{ appVersionId:versionV1.appVersionId, versionName:'v1', imageTag:'20261227.4', trafficWeight:30, replicaNum:2, readyReplicaNum:2 },
     canaryAppVersion:{ appVersionId:versionPre.appVersionId, versionName:'v3-pre', imageTag:'pre-20261228.2', trafficWeight:70, replicaNum:1, readyReplicaNum:1 },
     executions:[
-      { step:1, trafficWeight:10, status:'COMPLETE', startTime:'2026-12-28T08:00:00Z', endTime:'2026-12-28T08:05:00Z', estimatedRemainSeconds:0, log:'step 1 complete - long line for overflow check '.repeat(3) },
-      { step:2, trafficWeight:50, status:'EXECUTING', startTime:'2026-12-28T08:05:00Z', estimatedRemainSeconds:120, log:'waiting interval' }
+      { step:1, trafficWeight:10, status:'COMPLETE', startTime:'2026-12-28T08:00:00Z', endTime:'2026-12-28T08:05:00Z', estimatedRemainSeconds:0, log:'\u001b[32mstep 1 complete\u001b[0m - long line for overflow check '.repeat(3) },
+      { step:2, trafficWeight:50, status:'EXECUTING', startTime:'2026-12-28T08:05:00Z', estimatedRemainSeconds:120, log:'\u001b[32mwaiting interval\u001b[0m' }
     ],
-    log:'canary job running; very long log line '.repeat(20)
+    log:'\u001b[32mcanary job running\u001b[0m; very long log line '.repeat(20)
   }
 };
 window.__canaryMode = 'none';
